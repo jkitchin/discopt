@@ -395,6 +395,48 @@ fn both(m: &mut Model, option: &str) -> [crate::Outcome; 2] {
     [plain, own]
 }
 
+/// A smaller box holds an image of each point, and not the point: MINLPLib case_1scv2 had one
+/// from the caller's finder and ended without any, for only the start was moved.
+#[test]
+fn a_start_and_a_finder_move_into_the_smaller_box() {
+    let options = |point: &[f64]| {
+        let (start, found) = (point.to_vec(), point.to_vec());
+        crate::SolveOptions {
+            start: Some(start),
+            finder: Some(crate::PointFinder::new(move || Some(found.clone()))),
+            ..crate::SolveOptions::default()
+        }
+    };
+    // `x` gains nothing above 1, `t` is read by a sine only, and `y` keeps its place.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, f64::INFINITY).unwrap();
+    let y = m.add_var(Continuous, 1.0, 2.0).unwrap();
+    let t = m.add_var(Continuous, 0.0, 1e3).unwrap();
+    m.add_constraint(1.0, x * y, f64::INFINITY).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, x + t.sin())
+        .unwrap();
+    let found = bounds(&m);
+    let (top, turn) = (found.hi[0], found.periods[0].1);
+    assert!(top < 10.0 && found.dominated == [0] && found.periods[0].0 == 2);
+    let given = [10.0, 1.5, 1.0 + 3.0 * turn];
+    let (own, opts) = crate::on_box(&repr(&m), found, options(&given));
+    assert_eq!(own.variables[0].ub[0], top);
+    let to = opts.start.unwrap();
+    assert_eq!(to[..2], [top, 1.5]);
+    assert!((to[2] - 1.0).abs() < 1e-9);
+    assert_eq!(opts.finder.unwrap().ask(), Some(to));
+    // One that is too short is for the search to refuse.
+    let (_, opts) = crate::on_box(&repr(&m), bounds(&m), options(&[1.0]));
+    assert_eq!(opts.start, Some(vec![1.0]));
+    assert_eq!(opts.finder.unwrap().ask(), Some(vec![1.0]));
+    // And into the half of a box that is its own mirror image.
+    let flips = vec![(0, vec![0, 2])];
+    let to = move |x| crate::symmetry::mirror(&flips, x);
+    let opts = crate::with_points_moved(options(&[-1.0, -2.0, 3.0]), 3, to);
+    assert_eq!(opts.start, Some(vec![1.0, -2.0, -3.0]));
+    assert_eq!(opts.finder.unwrap().ask(), opts.start);
+}
+
 /// The sum of the numbers in front of `tail` in the log of `m`.
 fn counted(m: &mut Model, tail: &'static str) -> Arc<Mutex<usize>> {
     let sum = Arc::new(Mutex::new(0));

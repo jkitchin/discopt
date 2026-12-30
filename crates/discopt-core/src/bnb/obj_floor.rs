@@ -33,6 +33,48 @@ const UNIVARIATE_BB_REL_WIDTH: f64 = 1e-9;
 /// The Rust LP layer's infinity sentinel.
 const LP_INF: f64 = 1e20;
 
+/// `DISCOPT_BOX_FLOOR`: the tree of [`solve_spatial_tree`] begins with [`linear_floor`] as its
+/// bound, so a point of that value ends the search before any LP. Default ON; `0` opts out, for
+/// a comparison (performance-plan section 296).
+///
+/// [`solve_spatial_tree`]: crate::bnb::spatial_tree::solve_spatial_tree
+fn box_floor_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_BOX_FLOOR") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_BOX_FLOOR", &v),
+    })
+}
+
+/// What the box alone says of the objective: [`linear_floor`], or nothing with
+/// `DISCOPT_BOX_FLOOR=0`.
+pub(crate) fn box_floor(c: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
+    match box_floor_enabled() {
+        true => linear_floor(c, lo, hi),
+        false => f64::NEG_INFINITY,
+    }
+}
+
+/// The least value of `c·x` over the box, rounded down; `-inf` when a side it needs is open.
+/// Zero for a constant objective, whose `c` is zero.
+fn linear_floor(c: &[f64], lo: &[f64], hi: &[f64]) -> f64 {
+    let mut total = 0.0f64;
+    for (j, &c) in c.iter().enumerate() {
+        let least = match c {
+            0.0 => continue,
+            c if c > 0.0 && lo[j] > -LP_INF => mul_down(c, lo[j]),
+            c if c < 0.0 && hi[j] < LP_INF => mul_down(c, hi[j]),
+            _ => return f64::NEG_INFINITY,
+        };
+        total = add_down(total, least);
+    }
+    // NaN and the overflow to either side say nothing.
+    match total.is_finite() {
+        true => total,
+        false => f64::NEG_INFINITY,
+    }
+}
+
 /// The separable minorant `d + sum_i q_i(x_{col_i})` of the minimize-equivalent
 /// objective, and the constant `off` the kernel's internal objective omits.
 #[derive(Clone, Debug, PartialEq)]
@@ -313,6 +355,21 @@ mod tests {
             ],
             columns: vec![],
         }
+    }
+
+    #[test]
+    fn a_linear_floor_needs_only_the_sides_it_uses() {
+        let (lo, hi) = ([-1.0, 2.0, -LP_INF], [3.0, LP_INF, 0.0]);
+        assert_eq!(linear_floor(&[0.0; 3], &lo, &hi), 0.0);
+        assert_eq!(linear_floor(&[2.0, 3.0, -1.0], &lo, &hi), 4.0);
+        assert_eq!(linear_floor(&[-2.0, 3.0, 0.0], &lo, &hi), 0.0);
+        for open in [[0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [f64::NAN, 0.0, 0.0]] {
+            assert_eq!(linear_floor(&open, &lo, &hi), -INF);
+        }
+        // 3 * 0.1 lies above its double, whose neighbour below is the floor.
+        let v = linear_floor(&[0.1, 0.1, 0.1], &[0.1, 0.1, 0.1], &[1.0; 3]);
+        assert!(v <= 0.03 && v > 0.03 - 1e-16, "{v:e}");
+        assert_eq!(linear_floor(&[1e300], &[-1e10], &[0.0]), -INF);
     }
 
     #[test]

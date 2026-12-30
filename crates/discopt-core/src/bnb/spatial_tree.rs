@@ -26,6 +26,7 @@ use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, Pr
 use crate::bnb::kernel_mip_cuts::separate_mip_cuts;
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
+use crate::bnb::obj_floor::box_floor;
 use crate::bnb::search_memory::Record;
 use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
@@ -1681,8 +1682,15 @@ fn solve_tree(
     // bound) as fast as possible — the key to certifying instances like tanksize
     // whose bound climbs only slowly.
     let mut heap: BinaryHeap<QNode> = BinaryHeap::new();
+    // What the box alone says of the objective is known before any LP. With it a point of that
+    // value ends the search at once: any point of a constant objective, and one without
+    // residuals of a sum of squares (MINLPLib camcns had its point at 2 s and searched on).
+    // Points past the incumbent may be missing from the box, so it holds up to its value.
+    let of_box = box_floor(&spec.c, &spec.global_lo, &spec.global_hi)
+        .min(config.initial_incumbent.unwrap_or(f64::INFINITY));
+    let of_record = (record.as_ref()).map_or(f64::NEG_INFINITY, |r| r.known());
     heap.push(QNode {
-        pb: record.as_ref().map_or(f64::NEG_INFINITY, |r| r.known()),
+        pb: of_record.max(of_box),
         base: Rc::new(NodeBox {
             lo: spec.global_lo.clone(),
             hi: spec.global_hi.clone(),
@@ -1937,7 +1945,8 @@ fn solve_tree(
             // original budget instead of reporting none at all.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
-            if gb.is_finite() {
+            // Not with the box's own bound, which a root relaxation can beat.
+            if gb.is_finite() && (node_count > 0 || of_record.is_finite()) {
                 if let (Some(d), Some(ext)) = (deadline, config.bound_time_extension) {
                     deadline = Some(d + ext);
                     bound_extension_taken = true;
@@ -2054,9 +2063,15 @@ fn solve_tree(
             }
         }
         // Fathom by the parent bound if the incumbent already dominates it. The
-        // region's valid lower bound is `parent_bound`.
+        // region's valid lower bound is `parent_bound`. At the root the box's part of it does
+        // so only without a gap: within the tolerance the first LP mostly has a tighter bound
+        // to report (MINLPLib ex8_2_1b, -979.17827 and not -979.1811).
         if let Some(inc) = incumbent {
-            if gap_closed(parent_bound.max(fl.floor), inc, config) {
+            let known = match node_count == 0 && parent_bound < inc {
+                true => of_record,
+                false => parent_bound,
+            };
+            if gap_closed(known.max(fl.floor), inc, config) {
                 contradicted |= whole == Some(inc)
                     && beats(inc, parent_bound)
                     && in_node_box(&incumbent_x, &base, fix);
@@ -6591,6 +6606,40 @@ mod tests {
             asserted += 1;
         }
         assert_eq!(asserted, 2);
+    }
+
+    /// [`box_floor`] ends the search before any LP where a point has its value. A point within
+    /// the tolerance of it does not, for the LP may have a tighter bound; and without a point
+    /// it is the bound of a search that had no time.
+    #[test]
+    fn the_floor_of_the_box_is_the_first_bound() {
+        let mut spec = xy_min_spec();
+        spec.global_lo[2] = 1.99; // the optimum is 2
+        let solve = |known: Option<f64>, spec: &SpatialKernelSpec, deadline, ext| {
+            let cfg = SpatialTreeConfig {
+                initial_incumbent: known,
+                gap_tol: 0.1,
+                abs_gap_tol: 0.1,
+                deadline,
+                bound_time_extension: ext,
+                ..SpatialTreeConfig::default()
+            };
+            solve_spatial_tree(spec, &cfg, &SimplexOptions::default())
+        };
+        let near = solve(Some(2.0), &spec, None, None);
+        assert_eq!((near.status, near.node_count), (TreeStatus::Optimal, 1));
+        assert!(near.bound >= 1.99 && near.n_lp_solves > 0, "{}", near.bound);
+        for known in [1.99, 1.98] {
+            let at = solve(Some(known), &spec, None, None);
+            assert_eq!((at.status, at.node_count), (TreeStatus::Optimal, 0));
+            assert_eq!((at.bound, at.n_lp_solves), (known, 0));
+        }
+        let now = Some(Instant::now());
+        let late = solve(None, &spec, now, Some(Duration::from_secs(30)));
+        assert_eq!((late.status, late.node_count), (TreeStatus::TimeLimit, 0));
+        assert_eq!((late.bound, late.bound_extension_s), (1.99, 0.0));
+        spec.global_lo[2] = -1e20;
+        assert_eq!(solve(None, &spec, now, None).bound, f64::NEG_INFINITY);
     }
 
     /// Regression (premature-fathom fix): a feasible leaf whose region bound does

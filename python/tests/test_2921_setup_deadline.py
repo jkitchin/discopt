@@ -57,6 +57,7 @@ def _expire_at(monkeypatch, phase, *, seen=None):
 PHASES = [
     "validating the model",
     "the presolve route",
+    "the class of the model",
     "the recentring check",
     "recording the declared model",
     "building the point check",

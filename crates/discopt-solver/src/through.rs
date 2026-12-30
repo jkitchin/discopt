@@ -74,20 +74,6 @@ impl Line {
         (self.terms.binary_search_by_key(&j, |(i, _)| *i).ok()).map(|k| &self.terms[k].1)
     }
 
-    /// `self - k other`
-    fn without(&self, other: &Line, k: &Q) -> Line {
-        let mut all: HashMap<usize, Q> = self.terms.iter().cloned().collect();
-        for (j, c) in &other.terms {
-            *all.entry(*j).or_insert_with(Q::zero) -= c * k;
-        }
-        let mut terms: Vec<(usize, Q)> = all.into_iter().filter(|(_, c)| !c.is_zero()).collect();
-        terms.sort_by_key(|(j, _)| *j);
-        Line {
-            terms,
-            constant: &self.constant - &other.constant * k,
-        }
-    }
-
     /// Its least value in the box, `None` for none.
     fn least(&self, bounds: &[(f64, f64)]) -> Option<Q> {
         let mut sum = self.constant.clone();
@@ -184,11 +170,16 @@ impl<'a> Rows<'a> {
         }
     }
 
-    /// A lower bound of `line` by the box, or by one row and the box.
+    /// A lower bound of `line` by the box, or by one row and the box: the best, or the first
+    /// that is above 0, for a divisor asks for no more. MINLPLib arki0021 has 3,186 divisors
+    /// `x >= 5e-5` and a row over all of them, which took 45 s here to say the same.
     pub(crate) fn least(&self, line: &Line) -> Option<Q> {
         let mut best = line.least(self.bounds);
         let (p, k) = line.terms.first()?;
         for (row, sense) in (self.of.get(p).into_iter().flatten()).map(|&i| &self.all[i]) {
+            if best.as_ref().is_some_and(|v| v.is_positive()) {
+                break;
+            }
             // `row = by * line + rest`, so `line >= -rest / by` where the sense has it so.
             let by = row.slope(*p).expect("a row of its column") / k;
             let from_below = match sense {
@@ -197,11 +188,32 @@ impl<'a> Rows<'a> {
                 ConstraintSense::Le => by.is_negative(),
             };
             if from_below {
-                let rest = row.without(line, &by).times(&-by.recip());
-                best = best.max(rest.least(self.bounds));
+                best = best.max(self.rest_least(row, line, &by));
             }
         }
         best
+    }
+
+    /// The least value of `line - row / by` in the box, `None` for none.
+    fn rest_least(&self, row: &Line, line: &Line, by: &Q) -> Option<Q> {
+        let mut own = line.terms.iter().peekable();
+        let mut sum = &line.constant - &row.constant / by;
+        for (j, a) in &row.terms {
+            while let Some((i, k)) = own.next_if(|(i, _)| i < j) {
+                sum += k * end(self.bounds[*i], !k.is_positive())?;
+            }
+            let mut k = -(a / by);
+            if let Some((_, own)) = own.next_if(|(i, _)| i == j) {
+                k += own;
+            }
+            if !k.is_zero() {
+                sum += &k * end(self.bounds[*j], !k.is_positive())?;
+            }
+        }
+        for (i, k) in own {
+            sum += k * end(self.bounds[*i], !k.is_positive())?;
+        }
+        Some(sum)
     }
 
     /// The shares over a divisor that is `column`, or `base` as a new column. The `above` stand
@@ -396,4 +408,67 @@ enum End {
     Least,
     /// For an integer column, the one that the line is largest at, or least for `false`.
     Loose(bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `line - row / by` over random boxes, by its terms and as one line.
+    #[test]
+    fn the_least_rest_is_that_of_the_difference() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut dice = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let (mut finite, mut open) = (0, 0);
+        for _ in 0..2000 {
+            let mut line = || {
+                let terms = (0..6).filter_map(|j| {
+                    let c = dice(7) as f64 - 3.0;
+                    (c != 0.0).then(|| (j, exact(c).unwrap()))
+                });
+                let terms = terms.collect();
+                let constant = exact(dice(9) as f64 - 4.0).unwrap();
+                Line { terms, constant }
+            };
+            let (row, own) = (line(), line());
+            let by = exact([-3.0, -0.5, 1.0, 2.0][dice(4) as usize]).unwrap();
+            let bounds: Vec<(f64, f64)> = (0..6)
+                .map(|_| {
+                    let low = dice(5) as f64 - 2.0;
+                    match dice(12) {
+                        0 => (low, f64::INFINITY),
+                        1 => (f64::NEG_INFINITY, low),
+                        _ => (low, low + dice(4) as f64),
+                    }
+                })
+                .collect();
+            let mut all: std::collections::BTreeMap<usize, Q> = own.terms.iter().cloned().collect();
+            for (j, c) in &row.terms {
+                *all.entry(*j).or_insert_with(Q::zero) -= c / &by;
+            }
+            let whole = Line {
+                terms: all.into_iter().filter(|(_, c)| !c.is_zero()).collect(),
+                constant: &own.constant - &row.constant / &by,
+            };
+            let rows = Rows {
+                all: Vec::new(),
+                of: HashMap::new(),
+                bounds: &bounds,
+                whole: vec![false; 6],
+            };
+            let least = rows.rest_least(&row, &own, &by);
+            assert_eq!(least, whole.least(&bounds), "{bounds:?}");
+            *(if least.is_some() {
+                &mut finite
+            } else {
+                &mut open
+            }) += 1;
+        }
+        assert!(finite > 500 && open > 200, "{finite} {open}");
+    }
 }

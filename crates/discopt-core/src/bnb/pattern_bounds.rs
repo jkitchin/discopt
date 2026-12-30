@@ -1225,7 +1225,7 @@ pub fn tighten(
             break;
         }
         out.dominated
-            .extend(dominate(&rows, &goal, &hidden, &mut w));
+            .extend(dominate(&rows, &goal, &hidden, &mut w, deadline));
         let worth = moved(&before, &w) > 0;
         if !worth {
             break;
@@ -1287,7 +1287,8 @@ fn hold(
         q.hold(row.slack, rest.0, w);
     }
     for &(x, degree) in uses {
-        if w.empty {
+        // Each reads the whole row: one of MINLPLib parabol_p, over 4,000 variables, took 60 s.
+        if w.empty || crate::clock::over(deadline) {
             return;
         }
         if degree >= 2 {
@@ -1334,12 +1335,21 @@ fn hold(
 /// has `A >= 0`, so that a smaller `x` keeps it, or holds for all `x >= U` whatever the other
 /// variables are, a point with `x > U` stays feasible with `x = U`, and is no worse. The second
 /// holds for `A (x - R) <= 0` with `A <= 0` and `U = R`, and for `A < 0` with a bounded `B`.
-fn dominate(rows: &[Row], goal: &Row, hidden: &BTreeSet<usize>, w: &mut Work) -> Vec<usize> {
+fn dominate(
+    rows: &[Row],
+    goal: &Row,
+    hidden: &BTreeSet<usize>,
+    w: &mut Work,
+    deadline: Option<Instant>,
+) -> Vec<usize> {
     let mut out = Vec::new();
     for x in 0..w.lo.len() {
         let ends = (w.lo[x] == f64::NEG_INFINITY, w.hi[x] == f64::INFINITY);
         if hidden.contains(&x) || !(ends.0 || ends.1) {
             continue;
+        }
+        if crate::clock::over(deadline) {
+            break; // each reads every row
         }
         let Some((c, _)) = split(goal, x) else {
             continue;
@@ -1416,4 +1426,93 @@ fn root(a: &Poly, b: &Poly) -> Option<f64> {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{BinOp, ConstraintRepr, ExprArena, ExprNode, VarInfo};
+
+    /// `min x` with `x y >= 1`, `x >= 0` open above, and `1 <= y <= 2`.
+    fn model() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let mut ids = Vec::new();
+        for (index, name) in ["x", "y"].into_iter().enumerate() {
+            ids.push(arena.add(ExprNode::Variable {
+                name: name.into(),
+                index,
+                size: 1,
+                shape: vec![],
+            }));
+        }
+        let (op, left, right) = (BinOp::Mul, ids[0], ids[1]);
+        let body = arena.add(ExprNode::BinaryOp { op, left, right });
+        let var = |name: &str, offset, lb, ub| VarInfo {
+            name: name.into(),
+            var_type: VarType::Continuous,
+            offset,
+            size: 1,
+            shape: vec![],
+            lb: vec![lb],
+            ub: vec![ub],
+        };
+        ModelRepr {
+            arena,
+            objective: ids[0],
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: 1.0,
+                name: None,
+            }],
+            variables: vec![var("x", 0, 0.0, f64::INFINITY), var("y", 1, 1.0, 2.0)],
+            n_vars: 2,
+        }
+    }
+
+    /// Each rule reads the whole row for each of its variables, and each row for each open
+    /// side: on MINLPLib parabol_p one call took 60 s of a limit of 30 s.
+    #[test]
+    fn the_rules_stop_at_the_deadline() {
+        let m = model();
+        let mut canon = Canon::new(&m, None);
+        let goal = canon.canon(m.objective, 0).unwrap();
+        let body = canon.canon(m.constraints[0].body, 0).unwrap();
+        let row = |id, sign, side: f64| {
+            let (mut poly, rest) = parts(&canon, id, sign);
+            if side != 0.0 {
+                poly.insert(vec![], (side, side));
+            }
+            Row {
+                poly,
+                rest,
+                slack: 0.0,
+                quad: None,
+            }
+        };
+        let (rows, goal) = ([row(body, -1.0, 1.0)], row(goal, 1.0, 0.0));
+        let whole = [false; 2];
+        let after = |deadline| {
+            let mut w = Work {
+                lo: vec![0.0, 1.0],
+                hi: vec![f64::INFINITY, 2.0],
+                whole: &whole,
+                empty: false,
+            };
+            hold(
+                &rows[0],
+                &[(0, 1), (1, 1)],
+                &canon,
+                &mut None,
+                &mut w,
+                deadline,
+            );
+            let closed = dominate(&rows, &goal, &BTreeSet::new(), &mut w, deadline);
+            (w.lo[0], w.hi[0], closed.len())
+        };
+        let (low, high, closed) = after(None);
+        assert!((low - 0.5).abs() < 1e-9 && high.is_finite() && closed == 1);
+        assert_eq!(after(Some(Instant::now())), (0.0, f64::INFINITY, 0));
+    }
 }

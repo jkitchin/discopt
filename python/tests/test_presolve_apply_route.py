@@ -13,6 +13,7 @@ the point back through the postsolve chain. These tests pin:
 * integer doubletons with an integral map and column singletons of long
   equalities (SCIP's multi-aggregation) are reduced, and the lifted point is
   integral and feasible;
+* the reduced model keeps the declared starting point, on the columns it keeps;
 * a reduced ``infeasible`` falls back to the original solve;
 * a lifted point the original rejects is not reported: the original is solved while
   time is left, and the point is withheld (#772 guard) once it is not.
@@ -66,6 +67,32 @@ def test_flag_is_default_on_and_opts_out(monkeypatch):
     assert not PA.apply_enabled()
     r = _chain().solve(time_limit=30)
     assert not str(r.algorithm_route or "").startswith(PREFIX)
+
+
+def test_the_reduced_model_keeps_the_declared_start(flag_on, monkeypatch):
+    """The early point search tries the start of the model it is given, and that is the reduced
+    one. Without its start MINLPLib ``camcns`` had no point after 30 s, with it one in 0.3 s."""
+    from discopt import _early_primal
+
+    seen = []
+
+    def look(model, **kwargs):
+        seen.append(([v.name for v in model._variables], dict(model._initial_point)))
+
+    monkeypatch.setattr(_early_primal, "run", look)
+    m = _chain()
+    m.minimize(0.0)  # a point is all it asks for
+    x, y, z = m._variables
+    # Nonlinear, so that it is no LP, and through the declared point.
+    m.subject_to(x * x * x - x <= 0.4)
+    m.set_initial_point({x: 1.25, y: 3.5, z: [4.0, -1.75]})
+    r = m.solve(time_limit=30)
+    assert str(r.algorithm_route).startswith(PREFIX), r.algorithm_route
+    assert r.status == "optimal"
+    [(names, start)] = seen
+    assert 0 < len(names) < 3
+    assert start == {k: v for k, v in m._initial_point.items() if k[0] in names}
+    assert start
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])

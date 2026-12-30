@@ -249,6 +249,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **What the comparison of this version with 0.18.0 on MINLPLib found.**
+  - The default solve again gives a point where the search ends without one. 0.18.0 looked for a point first; since the Rust solver is
+    the default, the look came last, and on large models never. It now goes before the search once the set-up took more than 5% of the limit.
+  - A start that you set was lost where the presolve took variables out of the model, and where the Rust solver narrowed the box
+    (`camcns`, `korcns`, `case_1scv2`).
+  - A model whose best point has the least value that the variables' bounds allow is `optimal` at once. That is any point under a
+    constant objective. `DISCOPT_BOX_FLOOR=0` turns it off.
+  - The time limit holds in more of the set-up: the look for a proof of convexity (up to 68 s with a limit of 10), the check of a point
+    near a pole (35 s on `elec200`), two rules of the presolve (`arki0021`, 58 s), and the clean-up of the final point, which took 115 s
+    on `parabol_p`.
 - **Objectives over variables without bounds.** Since the Rust solver is the default, `min x*exp(x) + cos(y) + z**3 - z**2`
   over free `x` and `y` ran to its limit without a bound, and so did many objectives that add an exponential, a sine or a logarithm to a
   polynomial. `x**k * exp(a*x + b)` now has its exact range, and the polynomial's least value counts beside the other terms. Of 24

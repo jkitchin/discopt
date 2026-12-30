@@ -21,6 +21,7 @@ use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::lp_dive::LpDive;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
+use crate::bnb::obj_floor::box_floor;
 use crate::bnb::point_check::{
     declared_bounds, operands, CheckedPoint, Completion, PointCheck, Region,
 };
@@ -2855,7 +2856,11 @@ fn search_spatial(
     let part = within("root tightening");
     let limit = Instant::now() + tightening_time(deadline);
     let work = is_deterministic().then(tightening_work);
-    let tight = (root_tighten_enabled())
+    // No point of the box is worth more: the tree says so before its first LP.
+    let best_of_box = incumbent.is_some_and(|v| {
+        v <= box_floor(&build.spec.c, &build.spec.global_lo, &build.spec.global_hi)
+    });
+    let tight = (root_tighten_enabled() && !best_of_box)
         .then(|| tighten_root_within(&build.spec, incumbent, &lp, Some(limit), work))
         .flatten();
     if let Some((lo, hi, _)) = tight {
@@ -3176,6 +3181,39 @@ mod tests {
             ..SolveOptions::default()
         };
         solve_spatial(m, &opts).unwrap()
+    }
+
+    /// The box alone bounds the objective, so a point of that value needs no node, no LP, and
+    /// no bound a little below it: any point under a constant objective, and one without
+    /// residual under a square. MINLPLib camcns had its point at 2 s and searched until 10 s.
+    #[test]
+    fn a_point_at_the_least_value_of_the_box_ends_the_search() {
+        let head = "g3 1 1 0\n 2 1 1 0 1\n 1 1\n 0 0\n 2 2 2\n 0 0 0 1\n 0 0 0 0 0\n 2 2\n 0 0\n \
+                    0 0 0 0 0\nC0\no2\nv0\nv1\n";
+        let tail = "r\n4 2\nb\n0 0 5\n0 0 5\nk1\n1\nJ0 2\n0 0\n1 0\nG0 2\n0 0\n1 0\n";
+        let square = "o5\no0\no2\nv0\nv1\nn-2\nn2\n";
+        for (sense, objective, value) in [
+            (0, "n3\n".to_string(), 3.0),
+            (1, "n3\n".to_string(), 3.0),
+            (0, square.to_string(), 0.0),
+            (1, format!("o16\n{square}"), 0.0),
+        ] {
+            let m = parse_nl(&format!("{head}O0 {sense}\n{objective}{tail}")).unwrap();
+            let opts = SolveOptions {
+                start: Some(vec![1.0, 2.0]),
+                ..SolveOptions::default()
+            };
+            let s = solve_spatial(&m, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert_eq!(
+                (s.nodes, s.objective, s.bound),
+                (0, Some(value), Some(value))
+            );
+            // Without the point the search has to find one, and ends with the same value.
+            let s = solve(&m);
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert!((s.objective.unwrap() - value).abs() <= 1e-6);
+        }
     }
 
     /// #2925: a point 5e-7 outside the row of `min c (x - 2), x >= 2` counts as 0. Where a gap of

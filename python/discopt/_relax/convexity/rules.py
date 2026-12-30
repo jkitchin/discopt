@@ -2423,6 +2423,7 @@ def classify_model_parts(
     use_certificate: bool = False,
     deadline: float | None = None,
     settle_on_deadline: bool = False,
+    until_unproven: bool = False,
 ) -> tuple[bool, list[bool]]:
     """:func:`classify_model`, returning ``(objective_convex, constraint_mask)``.
 
@@ -2434,6 +2435,9 @@ def classify_model_parts(
     left unproven, return the parts walked so far with every part not walked
     reported ``False`` instead of raising :class:`ConvexityBudgetExceeded` (#2600).
     Off by default: a per-part report would then name rows it never looked at.
+
+    ``until_unproven``: end at the first part without a proof, for a caller that asks about
+    the model alone. The mask then ends there.
     """
     _setup_clock.checkpoint("the convexity classification")
     return _run_with_deep_recursion(
@@ -2442,6 +2446,7 @@ def classify_model_parts(
             use_certificate=use_certificate,
             deadline=deadline,
             settle_on_deadline=settle_on_deadline,
+            until_unproven=until_unproven,
         ),
         depth_need=_recursion_headroom_need(model),
     )
@@ -2518,6 +2523,7 @@ def _classify_model_inner(
     use_certificate: bool = False,
     deadline: float | None = None,
     settle_on_deadline: bool = False,
+    until_unproven: bool = False,
 ) -> tuple[bool, list[bool]]:
     import time as _time
 
@@ -2581,6 +2587,9 @@ def _classify_model_inner(
         )
         return obj_convex, constraint_mask + [False] * (n_rows - walked)
 
+    if until_unproven and not obj_convex:
+        return False, []
+
     for c in model._constraints:
         if deadline is not None and _time.perf_counter() > deadline:
             return _settled(
@@ -2599,6 +2608,8 @@ def _classify_model_inner(
             constraint_mask.append(verdict)
         else:
             constraint_mask.append(False)
+        if until_unproven and not constraint_mask[-1]:
+            break
 
     return obj_convex, constraint_mask
 

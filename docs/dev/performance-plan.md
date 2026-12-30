@@ -33461,3 +33461,37 @@ What differs in the tables is where the clock cut a solve, but for this. The swi
 **A wrong reference in a test.** `undecided_retry_never_certifies_a_wrong_value` compared bounds with an incumbent that was better than the optimum by its feasibility tolerance (-8.625001246). The optimum is -8.625 (`x0 = -1`, `x1 = x2 = 7/4`, multiplier 9/2), and the test compares with that now, to 1e-9 where it was 1e-6.
 
 **A row rewritten for its right-hand side (review of [#2978](https://github.com/jkitchin/discopt/pull/2978)).** The presolve now also rewrites a row whose constants lose digits only once the right-hand side is taken off. Counted on 700 random models of MINLPLib below 300 kB: of 34,085 rows 285 are rewritten for another reason and none for this one. So it costs nothing there.
+
+## 296. This branch against 0.18.0 on MINLPLib, and what 0.18.0 did better (2026-12-30)
+
+All 1,609 models through `Model.solve()`, 10 s, one thread each, 4 at a time and the two versions in turns (`5564e0364` with `main` merged, against the released wheel).
+
+| | proved | median and SGM1 on the 674 that both prove | over 12 s | worst |
+|---|---|---|---|---|
+| 0.18.0 | 684 | 1.7 s, 2.08 | 64 | 53.6 s |
+| branch | 806 | 0.6 s, 1.05 | 23 | 57.9 s |
+
+6,764 bounds and values were compared with `minlplib.solu`, and no certificate is wrong. `emfl100_3_3` differs from its reference by 1.6e-5 relative in both versions. No crash, no hang. But 10 models were proved by 0.18.0 alone, and 81 had a point there alone (36 on the branch alone). With 30 s, 5 of the 10 are proved here too, and 42 of the 81 still had no point. The causes:
+
+**1. The point came last.** 0.18.0 ran the early pass (`_early_primal`) before anything else. The crate asks for it when its own search has nothing, which on a large model is after the limit. `_solve_by_crate` now asks before the spatial search once 5% of the limit is gone, and keeps the point beside the search; `Model.solve` takes it if the answer has none or a worse one. The pass counted its reading of the rows and its evaluator in its own 3 s, which is all of it on `pooling_sppc1pq`; that time now moves its end, up to half of what is left. Of the 42, 26 have a point at 30 s. `DISCOPT_HEUR_EARLY_PRIMAL=off` stops this too.
+
+**2. Starts that were lost.** The reduced model of the presolve did not carry the declared start, and the crate's narrowed box moved neither the start nor the finder's point into itself. `case_1scv2` lost the only point it was given.
+
+**3. A bound that the box gives (`DISCOPT_BOX_FLOOR`, default ON, `=0` opts out).** `camcns` has a constant objective, had its point at 2 s and searched until 10 s: a tree without an LP has no bound. It now begins with the least value of its linear objective over the box. The first version also ended a search within the tolerance of that value. That is a valid certificate, but a looser one: `ex8_2_1b` reported -979.1811 where its first LP gives -979.17827. So the box ends the search only where no gap is left. Panel, 5 s and 3 nodes, `deterministic=1`, 1,037 models below 60 kB: 145 bounds are better, `camcns` is proved and nothing lost (296 and 297), none past its reference. `cecil_13` and `nvs24` are worse where the clock cut both arms, and equal to the last digit with 60 s.
+
+**4. Set-up without a clock.** Each of these had a share of the limit and looked at the time too rarely: the exact rewrites before the convexity proof and the rows after its first failure (9 to 68 s: `mbtd`, `meanvar-orl400_05_e_7`, `pedigree_sim400`); the pole check, which swept the whole model for each pole and now sweeps what is below it (`elec200` 35 s to 0.04 s); `pattern_bounds` and `shares` (`arki0021`, 58 s).
+
+**5. The order of the direct repair.** `_min_norm_direct` gave SuperLU its symmetric order wherever `B B'` is smaller than `B' B`, by any margin. On `parabol_p` the two differ by 0.1% and that order takes 117 s and 152 million factor entries, against 0.12 s and 2.0 million. Both orders on the 391 systems of MINLPLib: any margin between 0.3 and 0.8 gets every one through, in 110 s together and 10.4 s at most. It is 0.5. With 1, as it was, `parabol_p` and `optmass` do not end in 12 s; without this order six do not.
+
+**Branching stays as it is (falsified).** `alkylation` and `ex7_2_1` are the two proofs that stay with 0.18.0, and both fall to a gap divided by the width of the variable. On 97 random models of the spatial search at 5 s that proves 34 where the rule of today proves 35: it wins `alkylation` and `wastewater05m1`, and loses `kall_congruentcircles_c72`, `kriging_peaks-full020` and `ex7_2_4`. Divided by the root's width it proves 36 of 89, but loses `ex1243`, and that is the rule that was turned down for `tanksize` (`DISCOPT_SCALE_FREE_BRANCHING`).
+
+**After the changes**, 10 s, the 808 models that either version had solved to optimality and the 272 others where the branch had no point:
+
+- 806 proved, as before. Gained: `camcns`, `gancns`, `chimera_mis-02`, `sssd22-08persp`, `crudeoil_pooling_ct4`. Lost: `kall_circlespolygons_c1p12`, `ball_mk4_05` and `ball_mk4_10`, all proved in the last 0.15 s before, and `tln6` and `sssd20-08`, which the build from before the changes does not prove either in some of its runs (`tln6` in 1 of 2, `sssd20-08` in 2 of 2). With `deterministic=1` both builds take the same nodes on them (7,650 and 7,475).
+- A point only in 0.18.0: 57 models, from 81. Over 12 s: 9 models, from 23, the worst 15.6 s from 57.9 s.
+- 800 certified values are within 1.2e-4 of their reference.
+- *Neutral where it should be:* the build from before against this one with `DISCOPT_BOX_FLOOR=0`, `deterministic=1`, 8 s, 300 random models that are proved: 297 have the same status, nodes, value and bound. The other 3 were cut by the clock.
+
+*Still open.* `alkylation` and `ex7_2_1` are proved by 0.18.0 only. 16 of the 42 models have no point at 30 s. A model file of 26 MB (`pedigree_sim2000`) takes 10 s to validate and 4 s to classify, neither of which can stop in the middle: 15 s with a limit of 10 (0.18.0: 39.6 s).
+
+**Tests that had stopped testing.** The debugger tests of `test_debug_adversarial.py` ran on a model that the first version of point 3 proved without a node. Two failed; the two on `hint` and `inject` still passed, and reached no search. All now use a model of 21 nodes, and those two assert that they were at a node. With it the trace of a maximization showed that its helper took the values for those of a minimization, which nine equal digits had hidden.

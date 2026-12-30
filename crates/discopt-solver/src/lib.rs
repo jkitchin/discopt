@@ -480,7 +480,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
             if found.empty { ", no point" } else { "" }
         ));
     }
-    let mut rest = remaining(opts, started);
+    let rest = remaining(opts, started);
     if found.empty {
         let mut answer = unstarted(model, opts);
         // A start within the tolerances says otherwise: then nothing is claimed.
@@ -490,26 +490,47 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         };
         return Ok(answer);
     }
-    let own = on_box(model, &found, &mut rest.start);
+    let (own, rest) = on_box(model, found, rest);
     let _form = stands_as_it_is(&own, model);
     search_nonlinear(&own, &rest)
 }
 
-/// `model` on the box of `found`, and `start` moved to where it is in there.
-fn on_box(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
+/// `opts` with the caller's points, the start and what the finder finds, moved by `to`. One
+/// with not one value per variable of the `n` stays, for the search to refuse.
+fn with_points_moved(
+    mut opts: SolveOptions,
+    n: usize,
+    to: impl Fn(Vec<f64>) -> Vec<f64> + Send + Sync + 'static,
+) -> SolveOptions {
+    let to = move |x: Vec<f64>| if x.len() == n { to(x) } else { x };
+    opts.start = opts.start.map(&to);
+    opts.finder = opts.finder.map(|f| f.then(move |x| to(x.to_vec())));
+    opts
+}
+
+/// `model` on the box of `found`, and `opts` with the caller's points moved to where they are
+/// in there.
+fn on_box(
+    model: &ModelRepr,
+    found: PatternBounds,
+    opts: SolveOptions,
+) -> (ModelRepr, SolveOptions) {
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
         (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
     }
-    if let Some(x) = start {
+    let ends = |j: usize| (own.variables[j].lb[0], own.variables[j].ub[0]);
+    let closed: Vec<_> = found.dominated.iter().map(|&j| (j, ends(j))).collect();
+    let opts = with_points_moved(opts, model.n_vars, move |mut x| {
         for &(j, turn) in &found.periods {
             x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
         }
-        for &j in &found.dominated {
-            x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
+        for &(j, (l, u)) in &closed {
+            x[j] = x[j].clamp(l, u);
         }
-    }
-    own
+        x
+    });
+    (own, opts)
 }
 
 /// By [`discopt_core::bnb::point_check::Completion::loose`].
@@ -1285,8 +1306,13 @@ fn spatial(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let mut opts = opts.clone();
-    let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
+    let (smaller, opts) = match closed_sides(model, opts) {
+        Some(found) => {
+            let (own, opts) = on_box(model, found, opts.clone());
+            (Some(own), opts)
+        }
+        None => (None, opts.clone()),
+    };
     let _form = smaller.as_ref().map(|own| stands_as_it_is(own, model));
     let model = smaller.as_ref().unwrap_or(model);
     // The search needs the time more.
@@ -1294,14 +1320,12 @@ fn spatial(
         .time_limit
         .and_then(|t| started.checked_add(clock::budget(t / 10)));
     let half = symmetry::halved(model, loose(&opts), share);
-    let mut own = remaining(&opts, started);
+    let own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
     };
-    own.start = own.start.map(|x| match x.len() == model.n_vars {
-        true => half.mirror(x),
-        false => x,
-    });
+    let flips = half.flips.clone();
+    let own = with_points_moved(own, model.n_vars, move |x| symmetry::mirror(&flips, x));
     let _part = within("half of the box, the rest is its mirror image");
     let _form = stands_as_it_is(&half.model, model);
     solve_spatial_with(&half.model, &own, Some(local))

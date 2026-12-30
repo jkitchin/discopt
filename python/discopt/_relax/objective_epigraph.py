@@ -84,7 +84,7 @@ Tawarmalani, Sahinidis (2005), "A polyhedral branch-and-cut approach to
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 
 import numpy as np
 
@@ -458,12 +458,13 @@ def _bulk_row_names(model, names) -> list[str]:
     return [name for name in names if name in used]
 
 
-def relax_objective_defining_equality(model):
+def relax_objective_defining_equality(model, deadline: Optional[Callable[[], bool]] = None):
     """Relax objective-defining equalities to their (exact) binding inequalities.
 
     Returns ``(model, changed)``. Every equality that matches the structural pattern in the
     module docstring and is convex once relaxed gets the binding sense, in a shallow copy of
-    ``model``; ``(model, False)`` when there is none.
+    ``model``; ``(model, False)`` when there is none, and once ``deadline``, which is asked at
+    each row, says so.
 
     The returned model never aliases the caller's constraint objects: new ``Constraint``
     objects replace the rewritten ones in a fresh ``_constraints`` list on a shallow-copied
@@ -500,6 +501,8 @@ def relax_objective_defining_equality(model):
     where: Dict[str, Optional[tuple[int, float]]] = dict.fromkeys(_bulk_row_names(model, push))
     affine_rows: set[int] = set()
     for ci, c in enumerate(model._constraints):
+        if deadline is not None and deadline():
+            return model, False
         if not isinstance(c, Constraint):
             # An indicator, a disjunction, a logical row or an SOS set: what it holds is not
             # read here, and it may be one of the columns.
@@ -531,6 +534,8 @@ def relax_objective_defining_equality(model):
         found = where.get(name)
         if found is None or found[0] in affine_rows or found[0] in relaxed:
             continue
+        if deadline is not None and deadline():
+            return model, False
         ci, a = found
         sense = ">=" if a * push[name] > 0.0 else "<="
         # #1520: no except. ``classify_expr`` answers ``Curvature.UNKNOWN`` when it cannot

@@ -13299,6 +13299,9 @@ class Model:
         # a route's. ``None`` (a model in no class of the crate, or one it refuses) and an
         # option it does not honour leave the model to the Python routes of ``solve_model``.
         _crate_res: Optional[SolveResult] = None
+        #: The verified point of the early pass, whoever asked for it: adopted below where the
+        #: solve ends without a point or with a worse one.
+        _early_seeds: list = []
         #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
@@ -13343,6 +13346,8 @@ class Model:
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
                 cut_callback=cut_callback,
+                spent=_spent,
+                keep=_early_seeds.append,
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve
@@ -13589,10 +13594,11 @@ class Model:
 
                 if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
-        _early_seed = None
+        _early_seed = _early_seeds[0] if _early_seeds else None
         _setup_clock.checkpoint("the early point pass")
         if (
             _crate_res is None
+            and _early_seed is None
             and not _fbbt_refuted
             and _x0_flat is None
             and _warm_start_state is None
@@ -13639,7 +13645,10 @@ class Model:
             _ep_classify(self)
             _ep_d = _ep_depth(self)
             _ep_left = time_limit - (_time.perf_counter() - _t_solve0)
-            _ep_budget = min(_ep.budget_seconds(time_limit), 0.5 * max(0.0, _ep_left))
+            _ep_point_only = _scalar_constant_objective(self) is not None
+            _ep_budget = min(
+                _ep.budget_seconds(time_limit, _ep_point_only), 0.5 * max(0.0, _ep_left)
+            )
             if _ep_budget > 0.0:
                 from discopt._relax.convexity.rules import _run_with_deep_recursion
                 from discopt.solver import _DEEP_SOLVE_DEPTH_GATE

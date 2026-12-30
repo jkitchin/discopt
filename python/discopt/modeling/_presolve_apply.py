@@ -69,6 +69,8 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 
+from discopt import _setup_clock
+
 if TYPE_CHECKING:
     from discopt.modeling.core import Model, SolveResult
 
@@ -236,6 +238,20 @@ def _reduction(
     return reduced_repr, chain, shrunk, None
 
 
+def _carry_start(model: "Model", reduced: "Model") -> None:
+    """Give ``reduced`` the declared starting point of ``model`` on the columns it keeps.
+
+    A variable that is left keeps its name and its elements; the values of the eliminated ones
+    follow from it. The early point search tries this point (#2493), and without it
+    MINLPLib ``camcns`` and ``gancns``, solved from their start in 0.3 s and 2 s, got no point
+    in 30 s.
+    """
+    kept = {v.name for v in reduced._variables}
+    reduced._initial_point = {
+        key: value for key, value in model._initial_point.items() if key[0] in kept
+    }
+
+
 def try_solve(
     model: "Model", solve_args: dict[str, Any], deadline: float
 ) -> "Optional[SolveResult]":
@@ -264,6 +280,8 @@ def try_solve(
     if reason is not None:
         logger.info("%s: not reducing %r (%s)", FLAG, model.name, reason)
         return None
+    # The class alone took 4 s and the copy below 3 s on MINLPLib pedigree_sim2000 (26 MB).
+    _setup_clock.checkpoint("the class of the model")
     t0 = time.perf_counter()
     try:
         from discopt._rust import model_to_repr
@@ -321,6 +339,7 @@ def try_solve(
     if reduced is None:
         reduced = model_from_repr(reduced_repr, model.name, allow_generated_names=True)
     reduced._presolve_reduced = True  # type: ignore[attr-defined]
+    _carry_start(model, reduced)
     rows_before, rows_after = int(pristine.n_constraints), int(reduced_repr.n_constraints)
     # Neither repr is read again: release them before the solve, whose peak memory
     # they would otherwise add to (acopf_caseactivsg25k_qcqp was killed at 4.5 GB).
