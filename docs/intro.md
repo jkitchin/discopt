@@ -135,7 +135,7 @@ print(result.confidence_intervals)
 | `pounce` (default)       | Pure-Rust Ipopt port               | Local solves of any continuous model or subproblem |
 | `ipopt` / `cyipopt`      | Ipopt via cyipopt                  | The same, with Ipopt's own code; needs `discopt[ipopt]` |
 | `simplex`                | In-house Rust simplex              | A MILP, on the engine behind the Rust solver; nonlinear subproblems stay on POUNCE |
-| `ipm` / `sparse_ipm`     | Back-compat aliases                | POUNCE for NLP/MINLP, the simplex for LP/MILP |
+| `ipm` / `sparse_ipm`     | Deprecated aliases of `pounce`     | Exactly `pounce`, with a `FutureWarning`; pass `pounce` |
 
 It names the solver of the nonlinear subproblems. LPs, MILPs and the LP of each node run
 on the in-house simplex whatever it says. Any value but the default also takes the model

@@ -64,11 +64,14 @@ class TestQPBackendSeam:
         assert abs(res.objective - 0.5) < 1e-4
         assert pounce_calls == [True]
 
+    @pytest.mark.usefixtures("python_routes")
     def test_ipm_alias_routes_to_pounce(self, monkeypatch):
-        # The deprecated "ipm" alias no longer opts into HiGHS — the QP path is
-        # HiGHS-free, so it routes to POUNCE like the default.
+        # The deprecated "ipm" alias is "pounce" (with a FutureWarning): the QP path is
+        # HiGHS-free and it routes to POUNCE. ``python_routes`` as for "pounce": the alias
+        # now reaches the crate exactly as "pounce" does.
         pounce_calls = _spy(monkeypatch, "_solve_qp_pounce")
-        res = _build_qp().solve(nlp_solver="ipm", time_limit=30)
+        with pytest.warns(FutureWarning, match="nlp_solver='ipm' is deprecated"):
+            res = _build_qp().solve(nlp_solver="ipm", time_limit=30)
         assert res.status == "optimal"
         assert abs(res.objective - 0.5) < 1e-4
         assert pounce_calls == [True]
