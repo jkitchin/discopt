@@ -498,7 +498,7 @@ impl<'a> ProvenConvex<'a> {
         let search = local.map(|solver| {
             let mut search = LocalSearch::new(model, solver, (lo.clone(), hi.clone()), deadline);
             search.limit = crate::clock::limit();
-            search.open(start, &mut points);
+            search.open(start, None, &mut points);
             centre = search.relaxed.clone();
             search
         });
@@ -798,6 +798,36 @@ impl<'a> Master<'_, 'a> {
         y.filter(|y| y.iter().all(|v| v.is_finite()))
     }
 
+    /// Solve the NLP with the integers of the best point fixed, from that point, if no NLP of
+    /// that choice of integers has been solved. A point of the MILP is kept as it is when it
+    /// keeps every term to the check's tolerance, and the search may then end with it: its
+    /// value is within the gap, but it stands where the tangents meet, not at the optimum of
+    /// its integers. The tutorial's `min sum (x_i - i)^2 + sum z_i` ended at 3.0000028 with
+    /// `x = (0, 1.9985, 2.9993)`; the NLP of its integers is at 3.
+    ///
+    /// The NLP's point is judged like every other, and kept only if it is better, so this
+    /// changes neither the bound nor which points are feasible.
+    pub(super) fn polish(&self, st: &mut State) {
+        if self.interrupted.load(Ordering::Relaxed) || crate::clock::raised() {
+            return;
+        }
+        let Some(x) = st.points.best.as_ref().map(|b| b.x.clone()) else {
+            return;
+        };
+        let at = self.convex.integer.iter();
+        let at: Vec<i64> = at.map(|&j| x[j].round() as i64).collect();
+        if !st.solved.insert(at) {
+            return;
+        }
+        if let Some(y) = self.fixed_nlp(st, &x) {
+            let before = st.points.value();
+            self.offer(st, &y);
+            if st.points.value() != before {
+                st.search.iter_mut().for_each(|s| s.improvements += 1);
+            }
+        }
+    }
+
     /// Is `value` within the gap of `bound`?
     pub(super) fn closed(&self, value: f64, bound: f64) -> bool {
         value - bound <= self.tolerance(value)
@@ -981,16 +1011,9 @@ impl<'a> Master<'_, 'a> {
                 infeasible = search(&mut bound, &mut root, &mut nodes);
             }
         }
-        let mut st = self.lock();
-        if bound.is_finite() && !infeasible {
-            st.points.settle(|v| self.closed(v, bound));
-        }
-        let value = st.points.value();
-        let status = if value.is_some_and(|v| bound.is_finite() && self.closed(v, bound)) {
-            SolveStatus::Optimal
-        } else if infeasible && value.is_none() {
-            SolveStatus::Infeasible
-        } else if self.interrupted.load(Ordering::Relaxed) {
+        // Why the search stopped, if not at a closed gap, is decided before the polish: its
+        // solve takes time, and running out of it there is not why the search ended.
+        let stopped = if self.interrupted.load(Ordering::Relaxed) {
             SolveStatus::Interrupted
         } else if self.left().is_zero() {
             SolveStatus::TimeLimit
@@ -999,9 +1022,41 @@ impl<'a> Master<'_, 'a> {
         } else {
             SolveStatus::Unresolved
         };
-        let known = !infeasible && bound.is_finite();
+        let mut st = self.lock();
+        if !infeasible {
+            self.polish(&mut st);
+        }
+        // #1296: a checked point below the bound by more than the tolerances proves the bound
+        // wrong. The search proves nothing then.
+        let contradicted = !infeasible
+            && bound.is_finite()
+            && (st.points.value()).is_some_and(|v| bound - v > self.tolerance(v) + VIOLATION);
+        if contradicted {
+            if let Some(log) = &self.opts.log {
+                log.line(
+                    "WARNING: a point of the model lies below a bound the search proved for it; \
+                     the search proves nothing (#1296)",
+                );
+            }
+        }
+        if bound.is_finite() && !infeasible && !contradicted {
+            st.points.settle(|v| self.closed(v, bound));
+        }
+        let value = st.points.value();
+        let status = if contradicted {
+            stopped // no better than a point's
+        } else if value.is_some_and(|v| bound.is_finite() && self.closed(v, bound)) {
+            SolveStatus::Optimal
+        } else if infeasible && value.is_none() {
+            SolveStatus::Infeasible
+        } else {
+            stopped
+        };
+        let known = !infeasible && bound.is_finite() && !contradicted;
         let root = root.filter(|_| known);
-        self.answer(&mut st, status, known.then_some(bound), root, nodes)
+        let mut answer = self.answer(&mut st, status, known.then_some(bound), root, nodes);
+        answer.bound_contradicted = contradicted;
+        answer
     }
 
     /// A bound from the multipliers of the first local solve ([`ConvexModel::dual_bound`]),

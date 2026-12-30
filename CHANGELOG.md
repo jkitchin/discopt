@@ -269,6 +269,16 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
+  outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
+  the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
+  `sum z <= 2` (the POUNCE tutorial) was `optimal` at 3.0000028 with `x = (0, 1.9985, 2.9993)`; it is now 3 at
+  `x = (0, 2, 3)`. Before the answer, the NLP with the best point's integers fixed is solved once, if that choice had
+  none. Of 30 random models of that class, 16 were more than 1e-7 from the optimum (up to 4.2e-6) and none is now.
+  Bounds and node counts are unchanged. The solve runs on the time that is left, and why a search stopped
+  (`time_limit`, `node_limit`) is decided before it, so only a closed gap turns into `optimal`. A checked point below
+  the convex route's bound by more than the tolerances now withdraws the bound and the certificate (#1296), as the
+  spatial route does.
 - **The missing-bound warning no longer calls a nonlinear disjunctive model linear.** `gdp_method="ldsda"` on a model whose
   disjuncts hold `exp`, squares and quotients returned `feasible` with no bound and warned "The model is linear, so no relaxation
   envelope is involved". The test for a linear model read only the ordinary rows, not those inside a disjunction or an indicator
@@ -293,8 +303,12 @@ The release procedure that produces these entries is documented in
   500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with
   it, until it ends. That model has a solution within 2.2% of the bound at time limits of 45 s and up. Of 85 continuous nonconvex models,
   78 of them MINLPLib's without a solution after 12 s, 24 have one after 30 s where 14 had. Where a local solve does not end in
-  the time limit, the bound at the limit is up to 0.4% looser; so it is for the largest pooling models of MINLPLib, which still have no
-  solution after 30 s. Models with integers are solved as before.
+  the time limit, the bound at the limit is up to 0.4% looser. Models with integers are solved as before.
+- **Large pooling models have a solution within seconds (#2981).** With the proportions of the pools held, what is left of such a model
+  is a linear program. The default solve now begins there where no local solve has a solution, and improves it by a series of linear
+  programs, in a fifth of the time and 10 s at most. All 27 `pooling_spp*` models of MINLPLib have a solution after 30 s where 2 had,
+  4 of them within 1% of the best known and 9 within 10%. The largest and most of the kind `stp` are still 20 to 90% away. No bound
+  is looser. It applies to any continuous model in which the variables that are multiplied fall into two such groups.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every

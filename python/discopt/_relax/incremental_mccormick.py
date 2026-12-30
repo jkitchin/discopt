@@ -856,6 +856,17 @@ class IncrementalMcCormickLP:
             self._prod_rows |= set(rs)
         for rs in self.affsq_rows.values():
             self._prod_rows |= set(rs)
+        # #2994 review: ``_patch`` re-bounds per node only the aux columns of these
+        # three maps. Any other aux column with a finite bound keeps ``base_bounds``,
+        # the bounds of the PROBE box, at every node. ``_validate`` refuses these
+        # unconditionally once its sampled boxes pass (see its last step).
+        _patched = {k[2] for k in self.bilin_rows} | {k[1] for k in self.mono_rows}
+        _patched |= {k[1] for k in self.affsq_rows}
+        self._stale_bound_cols = [
+            k
+            for k in range(self.n, self.ncol)
+            if k not in _patched and np.isfinite(self.base_bounds[k]).any()
+        ]
 
         # Fixed-pattern rewrite maps for the sparse ``_patch`` hot path: the base
         # CSR ``.data`` template, each product row's data-index span (to zero it,
@@ -1206,6 +1217,14 @@ class IncrementalMcCormickLP:
                     f"objective offset is box-dependent ({off_f} vs {self.obj_offset})"
                 )
         self._validated_regimes = frozenset(regimes)
+        # #2994 review: a sampled box that happens to agree with the probe box on an
+        # unpatched column proves nothing about the boxes it did not sample, so the
+        # passing comparison is not enough to admit a stale bound.
+        if self._stale_bound_cols:
+            raise ValueError(
+                f"unpatched aux column(s) {self._stale_bound_cols[:5]} with finite "
+                "bounds: the probe box's bounds would be reused at every node"
+            )
         self.ok = True
 
     # -- solve ------------------------------------------------------------- #

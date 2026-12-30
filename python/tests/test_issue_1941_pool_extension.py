@@ -92,6 +92,11 @@ def _rosenbrock():
 def test_switch_fires_and_keeps_the_bound_sound(monkeypatch, on):
     # #2015: the native kernel now takes this model; the test is about the Python tree.
     monkeypatch.setenv("DISCOPT_INCREMENTAL_POOL_EXTEND", on)
+    # With the even-sum-power lift on (default), the square ``(x1 - x0**2)**2`` is
+    # kept as ``t**2`` and this model certifies in a few nodes, before any node
+    # inherits the pool; the extension under test is reached only on the
+    # distributed form, so pin it.
+    monkeypatch.setenv("DISCOPT_LIFT_EVEN_SUM_POWERS", "0")
     # A short time limit, not ``max_nodes``: a node cap sends this model to the
     # native kernel, which has no McCormick pool. The switch fires at the first
     # pool-inheriting node, so the limit only bounds the test's cost.
