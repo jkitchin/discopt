@@ -31,15 +31,18 @@ shipped flags no build is ever truncated and no node solve reports
 from __future__ import annotations
 
 import time
+from fractions import Fraction
 from pathlib import Path
 
 import discopt._relax.milp_relaxation as mr_mod
+import discopt.solver_tuning as st
 import numpy as np
 import pytest
 from discopt import Model
 from discopt._relax.mccormick_lp import MccormickLPRelaxer
 from discopt._relax.milp_relaxation import MilpRelaxationResult
 from discopt._relax.model_utils import flat_variable_bounds
+from discopt._relax.uniform_relax import build_uniform_relaxation
 from discopt.modeling.core import from_nl
 
 CORPUS = Path(__file__).parent / "data" / "minlplib_nl"
@@ -87,7 +90,8 @@ def test_cut_short_floor_never_exceeds_the_unclamped_bound():
 
     The floor is the box-interval bound of the same column box the LP is solved
     over, and the LP feasible region is a subset of that box, so the clamped value
-    can never exceed the unclamped certified one.
+    can never exceed the optimum of the unclamped LP. Its certified bound is lower than that
+    by a rounding margin, so the full round takes the box's where that is higher.
     """
     model = from_nl(str(CORPUS / "bchoco06.nl"))
     lb, ub = flat_variable_bounds(model)
@@ -99,6 +103,35 @@ def test_cut_short_floor_never_exceeds_the_unclamped_bound():
 
     assert full.lower_bound is not None and cut.lower_bound is not None
     assert cut.lower_bound <= full.lower_bound + 1e-6 * max(1.0, abs(full.lower_bound))
+
+
+def test_a_full_round_reports_no_less_than_the_box():
+    """The bound of the root LP of ``bchoco06`` is -1.0000062 after its rounding to the safe
+    side, and the box alone proves -1."""
+    model = from_nl(str(CORPUS / "bchoco06.nl"))
+    lb, ub = flat_variable_bounds(model)
+    bounds = []
+    for on in (False, True):
+        token = st.set_current(st.SolverTuning(node_box_floor=on))
+        try:
+            bounds.append(MccormickLPRelaxer(model).solve_at_node(lb, ub, time_limit=30.0))
+        finally:
+            st.reset_current(token)
+    alone, both = bounds
+    assert alone.lower_bound <= both.lower_bound
+    assert -1.0 - 1e-15 <= both.lower_bound <= -1.0
+
+
+def test_the_bound_of_the_box_is_rounded_down():
+    """In doubles 0.1 + 0.2 + 0.3 is more than the three are."""
+    factors = (0.1, 0.2, 0.3)
+    m = Model()
+    xs = [m.continuous(f"x{j}", lb=1.0, ub=2.0) for j in range(3)]
+    m.minimize(sum(a * x for a, x in zip(factors, xs)))
+    exact = sum(Fraction(a) for a in factors)
+    assert Fraction(0.1 + 0.2 + 0.3) > exact  # not ``sum``, which compensates
+    floor = build_uniform_relaxation(m).model._objective_floor
+    assert exact - Fraction(1, 10**14) < Fraction(floor) <= exact
 
 
 def test_deadline_exit_takes_the_tighter_of_banked_dual_and_box_floor(monkeypatch):

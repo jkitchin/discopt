@@ -72,6 +72,9 @@ def test_run_checked_bills_a_callback_to_python_not_highs():
             self.cb()
             return "ok"
 
+        def getLp(self):
+            return highspy.HighsLp()
+
     h = _FakeHighs()
 
     def _slow():

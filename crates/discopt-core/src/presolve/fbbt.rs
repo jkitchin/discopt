@@ -932,6 +932,17 @@ fn collect_reachable(arena: &ExprArena, id: ExprId, scratch: &mut FwdScratch) {
     scratch.order.sort_unstable();
 }
 
+thread_local! {
+    static VISITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many nodes of expressions propagation has evaluated on this thread. The difference of
+/// two readings is the work in between, the same on every machine (as
+/// [`crate::work::lu_tally`]).
+pub fn nodes_visited() -> u64 {
+    VISITED.get()
+}
+
 /// Evaluate the nodes collected in `scratch.order` bottom-up.
 fn eval_collected<'a>(
     arena: &ExprArena,
@@ -939,6 +950,7 @@ fn eval_collected<'a>(
     scratch: &'a mut FwdScratch,
     counts: &[Option<usize>],
 ) -> &'a [Interval] {
+    VISITED.set(VISITED.get().wrapping_add(scratch.order.len() as u64));
     for k in 0..scratch.order.len() {
         let i = scratch.order[k];
         let v = eval_node_interval(arena, ExprId(i), var_bounds, &scratch.bounds, counts);

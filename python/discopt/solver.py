@@ -55138,9 +55138,15 @@ def _solve_miqp_bb(
     # :func:`_round_fix_resolve_attempt` so it is testable without racing a
     # wall-clock-bounded search to this gate.
     _round = _RoundBudget(time_limit)
+    _int_cols = np.array(
+        [j for off, sz in zip(int_offsets, int_sizes) for j in range(off, off + int(sz))],
+        dtype=np.intp,
+    )
 
     def _maybe_inject_snapped_or_rounded(x_row, node_lb_i, node_ub_i):
         """Snap-fix-resolve, then #1064 round-fix-resolve if the snap declines.
+
+        Returns the value of the snapped point, or ``None`` when there is none.
 
         Named apart from the MILP funnel's :func:`_maybe_inject_snapped` (#1344)
         because the two genuinely differ: this path carries the round-fix-resolve
@@ -55170,6 +55176,7 @@ def _solve_miqp_bb(
             Q=_Q_m,
         )
         how = "snapped"
+        snapped_value = None if inc is None else float(inc[0])
         if inc is None:
             # The snap path declined, i.e. this point is genuinely fractional.
             # The gate itself decides whether an attempt is affordable.
@@ -55195,7 +55202,7 @@ def _solve_miqp_bb(
             if inc is not None:
                 how = "rounded"
         if inc is None:
-            return
+            return None
         _verify_and_inject_candidate(
             tree,
             np.asarray(inc[1][:n_vars], dtype=np.float64) + _s,
@@ -55210,6 +55217,39 @@ def _solve_miqp_bb(
             log_prefix="MIQP-BB",
             how=how,
         )
+        return snapped_value
+
+    def _split_or_leave_open(i, lbs, sols, node_lb_i, node_ub_i, value):
+        """What to do with a node whose point is integral within the tolerance only.
+
+        The tree fathoms such a node at the value of its point. That is wrong when the
+        point has no integral realisation as good: a row with a coefficient of 3e5 moves by
+        3 within the tolerance of 1e-5. ``value`` is what the snapped point reaches, if
+        there is one. Returns the column to split at, the hint arm of the tree (#2163).
+        With no such column the node is left open, and its bound proves nothing.
+        """
+        nonlocal _gap_certified
+        if not np.isfinite(lbs[i]) or lbs[i] >= _SENTINEL_THRESHOLD:
+            return None
+        x = np.asarray(sols[i], dtype=np.float64)
+        off = np.abs(x[_int_cols] - np.round(x[_int_cols]))
+        if not off.size or not 0.0 < float(np.max(off)) <= 1e-5:
+            return None  # exactly integral, or the tree branches on it anyway
+        rounded = x.copy()
+        rounded[_int_cols] = np.round(x[_int_cols])
+        if _node_point_feasible(rounded, node_lb_i, node_ub_i):
+            return None
+        slack = max(abs_gap_tol, gap_tolerance * abs(lbs[i]))
+        if value is not None and value <= lbs[i] + slack:
+            return None
+        for k in np.argsort(-off, kind="stable"):
+            j = int(_int_cols[k])
+            low = np.floor(x[j])
+            if off[k] > 0.0 and node_lb_i[j] <= low and low + 1.0 <= node_ub_i[j]:
+                return j
+        lbs[i] = -np.inf
+        _gap_certified = False
+        return None
 
     def _handle_nonclean(i, lbs, sols, x_full, obj_val, node_lb_i, node_ub_i, excl):
         # A node whose QP relaxation did not cleanly converge (non-KKT, solver
@@ -55270,7 +55310,7 @@ def _solve_miqp_bb(
                 lbs[i] = float(obj_val)
                 _gap_certified = False
             if lbs[i] < _SENTINEL_THRESHOLD:
-                _maybe_inject_snapped_or_rounded(sols[i], node_lb_i, node_ub_i)
+                _snapped_values[i] = _maybe_inject_snapped_or_rounded(sols[i], node_lb_i, node_ub_i)
             return
         lb_c, ub_c = _clip_start_box(node_lb_i, node_ub_i)
         sols[i] = 0.5 * (lb_c + ub_c)
@@ -55300,7 +55340,9 @@ def _solve_miqp_bb(
                 lbs[i] = rec[1]
                 sols[i] = np.asarray(rec[2][:n_vars], dtype=np.float64) + _s
                 if lbs[i] < _SENTINEL_THRESHOLD:
-                    _maybe_inject_snapped_or_rounded(sols[i], node_lb_i, node_ub_i)
+                    _snapped_values[i] = _maybe_inject_snapped_or_rounded(
+                        sols[i], node_lb_i, node_ub_i
+                    )
             else:  # a mislabelled point: inconclusive, same as no answer.
                 lbs[i] = -np.inf
                 _gap_certified = False
@@ -55407,6 +55449,8 @@ def _solve_miqp_bb(
         # -- the flag has to be set there explicitly or a rigorous POUNCE Phase-1
         # verdict would be demoted to "unbounded" and lose a real certificate.
         result_excl = np.zeros(n_batch, dtype=bool)
+        _snapped_values: dict[int, Optional[float]] = {}
+        _splits: list[tuple[int, int]] = []
 
         for i in range(n_batch):
             node_lb = np.array(batch_lb[i])
@@ -55425,7 +55469,9 @@ def _solve_miqp_bb(
                 result_lbs[i] = lb_vals[i]
                 result_sols[i] = x_vals[i, :n_vars]
                 if result_lbs[i] < _SENTINEL_THRESHOLD:
-                    _maybe_inject_snapped_or_rounded(result_sols[i], node_lb, node_ub)
+                    _snapped_values[i] = _maybe_inject_snapped_or_rounded(
+                        result_sols[i], node_lb, node_ub
+                    )
             else:
                 # OPTIMAL-but-inconsistent or non-clean (iteration limit / crash):
                 # an untrusted bound. Keep the node open (POUNCE recovery), never a
@@ -55435,6 +55481,17 @@ def _solve_miqp_bb(
                 _handle_nonclean(
                     i, result_lbs, result_sols, x_seed, obj_seed, node_lb, node_ub, result_excl
                 )
+            _split = _split_or_leave_open(
+                i, result_lbs, result_sols, node_lb, node_ub, _snapped_values.get(i)
+            )
+            if _split is not None:
+                _splits.append((int(result_ids[i]), _split))
+
+        if _splits:
+            tree.set_branch_hints(
+                np.array([node for node, _ in _splits], dtype=np.int64),
+                np.array([j for _, j in _splits], dtype=np.int64),
+            )
 
         # Interactive debugger: steer point — relaxations solved, not imported.
         if _debug.fire(
