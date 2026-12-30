@@ -243,8 +243,8 @@ def _rule_based_params(analysis: dict) -> dict:
     params: dict = {"reasoning": []}
 
     # NLP solver selection. Both arms named "ipm" and called it a "pure-JAX IPM"
-    # -- an engine that no longer exists: `"ipm"` is a back-compat alias that
-    # resolves to POUNCE silently, so the advice was a true no-op described
+    # -- an engine that no longer exists: `"ipm"` is a deprecated alias that
+    # resolves to POUNCE (with a FutureWarning), so the advice was a no-op described
     # wrongly. Recommend the real default, and name cyipopt where it earns its
     # place (large and sparse, where MA27/MA57/MUMPS beat a dense factorization).
     if analysis["n_variables"] > 100:

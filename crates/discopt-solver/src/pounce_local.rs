@@ -15,7 +15,7 @@ use discopt_core::bnb::complement::{self, Pair};
 use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
-use discopt_core::bnb::spatial_solve::{Effort, LocalSolver};
+use discopt_core::bnb::spatial_solve::{Effort, LocalSolver, Paused};
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
@@ -83,6 +83,8 @@ pub struct PounceLocal {
     iterations: Cell<usize>,
     /// The multipliers of the last run that converged: rows, lower and upper bounds.
     last: RefCell<Option<Last>>,
+    /// Where the last run stood if its effort ended it, with the added columns and rows.
+    paused: RefCell<Option<Paused>>,
     /// The problem of the last [`LocalSolver::nearest`], and its variables.
     near: Option<(Vec<usize>, Box<PounceLocal>)>,
     /// Multipliers to start the runs from, and whether to keep [`Self::record`].
@@ -187,6 +189,7 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         added: None,
         iterations: Cell::new(0),
         last: RefCell::new(None),
+        paused: RefCell::new(None),
         near: None,
         warm: None,
         keep: false,
@@ -198,6 +201,27 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
         Ok((status, _)) if refused(status) => Err(OptionFault::Value(format!("{status:?}"))),
         Ok(_) => Ok(()),
     }
+}
+
+/// The barrier parameter that a point and the multipliers of its bounds stand for: the mean of
+/// the products of slack and multiplier, all of which a solve brings to that parameter. A run
+/// that goes on with another one begins anew: a pooling model of 792 variables, stopped every 61
+/// iterations, took 402 with this and had no answer after 793 with 1e-6 (#2981).
+fn barrier_at(p: &NlProblem, x: &[f64], (lower, upper): (&[f64], &[f64])) -> f64 {
+    let (mut sum, mut count) = (0.0, 0u32);
+    for (j, x) in x.iter().enumerate() {
+        let (l, u) = (p.x_l[j], p.x_u[j]);
+        if l == u {
+            continue; // no variable to POUNCE
+        }
+        for (open, slack, by) in [(l <= -OPEN, x - l, lower[j]), (u >= OPEN, u - x, upper[j])] {
+            if !open {
+                sum += (slack * by).max(0.0);
+                count += 1;
+            }
+        }
+    }
+    sum / f64::from(count.max(1))
 }
 
 /// Whether POUNCE did not start.
@@ -265,6 +289,7 @@ impl PounceLocal {
             added: None,
             iterations: Cell::new(0),
             last: RefCell::new(None),
+            paused: RefCell::new(None),
             near: None,
             warm: None,
             keep: false,
@@ -314,6 +339,7 @@ impl LocalSolver for PounceLocal {
     fn solve(&mut self, x0: &[f64], lo: &[f64], hi: &[f64], effort: Effort) -> Option<Vec<f64>> {
         // POUNCE takes neither an empty box nor one without a free variable. The second
         // holds one point, which the caller judges like any other.
+        *self.paused.borrow_mut() = None;
         if lo.iter().zip(hi).any(|(l, h)| l > h) {
             return None;
         }
@@ -407,6 +433,28 @@ impl LocalSolver for PounceLocal {
         self.iterations
             .set(self.iterations.get() + near.iterations.take());
         Some(x)
+    }
+
+    fn paused(&mut self) -> Option<Paused> {
+        self.paused.take()
+    }
+
+    fn resume(
+        &mut self,
+        from: &Paused,
+        lo: &[f64],
+        hi: &[f64],
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        self.warm = Some(Duals {
+            rows: from.rows.clone(),
+            lower: from.lower.clone(),
+            upper: from.upper.clone(),
+            barrier: Some(from.barrier),
+        });
+        let x = self.solve(&from.x[..self.n_vars], lo, hi, effort);
+        self.warm = None;
+        x
     }
 
     fn iterations(&self) -> usize {
@@ -1087,13 +1135,34 @@ impl PounceLocal {
             ApplicationReturnStatus::SolveSucceeded
                 | ApplicationReturnStatus::SolvedToAcceptableLevel
         );
+        let stopped = matches!(
+            status,
+            ApplicationReturnStatus::MaximumIterationsExceeded
+                | ApplicationReturnStatus::MaximumWallTimeExceeded
+        );
         let (lambda, bounds) = (nlp.final_lambda(), nlp.final_bound_multipliers());
-        if let (true, Some(x), Some(l), Some((a, b))) = (done, nlp.final_x(), lambda, bounds) {
+        let (Some(x), Some(rows), Some((lower, upper))) = (nlp.final_x(), lambda, bounds) else {
+            return;
+        };
+        if done {
             *self.last.borrow_mut() = Some(Last {
                 x: x.to_vec(),
-                rows: l.to_vec(),
-                lower: a.to_vec(),
-                upper: b.to_vec(),
+                rows: rows.to_vec(),
+                lower: lower.to_vec(),
+                upper: upper.to_vec(),
+            });
+        }
+        let known = [x, rows, lower, upper]
+            .into_iter()
+            .flatten()
+            .all(|v| v.is_finite());
+        if stopped && known {
+            *self.paused.borrow_mut() = Some(Paused {
+                x: x.to_vec(),
+                rows: rows.to_vec(),
+                lower: lower.to_vec(),
+                upper: upper.to_vec(),
+                barrier: barrier_at(nlp.problem(), x, (lower, upper)),
             });
         }
     }
@@ -1446,6 +1515,7 @@ fn build(
 mod tests {
     use super::*;
     use discopt_core::bnb::point_check::PointCheck;
+    use discopt_core::bnb::spatial_solve::{box_centre, root_box};
     use discopt_core::nl_parser::{parse_nl, parse_nl_file};
 
     fn corpus() -> Vec<(String, ModelRepr)> {
@@ -1619,6 +1689,55 @@ mod tests {
             .unwrap();
         assert_eq!(q[0], 2.0);
         assert!((q[1] - 2.0).abs() < 1e-6 && check.check(&q).unwrap().objective > at.objective);
+    }
+
+    /// #2981: stopped again and again and gone on with, a solve ends where it ends at once and
+    /// after about as many iterations. A new start from each point would be another solve.
+    #[test]
+    fn a_solve_that_is_stopped_goes_on() {
+        let (mut compared, mut stopped) = (0, 0);
+        for (name, m) in corpus() {
+            let Ok(mut local) = PounceLocal::new(&m) else {
+                continue;
+            };
+            let Some((lo, hi)) = root_box(&m, None) else {
+                continue;
+            };
+            let x0 = box_centre(&lo, &hi);
+            let whole = Effort {
+                time: Duration::from_secs(20),
+                iterations: Some(300),
+            };
+            let mut check = PointCheck::new(&m).unwrap();
+            let at_once = local.solve(&x0, &lo, &hi, whole);
+            let needed = local.iterations();
+            let converged = local.row_multipliers().is_some();
+            assert!(!converged || local.paused().is_none(), "{name}");
+            let Some(p) = at_once.and_then(|x| check.check(&x).ok()) else {
+                continue;
+            };
+            if !converged || needed < 20 {
+                continue;
+            }
+            let few = Effort {
+                iterations: Some(needed / 3),
+                ..whole
+            };
+            let mut x = local.solve(&x0, &lo, &hi, few);
+            while let Some(at) = local.paused() {
+                assert!(local.iterations() < 6 * needed, "{name} does not end");
+                stopped += 1;
+                x = local.resume(&at, &lo, &hi, few);
+            }
+            assert!(local.row_multipliers().is_some(), "{name} did not converge");
+            let q = check
+                .check(&x.unwrap())
+                .unwrap_or_else(|_| panic!("{name}"));
+            // Another local optimum is as good an answer; this only says that it is one.
+            let near = (p.objective - q.objective).abs() <= 1e-4 * p.objective.abs().max(1.0);
+            compared += usize::from(near);
+        }
+        assert!(stopped >= 10 && compared >= 5, "{stopped} {compared}");
     }
 
     /// The point of `x0^2 + x1^2 <= 4` nearest to some values, twice with one translation,

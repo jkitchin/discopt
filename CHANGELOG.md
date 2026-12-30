@@ -186,6 +186,21 @@ The release procedure that produces these entries is documented in
 
 ### Changed
 
+- **Retired heuristic keys raise.** `heuristics={"linear_shift_repair" | "nlp_diving" |
+  "mpec" | "objective_diving": ...}` and their `DISCOPT_HEUR_*` env flags were accepted
+  and did nothing: the first three switched heuristics of the native kernel's seed
+  stage, which went with the deleted automatic Python routes (cc69dab7c), and no solve
+  ever read `objective_diving`. Under the CLAUDE.md §5 "Retired" state the keys, their
+  `SolverTuning.heur_*` fields and the seed entry points (`linear_shift_candidate`,
+  `nlp_diving_candidates`, `mpec_candidates`, `undercover_candidates`,
+  `nonconvex_pump_candidates`, `startpoint_scope`) are deleted. Passing a retired key
+  (any value), or setting its env flag to anything but the opt-out, raises `ValueError`
+  naming the key and why (`solver_tuning.RETIRED_HEURISTIC_KEYS`). The env opt-out
+  (`0`/`off`/`false`) asks for what is now always so; it emits a `FutureWarning`
+  and the solve goes on. The standalone `discopt.heuristics`
+  functions of the same names are unchanged, and the `undercover` and
+  `nonconvex_pump` keys stay live (the heuristics-first phase runs them).
+
 - **Behaviour change: with a `cut_callback`, `optimal` can now come back as `feasible`, and `infeasible` as `unknown`.
   Pass the new `trust_cuts=True` to `Model.solve` to keep the old status (#2610).** A wrong cut can remove the optimum,
   and no check against known points rules that out, yet the result claimed a proof. Now a solve certifies nothing that
@@ -246,6 +261,11 @@ The release procedure that produces these entries is documented in
   nodes on the instances solved either way fall from 22,035 to 15,242.
 - **Linear-equality RLT rows are found by lookup instead of trying every pair (#2896).** The rows are the
   same; pinene50 spent 13 s of a 30 s solve on it.
+- **Known loss: the #2399 lyophilization GDP has no point at its 30 s limit again.** Since the Python routes the Rust
+  solver duplicates were removed (#2968), the default route (`rust-logic`) does not run the pre-root configuration wave and
+  ends `time_limit` with no incumbent; the Python spatial route still runs it and finds the 24537.24 schedule, but its
+  exit gate refuses that point (a row near a pole) and withdraws it. `test_issue_2399_reproducer_recovers_an_incumbent`
+  is skipped with this measurement until a route recovers it.
 
 ### Fixed
 
@@ -256,6 +276,19 @@ The release procedure that produces these entries is documented in
   `x = (0, 2, 3)`. Before the answer, the NLP with the best point's integers fixed is solved once, if that choice had
   none. Of 30 random models of that class, 16 were more than 1e-7 from the optimum (up to 4.2e-6) and none is now.
   Bounds and node counts are unchanged.
+- **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
+  `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
+  option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
+  names now become `"pounce"` where `Model.solve` and `solve_model` are entered, with a `FutureWarning`: the JAX interior-point
+  method they named is retired. Route, status and objective are now those of `"pounce"`; on a small MINLP the objective moved in its
+  last digit (`-6.2434535465051875` to `-6.243453546505186`) because the Rust solver now runs it. `solver="pounce"` now accepts them.
+- **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
+  had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
+  500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with
+  it, until it ends. That model has a solution within 2.2% of the bound at time limits of 45 s and up. Of 85 continuous nonconvex models,
+  78 of them MINLPLib's without a solution after 12 s, 24 have one after 30 s where 14 had. Where a local solve does not end in
+  the time limit, the bound at the limit is up to 0.4% looser; so it is for the largest pooling models of MINLPLib, which still have no
+  solution after 30 s. Models with integers are solved as before.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every

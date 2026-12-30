@@ -433,10 +433,8 @@ def publishes_heuristic_stats(solve: _F) -> _F:
             outer.applied if outer is not None else set(),
         )
         req_token = _milp_request.set(req)
-        from discopt._relax.primal_heuristics import startpoint_scope
-
         try:
-            with scope() as led, startpoint_scope():
+            with scope() as led:
                 result = solve(self, *args, **kwargs)
         finally:
             _milp_request.reset(req_token)

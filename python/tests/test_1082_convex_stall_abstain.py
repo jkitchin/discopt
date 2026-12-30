@@ -74,11 +74,18 @@ class TestFlagDefault:
         assert _convex_stall_abstain_enabled() is True
 
 
+#: #2968 removed the NLP-BB auto-pick: a convex MINLP with no Python-only option goes to
+#: the Rust crate, and one that declines the crate takes the Python spatial tree. The
+#: convex branch and bound the abstention lives on (``_solve_nlp_bb``) is now reached only
+#: by asking for it, so every solve here does.
+NLP_BB = {"nlp_bb": True}
+
+
 def _solve_tls2(time_limit=180.0):
     path = NL_DIR / "tls2.nl"
     assert path.exists(), f"missing corpus instance {path}"
     model = from_nl(str(path))
-    return model, solve_model(model, time_limit=time_limit)
+    return model, solve_model(model, time_limit=time_limit, **NLP_BB)
 
 
 class _InjectedStall:
@@ -263,7 +270,7 @@ def test_unseeded_solve_is_unchanged_by_the_flag(monkeypatch):
     for arm in ("0", "1"):
         monkeypatch.setenv(ABSTAIN_ENV, arm)
         results[arm] = solve_model(
-            from_nl(str(path)), time_limit=3600.0, max_nodes=100, deterministic=True
+            from_nl(str(path)), time_limit=3600.0, max_nodes=100, deterministic=True, **NLP_BB
         )
     off, on = results["0"], results["1"]
 
@@ -271,6 +278,7 @@ def test_unseeded_solve_is_unchanged_by_the_flag(monkeypatch):
     assert seen["convex"] > 0, "no convex node NLP ran -- the probe measured nothing"
     assert seen["stalled"] == 0, f"{seen['stalled']} node(s) stalled; the flag was not inert"
 
+    assert off.algorithm_route.startswith("nlp-bb"), off.algorithm_route
     assert off.status == on.status
     assert off.gap_certified is on.gap_certified
     assert off.node_count == on.node_count, (

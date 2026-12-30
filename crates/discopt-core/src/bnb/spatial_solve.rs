@@ -114,6 +114,15 @@ const HUNT_AT: Duration = Duration::from_secs(10);
 const HUNT_MAX: Duration = Duration::from_secs(10);
 
 const HUNT_SHARE: f64 = 0.15;
+/// Share of the time, `HUNT_MAX` at most, in which the first local solve goes on before the
+/// search where it was stopped without a point. The bounds are tightened with a point, so one
+/// before the search is worth more: with this share a pooling model ended at 5,430 where the
+/// later looks alone gave 4,242 (#2981).
+const FIRST_SHARE: f64 = 0.1;
+/// How long it goes on during the search, against the time since the last look for a point. Of
+/// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
+/// were up to 0.4% looser than without any of it, and up to 0.2% with this.
+const TURN_SHARE: f64 = 0.5;
 /// Part of the time left after it that the dive through the relaxation's linear programs has
 /// ([`LocalSearch::dive_relaxation`]).
 const DIVE_SHARE: f64 = 0.7;
@@ -230,6 +239,21 @@ impl From<Duration> for Effort {
     }
 }
 
+/// Where a [`LocalSolver`] stood when the end of its [`Effort`] stopped it, to go on from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Paused {
+    /// The point.
+    pub x: Vec<f64>,
+    /// The multipliers of the constraints there, as the solver counts them.
+    pub rows: Vec<f64>,
+    /// Those of the lower bounds of the variables.
+    pub lower: Vec<f64>,
+    /// Those of the upper bounds.
+    pub upper: Vec<f64>,
+    /// The barrier parameter.
+    pub barrier: f64,
+}
+
 /// Finds a feasible point near a start.
 ///
 /// The answer is not trusted: [`solve_spatial_with`] checks it on the model and drops
@@ -278,6 +302,24 @@ pub trait LocalSolver {
         _effort: Effort,
     ) -> Option<Vec<f64>> {
         None
+    }
+
+    /// Where the last call stood if the end of its effort stopped it; `None` where it ended by
+    /// itself, and where the solver cannot go on from there, as here.
+    fn paused(&mut self) -> Option<Paused> {
+        None
+    }
+
+    /// Go on with a call that was [`Self::paused`], in the same box, as if it had not been
+    /// stopped. Its answer is one of [`Self::solve`].
+    fn resume(
+        &mut self,
+        from: &Paused,
+        lo: &[f64],
+        hi: &[f64],
+        effort: Effort,
+    ) -> Option<Vec<f64>> {
+        self.solve(&from.x, lo, hi, effort)
     }
 
     /// Iterations of all calls so far.
@@ -1077,6 +1119,15 @@ impl Points<'_> {
     }
 }
 
+/// A local solve that the end of its effort stopped, in the box `lo..hi`.
+struct Unfinished {
+    at: Paused,
+    lo: Vec<f64>,
+    hi: Vec<f64>,
+    /// How many it has had.
+    iterations: usize,
+}
+
 /// Decides when the [`LocalSolver`] runs and from where.
 pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a> {
     model: &'a ModelRepr,
@@ -1112,6 +1163,11 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     pub(super) relaxed: Option<Vec<f64>>,
     /// Whether [`Self::hunt`] has run.
     hunted: bool,
+    /// The solve that [`Self::go_on`] goes on with, the starts of [`Self::many_starts`] so
+    /// far, and when the last look for a point ended.
+    unfinished: Option<Unfinished>,
+    starts: usize,
+    looked: (Instant, u64),
     /// [`Extra::near_points`].
     near_points: bool,
     /// [`Self::hunt_again`] too.
@@ -1196,6 +1252,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             improvements: 0,
             relaxed: None,
             hunted: false,
+            unfinished: None,
+            starts: 0,
+            looked: (Instant::now(), 0),
             near_points: false,
             hunted_again: false,
             finder: None,
@@ -1239,7 +1298,10 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             return self.near_node(x, incumbent?, points);
         }
         if self.hunted {
-            self.hunt_again(points)?;
+            match self.unfinished {
+                Some(_) => self.next_turn(points)?,
+                None => self.hunt_again(points)?,
+            };
             let best = points.best.as_ref()?;
             return Some((points.value()?, best.x.clone()));
         }
@@ -1550,15 +1612,91 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         [found, hooked].into_iter().flatten().reduce(f64::min)
     }
 
+    /// The work that goes in this much time, for what the clock ends otherwise.
+    fn work_in(&self, time: Duration) -> u64 {
+        match is_deterministic() {
+            true => (time.as_secs_f64() * SECOND as f64) as u64,
+            false => u64::MAX,
+        }
+    }
+
+    /// Go on with the local solve that is [`Self::unfinished`] until it ends by itself, or `end`,
+    /// or for this much work. The value of the best point it gives.
+    fn go_on(&mut self, end: Instant, work: u64, points: &mut Points) -> Option<f64> {
+        let (before, mut best) = (self.work(), None);
+        while let Some(solve) = self.unfinished.take() {
+            let time = end.saturating_duration_since(Instant::now());
+            let past = crate::clock::past(end) || time.is_zero();
+            if past || self.work().saturating_sub(before) >= work {
+                self.unfinished = Some(solve);
+                break;
+            }
+            let rest = LOCAL_ITERATIONS_MAX - solve.iterations;
+            let effort = Effort {
+                time: budget(time.min(LOCAL_CALL_MAX)),
+                iterations: Some(rest.min(self.most_iterations())),
+            };
+            let had = self.solver.iterations();
+            let x = (self.solver).resume(&solve.at, &solve.lo, &solve.hi, effort);
+            self.calls += 1;
+            let value = x.and_then(|x| points.offer(&x));
+            best = [best, value].into_iter().flatten().reduce(f64::min);
+            let iterations = solve.iterations + self.solver.iterations().saturating_sub(had);
+            let more = solve.iterations < iterations && iterations < LOCAL_ITERATIONS_MAX;
+            self.unfinished = self.solver.paused().filter(|_| more).map(|at| Unfinished {
+                at,
+                iterations,
+                ..solve
+            });
+        }
+        best
+    }
+
+    /// Before the search: the first local solve was stopped without a point, so go on with it.
+    fn first_turn(&mut self, points: &mut Points) -> Option<f64> {
+        self.unfinished.as_ref()?;
+        let mark = self.mark();
+        let left = (self.whole()).map(|whole| whole.saturating_sub(self.elapsed_at(mark.0)));
+        let time = left.map_or(HUNT_MAX, |left| HUNT_MAX.min(left.mul_f64(FIRST_SHARE)));
+        let found = self.go_on(stage_end(mark.0 + time), self.work_in(time), points);
+        // Like the later looks, it does not count against the calls during the search.
+        self.spent += self.since(mark);
+        self.improvements += usize::from(found.is_some());
+        found
+    }
+
+    /// How long a solve that was stopped goes on now.
+    fn turn(&self) -> Duration {
+        self.since(self.looked).mul_f64(TURN_SHARE)
+    }
+
+    /// There is no point yet, and a local solve that was stopped: go on with it for one
+    /// [`Self::turn`], and from other starts if it ends without one.
+    fn next_turn(&mut self, points: &mut Points) -> Option<f64> {
+        let (mark, time) = (self.mark(), self.turn());
+        let end = stage_end(mark.0 + time);
+        let end = self.deadline.map_or(end, |d| end.min(d));
+        let found = self.many_starts(end, self.work_in(time), points);
+        self.spent += self.since(mark);
+        self.improvements += usize::from(found.is_some());
+        self.looked = self.mark();
+        found
+    }
+
     /// The local solves from the middle of the box and near the points of the search gave
     /// nothing: look further, for a share of the time. Ends at the first point.
     pub(super) fn hunt(&mut self, points: &mut Points) -> Option<f64> {
         self.hunted = true;
         let mark = self.mark();
         let begun = mark.0;
-        let time = self.deadline.map_or(HUNT_MAX, |d| {
-            HUNT_MAX.min(d.saturating_duration_since(begun).mul_f64(HUNT_SHARE))
-        });
+        let left = (self.whole()).map(|whole| whole.saturating_sub(self.elapsed_at(begun)));
+        let time = left.map_or(HUNT_MAX, |left| HUNT_MAX.min(left.mul_f64(HUNT_SHARE)));
+        // One that was stopped has a turn of its own length here, as it has later.
+        let turn = self.turn().min(left.unwrap_or(HUNT_MAX)).min(HUNT_MAX);
+        let time = match self.unfinished {
+            Some(_) => time.max(turn),
+            None => time,
+        };
         // Under `determine` each step ends on its own count of rounds, starts or leaves.
         let at = |share: f64| stage_end(begun + time.mul_f64(share));
         let found = if self.integer.contains(&true) {
@@ -1574,7 +1712,10 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 .or_else(|| self.descend(steps, end, points))
                 .or_else(|| self.undercover(end, points))
         } else {
-            self.many_starts(at(1.0), points)
+            // Another start first: also where it is stopped it can end at a point.
+            let end = at(1.0);
+            self.next_start(end, points)
+                .or_else(|| self.many_starts(end, self.work_in(time), points))
         };
         let found = found.or_else(|| {
             // It ends on a share of the time and on nothing else, so under `determine` it
@@ -1593,6 +1734,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         // What it costs does not count against the calls during the search.
         self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
+        self.looked = self.mark();
         found
     }
 
@@ -1930,14 +2072,37 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         None
     }
 
-    /// Local solves from points spread over the box, where it is open near 0.
-    fn many_starts(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
-        let (lo, hi) = (self.lo.clone(), self.hi.clone());
-        self.starts_within((&lo, &hi), end, usize::MAX, points)
+    /// Local solves from points spread over the box, where it is open near 0, one after the end
+    /// of the other: one that was stopped is gone on with, for this much work in all.
+    ///
+    /// A large model has fewer iterations for a call than a solve takes. Then a new start each
+    /// time, stopped as well, found nothing in any time: 61 iterations a call on a pooling model
+    /// that takes 400 to 500 (#2981).
+    fn many_starts(&mut self, end: Instant, work: u64, points: &mut Points) -> Option<f64> {
+        let before = self.work();
+        loop {
+            let rest = work.saturating_sub(self.work().saturating_sub(before));
+            let found = self.go_on(end, rest, points);
+            let stop = found.is_some() || self.unfinished.is_some();
+            if stop || self.starts >= MAX_STARTS || crate::clock::past(end) {
+                return found;
+            }
+            if let Some(v) = self.next_start(end, points) {
+                return Some(v);
+            }
+        }
     }
 
-    /// [`Self::many_starts`] with the variables that `lo..hi` fixes held there, for `work`
-    /// iterations.
+    /// One of them, for one call.
+    fn next_start(&mut self, end: Instant, points: &mut Points) -> Option<f64> {
+        let (lo, hi) = (self.lo.clone(), self.hi.clone());
+        let x0 = self.anywhere(self.starts);
+        self.starts += 1;
+        self.try_from(&x0, (&lo, &hi), end, points)
+    }
+
+    /// Local solves from points spread over the box with the variables that `lo..hi` fixes held
+    /// there, for `work` iterations.
     fn starts_within(
         &mut self,
         (lo, hi): (&[f64], &[f64]),
@@ -1990,12 +2155,14 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let x0 = self.middle(0.0);
         if !self.integer.contains(&true) {
             let found = self.improve_near(&x0, false, None, points).map(|(v, _)| v);
-            return found.or_else(|| {
+            let found = found.or_else(|| {
                 self.room = false;
                 let (lo, hi) = (self.lo.clone(), self.hi.clone());
                 let end = self.few_starts_end();
                 self.starts_within((&lo, &hi), end, self.few_starts(), points)
             });
+            // These are short, and where one of them has a point the search can begin.
+            return found.or_else(|| self.first_turn(points));
         }
         let now = self.mark();
         let before = self.work();
@@ -2123,8 +2290,19 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             false => self.without_room((x0, lo, hi), effort, near),
         };
         let calls = self.solves() as usize;
-        if self.solver.iterations().saturating_sub(before) >= calls * self.iterations {
+        let iterations = self.solver.iterations().saturating_sub(before);
+        if iterations >= calls * self.iterations {
             self.iterations = (2 * self.iterations).min(LOCAL_ITERATIONS_MAX);
+        }
+        // Of a model with integers or complementarity rows it is one assignment of many.
+        let whole = self.pairs.is_empty() && !self.integer.contains(&true);
+        if whole && self.unfinished.is_none() && iterations < LOCAL_ITERATIONS_MAX {
+            self.unfinished = self.solver.paused().map(|at| Unfinished {
+                at,
+                lo: lo.to_vec(),
+                hi: hi.to_vec(),
+                iterations,
+            });
         }
         found
     }
@@ -3894,6 +4072,194 @@ mod tests {
         fn iterations(&self) -> usize {
             self.done
         }
+    }
+
+    /// A solver that takes `need` iterations from a start to `answer`, however often it is
+    /// stopped if it can go on; the starts, and the calls that went on.
+    struct Stoppable {
+        need: usize,
+        answer: Vec<f64>,
+        goes_on: bool,
+        had: usize,
+        starts: usize,
+        resumed: usize,
+        done: usize,
+    }
+
+    impl Stoppable {
+        fn new(need: usize, answer: Vec<f64>, goes_on: bool) -> Self {
+            Stoppable {
+                need,
+                answer,
+                goes_on,
+                had: 0,
+                starts: 0,
+                resumed: 0,
+                done: 0,
+            }
+        }
+
+        fn call(&mut self, x: &[f64], e: Effort) -> Option<Vec<f64>> {
+            let most = e.iterations.unwrap().min(self.need - self.had);
+            (self.had, self.done) = (self.had + most, self.done + most);
+            match self.had == self.need {
+                true => Some(self.answer.clone()),
+                false => Some(x.to_vec()),
+            }
+        }
+    }
+
+    impl LocalSolver for Stoppable {
+        fn solve(&mut self, x: &[f64], _: &[f64], _: &[f64], e: Effort) -> Option<Vec<f64>> {
+            (self.had, self.starts) = (0, self.starts + 1);
+            self.call(x, e)
+        }
+
+        fn paused(&mut self) -> Option<Paused> {
+            (self.goes_on && self.had < self.need).then(|| Paused {
+                x: vec![f64::NAN; self.answer.len()],
+                rows: vec![self.had as f64],
+                lower: vec![],
+                upper: vec![],
+                barrier: 0.1,
+            })
+        }
+
+        fn resume(&mut self, at: &Paused, _: &[f64], _: &[f64], e: Effort) -> Option<Vec<f64>> {
+            (self.had, self.resumed) = (at.rows[0] as usize, self.resumed + 1);
+            self.call(&at.x, e)
+        }
+
+        fn iterations(&self) -> usize {
+            self.done
+        }
+    }
+
+    fn no_points(m: &ModelRepr) -> Points<'_> {
+        Points {
+            check: PointCheck::new(m).unwrap(),
+            count: 0,
+            sign: 1.0,
+            offset: 0.0,
+            best: None,
+            tidy: None,
+            judge: None,
+            first: None,
+            gap: (1e-4, 1e-6),
+        }
+    }
+
+    /// #2981: a model so large that a call has fewer iterations than a solve takes. The solve
+    /// that was stopped is gone on with, where every new start would be stopped as well.
+    #[test]
+    fn a_solve_that_was_stopped_is_gone_on_with() {
+        let m = load("dispatch");
+        let best = solve(&m).x.unwrap();
+        // The size of the model, the need of one solve, whether it can go on, whether it ends at
+        // a point, and what is expected: whether there is one, and how many starts.
+        for (size, need, goes_on, good, found, starts) in [
+            (30_000, 200, true, true, true, 2..=2),
+            (30_000, 200, false, true, false, 3..=1 + MAX_STARTS),
+            (30_000, 100, true, false, false, 3..=1 + MAX_STARTS),
+            // One that does not end is given up, and there is time for others.
+            (2_000, usize::MAX, true, true, false, 2..=1 + MAX_STARTS),
+        ] {
+            // By work, so that no pause of the machine ends a look.
+            let _determined = crate::clock::determine(true, Some(Duration::from_secs(600)));
+            let mut points = no_points(&m);
+            let answer = match good {
+                true => best.clone(),
+                false => vec![1e6; m.n_vars],
+            };
+            let mut solver = Stoppable::new(need, answer, goes_on);
+            let bounds = root_box(&m, None).unwrap();
+            let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
+            search.limit = crate::clock::limit();
+            search.size = size;
+            assert!(search.most_iterations() < need);
+            let x = vec![0.0; m.n_vars];
+            let opened = search.improve_near(&x, false, None, &mut points);
+            assert!(opened.is_none());
+            search.hunt(&mut points);
+            let case = format!("{size} {need} {goes_on} {good}: {} starts", solver.starts);
+            assert_eq!(points.best.is_some(), found, "{case}");
+            assert_eq!(solver.resumed > 0, goes_on, "{case}");
+            assert!(starts.contains(&solver.starts), "{case}");
+        }
+    }
+
+    /// Before the search the first solve goes on for a tenth of the time: 6 s here, for one that
+    /// takes 5 and for one that takes 9.
+    #[test]
+    fn a_stopped_solve_goes_on_before_the_search() {
+        let m = load("dispatch");
+        let best = solve(&m).x.unwrap();
+        for (need, found) in [(160, true), (300, false)] {
+            let _determined = crate::clock::determine(true, Some(Duration::from_secs(60)));
+            let mut points = no_points(&m);
+            let mut solver = Stoppable::new(need, best.clone(), true);
+            let bounds = root_box(&m, None).unwrap();
+            let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
+            search.limit = crate::clock::limit();
+            search.size = 30_000;
+            search.open(None, &mut points);
+            assert_eq!(points.best.is_some(), found, "{need}");
+            assert!(search.solver.resumed > 0, "{need}");
+            // One that has not ended is kept for the search.
+            assert_eq!(search.unfinished.is_none(), found, "{need}");
+        }
+    }
+
+    /// The first look is half as long as what went before it: 10 s after 20 of 40 here, for a
+    /// solve that takes 8 more. A share of the time that is left would end it after 3.
+    #[test]
+    fn the_first_look_is_longer_where_a_solve_was_stopped() {
+        let m = load("dispatch");
+        let best = solve(&m).x.unwrap();
+        for (need, found) in [(300, true), (500, false)] {
+            let _determined = crate::clock::determine(true, Some(Duration::from_secs(40)));
+            let mut points = no_points(&m);
+            let mut solver = Stoppable::new(need, best.clone(), true);
+            let bounds = root_box(&m, None).unwrap();
+            let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
+            search.limit = crate::clock::limit();
+            search.size = 30_000;
+            let x = vec![0.0; m.n_vars];
+            assert!(search.improve_near(&x, false, None, &mut points).is_none());
+            search.nodes = (20 * SECOND / node_work(search.size)) as usize;
+            search.hunt(&mut points);
+            assert_eq!(points.best.is_some(), found, "{need}");
+            assert_eq!(solver.starts, 2, "{need}");
+        }
+    }
+
+    /// What the first look had no time for goes on in turns with the tree.
+    #[test]
+    fn a_solve_goes_on_in_turns_with_the_tree() {
+        let m = load("dispatch");
+        let best = solve(&m).x.unwrap();
+        let _determined = crate::clock::determine(true, Some(Duration::from_secs(40)));
+        let mut points = no_points(&m);
+        let mut solver = Stoppable::new(1000, best.clone(), true);
+        let bounds = root_box(&m, None).unwrap();
+        let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
+        search.limit = crate::clock::limit();
+        search.size = 30_000;
+        let x = vec![0.0; m.n_vars];
+        assert!(search.improve_near(&x, false, None, &mut points).is_none());
+        assert!(search.hunt(&mut points).is_none());
+        // The tree did nothing yet, so there is no turn. Then a second of work at a time.
+        let had = search.solver.resumed;
+        assert!(search.next_turn(&mut points).is_none());
+        assert_eq!(search.solver.resumed, had);
+        let mut turns = 0;
+        while points.best.is_none() && turns < 100 {
+            search.nodes += (SECOND / node_work(search.size)) as usize;
+            search.during(&x, None, &mut points);
+            turns += 1;
+        }
+        assert!((2..100).contains(&turns), "{turns}");
+        assert_eq!(points.best.unwrap().x, best);
     }
 
     #[test]

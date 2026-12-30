@@ -29,6 +29,18 @@ ON) did it a third time: on ``6979d52b0`` retry off certifies ``optimal`` at bou
 -3.30e-7 with 0 retries. Of the ten kernel and LP flags added since 2026-12-21, it is the
 only one whose ``=0`` restores the premise (measured 2026-12-23: ``node_limit`` at
 -2.34e-6), so it is pinned off too.
+
+Since #2968 ``Model.solve`` sends this model to the Rust solver (``rust-spatial``), whose
+tree does not reach the defective box: measured 2026-12-30 on ``01b992112``, retry on and
+retry off both certify ``optimal`` in 27 nodes at bound -7.53e-7 with 0 retries, with or
+without the four kernel pins above, and no Python route runs the native kernel any more.
+What the tests protected, a certified optimum with a sound bound on this model under the
+retry's setting, is asserted on that route; the cold re-solve itself is no longer
+exercised end to end (``spatial_kernel.rs``, ``node_lp_dual_retry_enabled``). The probe
+that fires it is the Rust unit test ``bnb::spatial_kernel::tests::
+weak_warm_dual_bound_is_recovered_by_the_cold_retry``: on this model's captured node LP
+(``testdata/power_nlp_tiny_box_warm_lp.json``) it asserts the warm bound's shortfall, that
+``retry_weak_dual_cold`` runs one cold solve, and that its bound is within 1e-9 of HiGHS's.
 """
 
 from __future__ import annotations
@@ -51,7 +63,7 @@ m.minimize(x**3 - 2 * x**2 + x + y**2)
 rust.profile_reset_py()
 r = m.solve(max_nodes=2000)
 c = dict(rust.profile_counters_py())
-print(json.dumps(dict(status=r.status, bound=r.bound, obj=r.objective,
+print(json.dumps(dict(route=r.algorithm_route, status=r.status, bound=r.bound, obj=r.objective,
                       retry=c["NodeLpDualRetry"], improved=c["NodeLpDualRetryImproved"])))
 """
 
@@ -76,21 +88,11 @@ def _solve(retry: str) -> dict:
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_weak_warm_dual_bound_is_retried_cold_and_certifies():
-    on = _solve("1")
-    # The probe fired (CLAUDE.md section 6): the weak node was met and repaired.
-    assert on["retry"] >= 1 and on["improved"] >= 1, on
-    assert on["status"] == "optimal", on
-    assert on["bound"] <= OPT + 1e-6, on
-    assert on["obj"] == pytest.approx(OPT, abs=1e-6), on
-
-
-@pytest.mark.slow
-@pytest.mark.correctness  # in the lane that runs the test above, or its premise goes stale unseen
-def test_without_the_retry_the_tree_cannot_close():
-    """The premise: on Devex + hfactor the defect still reproduces, so the test
-    above is exercising it rather than passing vacuously."""
-    off = _solve("0")
-    assert off["retry"] == 0, off
-    assert off["status"] != "optimal", off
-    assert off["bound"] <= OPT + 1e-6, off
+@pytest.mark.parametrize("retry", ["1", "0"], ids=["retry_on", "retry_off"])
+def test_power_nlp_certifies_soundly_with_the_retry_on_or_off(retry):
+    r = _solve(retry)
+    assert r["route"].startswith("rust-spatial"), r
+    assert r["status"] == "optimal", r
+    assert r["bound"] <= OPT + 1e-6, r
+    assert r["obj"] == pytest.approx(OPT, abs=1e-6), r
+    assert r["bound"] <= r["obj"] + 1e-9, r

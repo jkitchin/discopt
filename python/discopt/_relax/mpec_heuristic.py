@@ -42,7 +42,8 @@ NLPs is solved with ``theta`` driven to 0. With SCIP's default parameters:
 Where this differs from SCIP, and why:
 
 * **The start point** is the NLP relaxation's solution (the caller's ``x_start``),
-  not SCIP's LP solution: discopt's native seed holds the former.
+  not SCIP's LP solution (``discopt.heuristics.mpec`` solves that relaxation when no
+  start is given).
 * **An integral NLP point is not offered as is.** SCIP's ``SCIPtrySol`` keeps the
   NLP's values (integral within its feastol); discopt's gate snaps the integers, which
   can move a row with large terms past its tolerance (item 4 measured this on nvs01).
@@ -54,8 +55,9 @@ Where this differs from SCIP, and why:
   else ``UNKNOWN`` -- SCIP's ``nlpi_ipopt.cpp`` ``check_feasibility`` rule.
 * **Run conditions.** SCIP calls it every 50 depths from the root
   (``HEUR_FREQ = 50``), when the gap left is at least 5% and fewer than 10
-  consecutive calls failed. discopt calls it once, in the native kernel's seed, with
-  no incumbent (gap infinite, no failed call yet), so those conditions always hold.
+  consecutive calls failed. discopt runs it only standalone (``discopt.heuristics.mpec``;
+  its solve key is retired), once and with no incumbent (gap infinite, no failed call
+  yet), so those conditions always hold.
   It declines models with a free general integer, with no free binary, or with SOS
   constraints, as SCIP does.
 * **The cost estimate** counts each row's affine part on discopt's expression DAG
@@ -79,7 +81,6 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
-from discopt._heuristic_ledger import attributed
 from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 
@@ -705,57 +706,3 @@ def mpec(
     else:
         if not st.stop:
             st.stop = "NLP cost budget spent" if cost_left <= 0.0 else "iteration limit"
-
-
-@attributed("mpec", declined=list)
-def mpec_candidates(
-    evaluator,
-    x: np.ndarray,
-    *,
-    model: Model,
-    lift=None,
-    backend=None,
-    time_budget: Optional[float] = None,
-    deadline: Optional[float] = None,
-    nlp_options: Optional[dict] = None,
-) -> list[np.ndarray]:
-    """In-solve MPEC heuristic (#2441 item 5): candidate points, unverified.
-
-    ``x`` is the NLP relaxation's solution; ``evaluator`` and ``model`` are the source
-    model's. ``lift=(lift_evaluator, lift_x)`` is for a solve on a factorable lift whose
-    first ``len(x)`` columns are the source model: each candidate's aux columns are
-    recomputed from their defining rows, and one whose completion fails is dropped (as
-    for the nonconvex pump). Inside a solve it runs only when the ``mpec`` heuristic is
-    on; the caller verifies.
-
-    It stops at ``deadline`` (the solve's) or after ``time_budget`` seconds, whichever
-    is first. Its work is bounded by counts as well: SCIP's iteration cap and NLP cost
-    budget.
-    """
-    from discopt._relax.primal_heuristics import complete_dependent_columns
-
-    stop = math.inf if deadline is None else float(deadline)
-    if time_budget is not None:
-        stop = min(stop, time.perf_counter() + max(1e-3, float(time_budget)))
-    cands = list(
-        mpec(
-            model,
-            stop,
-            evaluator=evaluator,
-            backend=backend,
-            nlp_options=nlp_options,
-            x_start=x,
-        )
-    )
-    if lift is None:
-        return cands
-    lift_ev, lift_x = lift
-    lifted = []
-    for cand in cands:
-        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
-        k = cand.shape[0]
-        full[:k] = cand
-        pt = complete_dependent_columns(lift_ev, full, np.arange(full.shape[0]) >= k)
-        if pt is not None:
-            lifted.append(pt)
-    return lifted

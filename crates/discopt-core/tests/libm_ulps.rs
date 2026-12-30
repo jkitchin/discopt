@@ -25,7 +25,7 @@ fn call(name: &str, x: f64, p: f64) -> f64 {
         "cosh" => x.cosh(),
         "tanh" => x.tanh(),
         "asinh" => x.asinh(),
-        "acosh" => x.acosh(),
+        "acosh" => libm::acosh(x),
         "atanh" => libm::atanh(x),
         "erf" => libm::erf(x),
         "powf" => x.powf(p),
