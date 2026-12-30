@@ -259,10 +259,11 @@ impl Drop for Hastened {
 
 /// Make the solver's time on this thread, and on those it starts, run `times` as fast as the
 /// wall from now on: a machine that slow, for a test of what depends on the clock. A deadline
-/// comes as much sooner. A hook for tests, not an option of a search.
+/// comes as much sooner. With 0 it stands still, and no pause of the machine changes a search.
+/// A hook for tests, not an option of a search.
 #[doc(hidden)]
 pub fn hasten(times: f64) -> Hastened {
-    assert!(times.is_finite() && times > 0.0, "time runs forward");
+    assert!(times.is_finite() && times >= 0.0, "time runs forward");
     Hastened(HASTE.replace(Some((std::time::Instant::now(), times))))
 }
 
@@ -444,6 +445,20 @@ mod tests {
         }
         assert!(!is_deterministic());
         assert_eq!(budget(Duration::from_secs(2)), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn time_can_stand_still() {
+        let nap = Duration::from_millis(5);
+        {
+            let _still = hasten(0.0);
+            let begun = Instant::now();
+            std::thread::sleep(nap);
+            assert_eq!(Instant::now(), begun);
+        }
+        let begun = Instant::now();
+        std::thread::sleep(nap);
+        assert!(begun.elapsed() >= nap);
     }
 
     /// #2610: [`hasten`] makes the solver's time run faster, here and on a thread started

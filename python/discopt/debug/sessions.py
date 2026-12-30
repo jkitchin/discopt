@@ -42,6 +42,9 @@ STARTUP_S = 120.0
 PAUSE_GRACE_S = 15.0
 #: Seconds for a solve that is told to end.
 QUIT_GRACE_S = 10.0
+#: Seconds to read the last lines of a child that has died. They are there already; only a
+#: process that the child started, and that still runs, keeps its stderr open for longer.
+LAST_LINES_S = 2.0
 #: Default seconds for a command.
 COMMAND_S = 30.0
 #: Characters of an answer's data, and entries of a list in it, before the rest goes to a file.
@@ -153,8 +156,10 @@ class _Session:
             encoding="utf-8",
             errors="replace",
         )
-        for work in (self._listen, self._keep_log):
-            threading.Thread(target=work, daemon=True, name=f"discopt-debug-{name}").start()
+        named = f"discopt-debug-{name}"
+        self._logger = threading.Thread(target=self._keep_log, daemon=True, name=f"{named}-log")
+        self._logger.start()
+        threading.Thread(target=self._listen, daemon=True, name=named).start()
         self._send(spec)
 
     # ── the child ──
@@ -181,6 +186,7 @@ class _Session:
                 self._take(event)
                 self._changed.notify_all()
         code = self._process.wait()
+        self._logger.join(LAST_LINES_S)  # its last words, before anyone is told that it died
         with self._changed:
             if self.state != "finished":
                 self.state = "died"

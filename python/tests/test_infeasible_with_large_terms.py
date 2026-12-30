@@ -107,6 +107,22 @@ def test_an_infeasible_model_keeps_its_proof(monkeypatch, free_column):
     assert (r.status, r.gap_certified) == ("infeasible", True), r.algorithm_route
 
 
+@pytest.mark.requires_highs
+def test_a_column_free_only_by_its_declaration_has_no_large_terms(monkeypatch):
+    """A row holds ``x3 = z0 + z1`` in [0, 18], so the label needs no second engine."""
+    from discopt.solvers import lp_milp_highs
+
+    monkeypatch.setenv("DISCOPT_LP_ENGINE", "highs")
+    monkeypatch.setattr(lp_milp_highs, "_in_house_infeasible", lambda sf, time_limit: False)
+    rows = [
+        ([6.0, 10.0, 14.0, 0.0], "==", 41.0),
+        ([1.0, 1.0, 0.0, -1.0], "==", 0.0),
+    ]
+    box = [(0, 9), (0, 9), (0, 9), (-OPEN, OPEN)]
+    r = _build(rows, box, [1.0, 1.0, 1.0, 0.0], {0, 1, 2}).solve(time_limit=30)
+    assert (r.status, r.gap_certified) == ("infeasible", True), r.algorithm_route
+
+
 @pytest.mark.parametrize("engine", ["rust", "auto"])
 def test_a_slack_past_the_sentinel_is_no_contradiction(monkeypatch, engine):
     """``1e8 x1 <= 1 + 2.5 z0`` at ``x1 = -1e13``: the slack of the row is 1e21."""

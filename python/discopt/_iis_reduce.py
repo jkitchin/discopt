@@ -654,7 +654,7 @@ def _rust_reduced(Ar, rl, rh, lo, hi, hd, left) -> bool | None:
 
 def _highs_reduced(Ar, rl, rh, lo, hi, hd, left, stop_at, guard) -> bool | None:
     """The reduced model, presolve-free, on HiGHS (the pre-P3.2 code)."""
-    from discopt._optional_highs import require_highspy
+    from discopt._optional_highs import last_refusal, require_highspy
 
     highspy = require_highspy("the HiGHS IIS reduction (iis_engine='highs')")
     h = highspy.Highs()
@@ -684,6 +684,8 @@ def _highs_reduced(Ar, rl, rh, lo, hi, hd, left, stop_at, guard) -> bool | None:
             Ar.data[s:e],
         )
     run = run_checked(h)  # #2221: the guard's exception, which highspy >= 1.16 swallows
+    if last_refusal(h) is not None:
+        return None
     if run not in (highspy.HighsStatus.kOk, highspy.HighsStatus.kWarning):
         raise RuntimeError(f"HiGHS failed on the reduced model: {run}")
     return True if h.getModelStatus() == highspy.HighsModelStatus.kInfeasible else None

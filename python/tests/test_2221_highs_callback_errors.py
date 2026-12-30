@@ -167,6 +167,9 @@ class _SwallowingHighs:
     def getModelStatus(self):
         return "kInterrupt"
 
+    def getLp(self):
+        return highspy.HighsLp()
+
 
 def test_the_reraise_does_not_depend_on_the_run_status():
     h = _SwallowingHighs()

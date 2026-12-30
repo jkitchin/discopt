@@ -210,3 +210,45 @@ def test_a_solvable_big_m_still_solves(M):
     assert r.status == "optimal", f"M={M:g} regressed to status={r.status}"
     assert r.objective == pytest.approx(TRUE_OPTIMUM, abs=1e-6)
     assert float(np.asarray(r.x["z"])) == pytest.approx(1.0, abs=1e-9)
+
+
+def _miqp_with_a_floor(M: float):
+    """``z = 0`` leaves no ``x`` at all: ``1 <= x <= M z``. The optimum is 3.09, at
+    ``x = 10, z = 1, y = 2``."""
+    m = dm.Model("bigm_qp")
+    x = m.continuous("x", lb=1.0, ub=10.0)
+    z = m.integer("z", lb=0, ub=5)
+    y = m.integer("y", lb=0, ub=5)
+    m.minimize((x - 10.0) ** 2 + 3.0 * z + (y - 2.3) ** 2)
+    m.subject_to(x <= M * z)
+    m.subject_to(x + y >= 3.0)
+    return m
+
+
+def _miqp_without_one(M: float):
+    """``z = 0`` allows ``x = 0`` only, which costs 100. The optimum is 3, at ``z = 1``."""
+    m = dm.Model("bigm_qp0")
+    x = m.continuous("x", lb=0.0, ub=10.0)
+    z = m.binary("z")
+    m.minimize((x - 10.0) ** 2 + 3.0 * z)
+    m.subject_to(x <= M * z)
+    return m
+
+
+@pytest.mark.parametrize("M", [2e6, 1e7, 1e9])
+@pytest.mark.parametrize(
+    "build, optimum", [(_miqp_with_a_floor, 3.09), (_miqp_without_one, 3.0)], ids=["floor", "zero"]
+)
+def test_the_miqp_tree_splits_a_node_that_is_integral_within_the_tolerance_only(
+    monkeypatch, python_routes, build, optimum, M
+):
+    """The root has ``z = 1e-6``. The tree took that point as integral and stopped there:
+    without a feasible ``z = 0`` the solve ended in a ``RuntimeError``, and with one the
+    answer was right but not proved."""
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
+    r = build(M).solve(time_limit=30)
+    assert "miqp-bb" in r.algorithm_route
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(optimum, abs=1e-5)
+    assert r.bound <= optimum + 1e-9
+    assert r.node_count > 1  # the split happened

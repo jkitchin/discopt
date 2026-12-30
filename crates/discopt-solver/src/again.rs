@@ -81,6 +81,7 @@ fn nothing(status: SolveStatus) -> Solution {
         root_at: None,
         infeasible_how: None,
         refuted: None,
+        bound_contradicted: false,
         solutions: 0,
     }
 }

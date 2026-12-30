@@ -444,6 +444,13 @@ fn primal_skip_fixed() -> bool {
 /// (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`).
 const PIVOT_REFUSAL_REL: f64 = 1e-6;
 
+/// How many updates a factor may have had where a refused column enters without a new one. Each
+/// takes a pivot below [`PIVOT_REFUSAL_REL`], which the next solves are divided by. Without a
+/// limit an LP of `hda` took 139 s for 0.9 s, and 4 of 24 orders of its rows and columns were
+/// solved in 6 s; with 3 or 10 it is 16, as with a factor for each. 3 changes fewer answers
+/// (`docs/dev/performance-plan.md` §292).
+const JUDGED_UPDATES: usize = 3;
+
 /// Whether the primal refuses an entering column whose pivot is negligible against its
 /// own column (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`, read once; **default ON**, `=0`
 /// restores the old rule; #2894).
@@ -456,9 +463,11 @@ const PIVOT_REFUSAL_REL: f64 = 1e-6;
 ///
 /// With the rule on, such a column is set aside until the next refactorization and
 /// pricing enters another one, as HiGHS does with a bad basis change (`HEkk`'s taboo
-/// columns). When only refused columns are left, the basis is refactorized once (the entry may
-/// be update drift). If the box says that all of them together cannot move the
-/// objective by more than [`subtol_impact_floor`], the vertex is optimal by the
+/// columns). When only refused columns are left, the basis is refactorized (the entry may
+/// be update drift), but not again within [`JUDGED_UPDATES`] updates of it: with one for each
+/// such pivot, 6,849 LPs of `ex1252` took 170,616 of them, now 68,741
+/// (`docs/dev/performance-plan.md` §292). If the box says that all of them together cannot
+/// move the objective by more than [`subtol_impact_floor`], the vertex is optimal by the
 /// #1595 standard; otherwise the best of them enters, as it did before the rule.
 ///
 /// Measured on 35 node LPs of `crudeoil_lee2_07` that the engine was slow on: 20 ended
@@ -4130,6 +4139,9 @@ impl<'a> Simplex<'a> {
         let mut refused: Vec<usize> = Vec::new();
         let mut is_refused = vec![false; if refuse_pivots { self.na } else { 0 }];
         let mut take_any = false;
+        // Whether the refused ones were refused on the fresh factor too. Another one tells
+        // little for the next `JUDGED_UPDATES` updates.
+        let mut judged = false;
         let mut visits =
             VertexVisits::new(cycle_stop_forced_for_test().unwrap_or_else(primal_cycle_stop));
         for _iter in 0..self.max_iter {
@@ -4235,7 +4247,7 @@ impl<'a> Simplex<'a> {
             }
             // Only refused columns are left (exact prices: `use_incr` is false here).
             if enter.is_none() && !refused.is_empty() {
-                if updates > 0 {
+                if updates > 0 && !(judged && updates < JUDGED_UPDATES) {
                     // The small entries may be update drift: look again on a fresh
                     // factor, where the same columns are refused again if they are not.
                     crate::profile::incr(crate::profile::Ctr::Refactorizations);
@@ -4259,6 +4271,7 @@ impl<'a> Simplex<'a> {
                         crate::profile::incr(crate::profile::Ctr::PrimalRefusedOptimal);
                         return Ok(());
                     }
+                    judged = true;
                     take_any = true;
                     force_exact = true;
                 }
@@ -4863,6 +4876,7 @@ impl<'a> Simplex<'a> {
                         })?;
                         dvec = None; // fresh factor: re-derive the prices exactly
                         updates = 0;
+                        judged = false;
                         since_xb_refresh = 0;
                         refac_work_budget = self.lu.factor_nnz();
                         if visits.cycling(&self.stat, self.total_pivots) {
@@ -5417,6 +5431,60 @@ mod tests {
         assert!(s.iters >= 1);
     }
 
+    /// Where only refused columns are left and all of them matter, a factor is made to look at
+    /// them again, but not one for each pivot, and not one for all of them either.
+    #[test]
+    fn primal_makes_few_factors_for_the_refused_columns() {
+        use crate::lp::basis::Basis;
+        use crate::profile::{counter, reset, set_enabled, test_guard, Ctr};
+        // Column k as `x1` of `tiny_pivot_lp`, in two rows of its own.
+        let n = 30usize;
+        let (mut ptr, mut idx, mut val) = (vec![0], Vec::new(), Vec::new());
+        for k in 0..n {
+            idx.extend([2 * k, 2 * k + 1]);
+            val.extend([1e-7, 1.0]);
+            ptr.push(idx.len());
+        }
+        for i in 0..2 * n {
+            idx.push(i);
+            val.push(1.0);
+            ptr.push(idx.len());
+        }
+        let start = Basis {
+            dse: None,
+            col_status: [vec![super::AT_LOWER; n], vec![super::BASIC; 2 * n]].concat(),
+            basic_vars: (n..3 * n).collect(),
+        };
+        let _guard = test_guard();
+        reset();
+        set_enabled(true);
+        let s = super::with_pivot_refusal(true, || {
+            super::solve_lp_cols_warm(
+                super::SparseCols::from_csc(ptr, idx, val),
+                2 * n,
+                3 * n,
+                &[vec![-1.5; n], vec![0.0; 2 * n]].concat(),
+                &vec![0.0; 3 * n],
+                &[vec![1.0; n], vec![INF; 2 * n]].concat(),
+                &[1e-8, 1.0].repeat(n),
+                &start,
+                &super::SimplexOptions::default(),
+            )
+        });
+        let refused = counter(Ctr::PrimalPivotRefusals);
+        let factors = counter(Ctr::Refactorizations);
+        set_enabled(false);
+        assert_eq!(s.status, super::LpStatus::Optimal);
+        assert!((s.obj + 0.15 * n as f64).abs() < 1e-6, "obj {}", s.obj);
+        assert!(refused >= n as u64, "{refused} refusals");
+        // One for each of the 30 pivots before, and one in all without the limit.
+        let most = n.div_ceil(super::JUDGED_UPDATES) as u64;
+        assert!(
+            (most / 2..=most + 1).contains(&factors),
+            "{factors} refactorizations"
+        );
+    }
+
     /// #2894: a refused column that cannot move the objective by `subtol_impact_floor`
     /// over its whole box ends the solve as optimal, without the pivot.
     #[test]
@@ -5438,25 +5506,42 @@ mod tests {
         assert!(super::parse_primal_cycle_stop("on").is_err());
     }
 
-    /// Five rows and columns of an OBBT probe of MINLPLib `maxmineig2`, `max x0`, with a
-    /// slack per row. Row 0 blocks `x0` with the pivot 1e-8, so EXPAND's smallest step
+    /// Eight rows and columns of an OBBT probe of MINLPLib `maxmineig2`, `max x2`, with a
+    /// slack per row. Row 2 blocks `x2` with the pivot 1e-8, so EXPAND's smallest step
     /// moves it by 0.1, and the next exact `x_B` takes that back.
     fn cycling_lp(stop: bool) -> super::LpSolve {
         let cols = super::SparseCols::from_csc(
-            vec![0, 2, 4, 7, 9, 12, 13, 14, 15, 16, 17],
-            vec![0, 1, 3, 4, 2, 3, 4, 3, 4, 0, 1, 2, 0, 1, 2, 3, 4],
             vec![
-                1e-8,
+                0, 3, 4, 7, 10, 13, 15, 17, 21, 22, 23, 24, 25, 26, 27, 28, 29,
+            ],
+            vec![
+                2, 3, 4, 0, 2, 3, 4, 5, 6, 7, 1, 6, 7, 6, 7, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 6,
+                7,
+            ],
+            vec![
+                0.01,
+                -0.01,
                 -1.0,
-                -0.05,
-                -0.5,
+                -1.0,
+                1e-08,
+                -0.9999998797000036,
+                -2.222222576098812e-16,
                 -1.0,
                 1.0,
                 -1.0,
+                1.0,
                 -0.05,
                 -0.5,
+                -0.05,
+                -0.5,
+                2.222222576098815e-08,
                 -1.0,
-                0.022222225760988156,
+                -1.0,
+                1.0,
+                2.222222576098812e-08,
+                1.0,
+                1.0,
+                1.0,
                 1.0,
                 1.0,
                 1.0,
@@ -5465,14 +5550,20 @@ mod tests {
                 1.0,
             ],
         );
-        let mut c = [0.0; 10];
-        c[0] = -1.0;
+        let mut c = [0.0; 16];
+        c[2] = -1.0;
         let lb = [
+            1e-08,
+            1e-08,
             0.01,
-            1.03e-8,
-            3e-10,
-            1.05e-8,
+            1e-10,
+            1.03e-08,
+            1.0799999999999999e-08,
             9.999999999999999e-11,
+            9.999999999999999e-11,
+            0.0,
+            0.0,
+            0.0,
             0.0,
             0.0,
             0.0,
@@ -5480,23 +5571,38 @@ mod tests {
             0.0,
         ];
         let ub = [
-            44999992.834000126,
+            0.5050663590749321,
+            90.93063481409861,
+            44999992.8340002,
+            0.44999992834000196,
             0.9999998800000014,
-            0.44999992854000115,
-            0.9999998802000007,
-            2024999355.060063,
+            0.9999998805000002,
+            4499998697.500115,
+            44999987.42050123,
+            INF,
+            INF,
+            INF,
             INF,
             INF,
             INF,
             INF,
             INF,
         ];
-        let b = [7.194342911481519e-06, -0.009999680255819755, 0.0, 0.0, -0.5];
+        let b = [
+            -9.999289457356681e-09,
+            0.0,
+            1.599720724889132e-07,
+            -0.009999679052858257,
+            -9.999992894573427e-09,
+            0.0,
+            0.0,
+            -0.5,
+        ];
         super::with_cycle_stop(stop, || {
             super::super::dual::solve_lp_warm_csc(
                 cols,
-                5,
-                10,
+                8,
+                16,
                 &c,
                 &lb,
                 &ub,
@@ -5521,13 +5627,13 @@ mod tests {
         };
         let ((on, w_on), (off, w_off)) = (work(true), work(false));
         assert_eq!(on.status, super::LpStatus::Optimal);
-        // max x0 = 1e8 (x4 + b0) with x4 <= x2 <= 0.05 (x1 + x3), all at their bounds.
-        assert!((on.obj + 10_000_718.235).abs() < 1e-2, "obj {}", on.obj);
+        // max x2 = 1e8 (x7 + b2 - x0 / 100) with x7 <= x3 <= 0.05 (x4 + x5), all at their bounds.
+        assert!((on.obj + 10_000_014.79).abs() < 1e-2, "obj {}", on.obj);
         assert_eq!(
             (on.status, on.obj.to_bits()),
             (off.status, off.obj.to_bits())
         );
-        // 36,083 units against 14,369,031: without the stop the loops run to `max_iter`.
+        // 71,246 units against 22,062,374: without the stop the loops run to `max_iter`.
         assert!(w_on > 0 && w_off > 100 * w_on, "work {w_on} vs {w_off}");
     }
 

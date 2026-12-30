@@ -486,6 +486,16 @@ class SolverTuning:
     the node's matrix has a float64-intractable row, so already-solving nodes see
     one extra ``if``. See ``docs/dev/lp-milp-highs-routing-plan.md`` §12."""
 
+    node_box_floor: bool = field(
+        default_factory=lambda: _env_flag("DISCOPT_NODE_BOX_FLOOR", default=True)
+    )
+    """Report the objective's lower bound over the box of the columns where the certified
+    bound of the node LP is below it (``DISCOPT_NODE_BOX_FLOOR``, default ON, ``=0`` opts out).
+
+    The LP's region lies in that box, so the box can prove more only by the rounding margin of
+    the LP's bound. Measured on the root of ``bchoco06``: -1.0000062 from the LP and -1 from the
+    box. **Sound:** both are valid, and so is the larger. See ``performance-plan.md`` §293."""
+
     # --- #309 sharp NS safe-bound margin ---------------------------------------
     ns_sharp_margin: bool = field(
         default_factory=lambda: _env_flag("DISCOPT_NS_SHARP_MARGIN", default=True)

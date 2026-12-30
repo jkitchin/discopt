@@ -33310,3 +33310,52 @@ No certificate is lost and no value or bound is off its reference. In 68 of the 
 **What is left of the group.** `lee2_07` is proved in some orders of the steps and not in others. `lee3_05`'s relaxation has the optimum 87.4 against 85.449 for the model, and the MILP does end there: that takes a tighter relaxation, by pieces (as in Python) or by a tree over the MILP. `lee2_08` to `_10` and `lee3_09`, `_10` have no point at 60 s.
 
 *Commands.* `discopt-solver <model>.nl time_limit=60 threads=1`, with `relaxation_milp=0` for the search without the step. The lists and logs stay in the scratchpad.
+
+## 292. A pause of the machine that changed a point, and a pivot rule that began again after every pivot (2026-12-29)
+
+Both came from red or slow tests: `debug_tests::one_who_listens_hears_of_every_node_and_changes_nothing` on macOS, which compares a solve with and without a listener bit for bit, and `test_ex1252_spatial_recursion_clears_721_bar`, over its 300 s.
+
+**The pause (fixed).** Section 272 moved the budgets of the local searches from the clock to work. Two were left: fixing the integers for a local solve (`FIX_MAX`) and the few starts before the search (`FEW_STARTS_MAX`), 0.5 s each. With the solver's clock moved forward at one of its readings, a stall of 0.6 s in the first gives exactly the value that CI had (837.732400897959 for 837.7324008979886), and a longer one CI's other value. Both are bounded by work now, with the 3 s of any local call behind them. With stalls of 0.6 s and 2 s at every reading in turn, nine small models (`m3`, `syn05hfsg`, `gbd` and others) give the same answers. `alan` still changes at 2 s: the convex tree starts a search near its point after a second by the clock. Moving that to work changes when it runs on every model and needs a panel of its own; a stall there adds a search and loses nothing. The test compares two solves under a clock that stands still (`clock::hasten(0.0)`), so its comparison stays exact.
+
+*The price of a propagation, first measured wrong.* It was set to 1 us per node of the model and sweep, from about 40 small models. On `qap`, `watercontamination0303r` and `maxcsp-geo50-20-d4-75-36` that is 7 times too much, and the first lost its better point and the second its only one in 4 runs of 4. **Falsified** as a price. Propagation counts the nodes it evaluates now (`fbbt::nodes_visited`), and the time per node is 170 ns, by a factor of 0.7 to 1.6 on the 18 models of 75 where it takes longest. All three have their points back.
+
+*Panel.* The build before against this one with the pivot rule below, one thread, 3 at a time. The 74 models in the repo at 5 s: 60 proved on both sides, 68 and 67 with a point, 63 identical (the one point is `beuster`, see the seeds below). 90 large ones of MINLPLib at 10 s: 5 proved and 58 with a point on both sides, 75 identical. 90 more before the pivot rule was changed: 7 proved on both sides, points 63 and 60. `p_ball_40b_5p_4d_h` and `crudeoil_lee1_08`, two of the three, have one in 2 and 4 runs of 8 before and in 3 and 4 after; the third, `chp_partload`, in none of 4 on either side. 45 of these again with the pivot rule alone: 4 and 5 proved, 27 with a point on both sides.
+
+**The pivot rule (`DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`, §237 and §289).** §289 left it at 14.5 s against 0.6 s on 16 probe LPs of `maxmineig2`. The cycle stop of the same section has since brought that to 2.2 s against 1.1 s, and without the rule two of these LPs end `numerical` and a third is called optimal 3e-5 off (-4,545,597 where HiGHS has -4,545,469), so the rule is right here. The rest of the price was this: where only refused columns were left, the loop made a new factor, looked at all of them again and took one, and the next pivot began the same way, with a factor of its own. Now that factor serves for three updates (`JUDGED_UPDATES`).
+
+| `ex1252`, 20 leaves (6,849 LPs) | factorizations | refusals | CPU |
+|---|---|---|---|
+| before | 170,616 | 2,393,708 | 67 s |
+| after | 68,741 | 1,666,479 | 51 s |
+
+The bound of `ex1252` is the same to 9 digits.
+
+**Falsified: one factor until the next regular one.** This was the first version, with 12,845 factorizations and 49 s, and it was called harmless here on the strength of the panel below and of `hda` in its default form. CI then ran into the 120 s of `test_hda_root_is_fast_and_no_looser_by_default[undistributed_default_pivots]`: that LP took 139 s where `main` takes 0.9 s. It was no accident of one path. Of 24 orders of the rows and columns of this LP, 6 s each:
+
+| factor made for the refused columns | solved | `ex1252`, CPU |
+|---|---|---|
+| for each pivot (before) | 16 | 67 s |
+| none until the regular one | 4 | 49 s |
+| the same, with new basic values each time | 4 | |
+| after 10 updates | 16 | 53 s |
+| after 3 updates | 16 | 51 s |
+
+So it is the factor that goes bad and not the values: each of these pivots is below 1e-6 of its column, and the next solves divide by it. Of 3 and 10 the first changes fewer answers.
+
+*Answers.* 2,198 LPs recorded from 18 models take 85.2 and 83.3 s, and took 89.1 and 87.3 s (two rounds, two at a time). None is `infeasible` that was `optimal`, 3 became `numerical` and 2 ceased to be or had run into the limit; HiGHS calls all three infeasible at 1e-9. 4 optima differ by more than 1e-6 of their value, the most by 5e-5 (`nvs05`). 288 of them in another order of rows and columns: 258 optimal on both sides. **Withdrawn**: 48.6 to 38.8 s on 196 probe LPs of `maxmineig2`, given here before. It could not be repeated; they take 4.6 s before and 4.7 s after, and the cycle stop fires on 4 where it fired on 10. The 5 x 5 LP of §289 no longer cycles; the unit test of the stop has an 8 x 8 one that does before and after (71,246 units of work with the stop, 22,062,374 without).
+
+*Tried and not taken: to keep the refused columns set aside after the look, and take the best of them without another.* 455,247 refusals and 50 s on `ex1252`, and 86.9 s on the 2,198 LPs. But `bchoco07` took 10.9 s for 7.9, and with six random seeds at 10 s `beuster` had no point in one of them. With the version above and six seeds each, `beuster`, `4stufen` and `casctanks` have a point in all six before and after and `bchoco06` in three; their nodes are 2,352 and 1,567, 5,812 and 6,182, 2,294 and 2,244, and 8 and 8.
+
+*The test.* Its bound is 46,081 after 64 leaves, 49,017 after 68, 51,463 after 72, 54,311 after 75 and 63,080 after 120. It now takes 72 leaves to clear the same 48,000, in 215 s.
+
+**The point that a shorter solve finds by luck (`test_quality_is_monotone_on_the_crate_route[heatexch_gen2]`).** It failed now and then in a full lane. With 8 solves at a time on 4 cores the shorter of two limits had the better point in 6 of 96 pairs, before and after the changes above. A trace of every new point says where it comes from: a local solve beside a node, and never the MILP of the relaxation (**falsified**: that one goes by the clock too, but ended by itself in all 12 runs of 20 s). What differs is the first local solve. Its 1,544 iterations take 2.6 s on an idle machine, priced at 1.5 s, and the backstop of a local call is 3 s; on busy cores that ends it, the first point moves in its ninth digit, and the search after it is another one. The backstop stays: moving it changes the search of every model and needs a panel. The test now repeats a pair that looks worse, and fails if it is worse 3 times of 3: 24 of 24 passes with 8 at a time, 2 of them after a repeat. A mock whose longer solve is always worse still fails it.
+
+## 293. A node bound below that of its own box (2026-12-29)
+
+The pivot rule of §292 made `test_cut_short_floor_never_exceeds_the_unclamped_bound` fail in CI. A round cut short reports the lower bound of the objective over the box of the columns (#928), a full round only the bound of its LP. That one is rounded to the safe side by more the worse the duals are: -1.0000062 on the root of `bchoco06`, where the box proves -1. The test passed before because a second LP happened to end at exactly -1; without the pivot rule at all it fails too (-1.000157). **Falsified**: the claim in the test's docstring, that the LP's certified bound is never below the box's. It holds for the LP's optimum, not for the bound that is read off its duals.
+
+A full round now reports the larger of the two (`DISCOPT_NODE_BOX_FLOOR`, default ON, `=0` opts out). The box's bound is rounded outward, as it was a plain sum of doubles; the bound that goes with the reduced costs stays that of their LP.
+
+*Sound.* 177 `.nl` files of the repository, each on its root box and up to four random ones, 874 boxes: no bound looser, no status changed, 43 raised, all but that of `bchoco06` by rounding. The bound of the box, built without the rows, held at each of 45,960 points, and built with them it was never above the optimum of its LP (440 LPs). With the rows it can be above the objective at a point of the box that is not feasible: an equality of `4stufen` fixes a column.
+
+*Neutral.* 74 models at 8 s on the Python tree, with the crate and the kernel off: 53 proofs and 68 points in both arms, all points verified, 1,101 and 1,108 nodes and 85.8 and 85.5 s on the proved ones. On 12 of these the last digits of the bound went up. The rounding goes on the bound alone: a first version also gave it to the test that decides whether the separable bound becomes a row, and on `hda` that one extra row led the simplex to another vertex. It is ON as what §292 needs: a bound must not depend on which optimal basis the simplex ends in by more than the rounding.

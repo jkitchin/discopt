@@ -140,7 +140,8 @@ Python tree of `solver="bb"` looks for no proof, so each of its cuts is open. Th
 `cuts_are_theorems` of itself and needs no word; an object of the caller's with a `native_milp_spec` does.
 
 The result is checked like one of any other route: the point on the declared model, the bound
-against its objective. `_crate_left_open` says when the engines below go on: after `unknown`; after
+against its objective. The crate gives a bound only where it proved one, so `bound_valid` is on however the search
+ended (`_rust_result`). `_crate_left_open` says when the engines below go on: after `unknown`; after
 `feasible`, for a class other than `spatial`; and after a spatial search that ended before its time
 with a point and no bound. The point and bound of the crate are kept where they are the better ones.
 A spatial search that has both is not followed by a second one of the same kind.

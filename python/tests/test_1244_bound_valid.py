@@ -26,10 +26,12 @@ produced it proves nothing.
 
 from __future__ import annotations
 
+import itertools
 import math
 from pathlib import Path
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from _optima import known_optimum, optima_registry
 from discopt import Model
@@ -465,6 +467,64 @@ def test_the_highs_milp_route_names_its_tree_bound(monkeypatch):
 
 
 # ──────────────────────────────────────────────────────────────────────
+# 2c. The Rust solver, stopped by a limit
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _cut_short(kind: str, sense: str) -> tuple[Model, float]:
+    """A model of one class of the Rust solver that needs more than one node, and its optimum
+    by enumeration."""
+    rng = np.random.default_rng(3)
+    m = Model(kind)
+    if kind == "linear":
+        n = 16
+        points = np.array(list(itertools.product((0, 1), repeat=n)))
+        weight = rng.integers(20, 90, (6, n))
+        gain = weight.sum(axis=0) // 6 + rng.integers(0, 6, n)  # alike, so the root is far off
+        x = m.binary("x", shape=(n,))
+        room = weight.sum(axis=1) // 2
+        for row, most in zip(weight, room, strict=True):
+            m.subject_to(dm.sum([int(w) * x[j] for j, w in enumerate(row)]) <= int(most))
+        cost = -dm.sum([int(g) * x[j] for j, g in enumerate(gain)])
+        values = -(points @ gain)[(points @ weight.T <= room).all(axis=1)]
+    else:
+        n = 5
+        points = np.array(list(itertools.product(range(-4, 5), repeat=n)))
+        a, b = rng.normal(size=(n + 2, n)), 5 * rng.normal(size=n + 2)
+        x = m.integer("x", shape=(n,), lb=-4, ub=4)
+        rows = [dm.sum([float(a[i, j]) * x[j] for j in range(n)]) for i in range(n + 2)]
+        cost = dm.sum([(e - float(b[i])) ** 2 for i, e in enumerate(rows)])
+        if kind == "logic":
+            m.either_or([[x[0] <= -2], [x[0] >= 2]])
+            points = points[abs(points[:, 0]) >= 2]
+        elif kind == "spatial":
+            m.subject_to(x[0] * x[1] <= -2)
+            points = points[points[:, 0] * points[:, 1] <= -2]
+        values = ((points @ a.T - b) ** 2).sum(axis=1)
+    if sense == "min":
+        m.minimize(cost)
+        return m, float(values.min())
+    m.maximize(-cost)
+    return m, -float(values.min())
+
+
+@pytest.mark.requires_rust_solver
+@pytest.mark.parametrize("options", [{}, {"solver": "rust"}], ids=["default", "rust"])
+@pytest.mark.parametrize("sense", ["min", "max"])
+@pytest.mark.parametrize("kind", ["linear", "convex", "logic", "spatial"])
+def test_the_rust_solver_claims_its_bound_at_a_limit(kind, sense, options):
+    """It proves every bound it gives, and said so at ``optimal`` only: at a limit the bound was
+    there with ``bound_valid=False``, against the table of :class:`SolveResult`."""
+    m, optimum = _cut_short(kind, sense)
+    r = m.solve(max_nodes=1, **options)
+    assert "discopt-solver" in r.algorithm_route, r.algorithm_route
+    assert r.status == "node_limit" and not r.gap_certified
+    assert r.bound is not None and r.bound_valid is True
+    slack = _tol_for(optimum)
+    assert r.bound <= optimum + slack if sense == "min" else r.bound >= optimum - slack
+
+
+# ──────────────────────────────────────────────────────────────────────
 # 3. The acceptance table: status x route, against recorded optima
 # ──────────────────────────────────────────────────────────────────────
 
@@ -495,6 +555,7 @@ def test_a_valid_bound_never_crosses_the_recorded_optimum(name, regime):
     assert res.bound_source is None or res.bound_source in BOUND_SOURCES
 
     if not res.bound_valid:
+        assert "discopt-solver" not in (res.algorithm_route or ""), "it proves every bound it gives"
         pytest.skip(f"{name}/{regime}: bound reported but not claimed valid")
 
     assert math.isfinite(res.bound)

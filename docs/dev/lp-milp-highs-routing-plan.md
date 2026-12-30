@@ -1649,3 +1649,13 @@ A second family, `x = K z` with a binary `z` and `K` from 1e9 to 1e13, needs the
 without it 8 of 1,600 were still false on `highs`, with it none. The false label of the Rust
 engine came from `fbbt_row`: an implied slack of 1e21 was compared with the sentinel 1e20 of an open
 bound. The six labels that it no longer gives were found with such a comparison; they end `unknown`.
+
+*Changed the same day: a proof in place of the relaxation LP.* A relaxation with a small point says
+nothing where every integer point has a large term that propagation does not see (`x = K w`,
+`w >= |2 z - 1|`). The label now stands where the declared box allows no large term, where propagation
+empties the box, or where the in-house engine proves the model empty, in 3 times what HiGHS took and
+at least 10 s, within the caller's limit. Without that proof it is declined. On 600 random models of
+the two families above (seeds 41, 141, 241 and 341) the answers are the same as before, with the same
+215 `infeasible` labels, none false. On 15 equality knapsacks with a free column, which take HiGHS
+seconds, 13 labels are proved in about 0.8 s each. The other 2 are lost: HiGHS had used most of the
+20 s limit, and they end `error` and say that the label is not verified.
