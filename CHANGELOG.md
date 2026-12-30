@@ -193,9 +193,11 @@ The release procedure that produces these entries is documented in
   ever read `objective_diving`. Under the CLAUDE.md §5 "Retired" state the keys, their
   `SolverTuning.heur_*` fields and the seed entry points (`linear_shift_candidate`,
   `nlp_diving_candidates`, `mpec_candidates`, `undercover_candidates`,
-  `nonconvex_pump_candidates`, `startpoint_scope`) are deleted. Passing a retired key,
-  or setting its env flag, raises `ValueError` naming the key and why
-  (`solver_tuning.RETIRED_HEURISTIC_KEYS`). The standalone `discopt.heuristics`
+  `nonconvex_pump_candidates`, `startpoint_scope`) are deleted. Passing a retired key
+  (any value), or setting its env flag to anything but the opt-out, raises `ValueError`
+  naming the key and why (`solver_tuning.RETIRED_HEURISTIC_KEYS`). The env opt-out
+  (`0`/`off`/`false`) asks for what is now always so; it emits a `DeprecationWarning`
+  and the solve goes on. The standalone `discopt.heuristics`
   functions of the same names are unchanged, and the `undercover` and
   `nonconvex_pump` keys stay live (the heuristics-first phase runs them).
 

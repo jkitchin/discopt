@@ -5,8 +5,9 @@ validated and did nothing: the only reader of those switches was the native kern
 seed stage, deleted in cc69dab7c with the five ``*_candidates`` functions it called.
 ``"objective_diving"`` was never read by a solve at all. Under CLAUDE.md section 5 the
 keys, their ``heur_*`` fields and ``DISCOPT_HEUR_*`` env flags are retired; a retired key
-raises naming itself and the reason. The standalone ``discopt.heuristics`` functions of
-the same names are kept.
+raises naming itself and the reason. The env opt-out (``0``/``off``/``false``) only warns,
+since the heuristic not running is what it asked for. The standalone
+``discopt.heuristics`` functions of the same names are kept.
 """
 
 from __future__ import annotations
@@ -51,11 +52,31 @@ def test_model_solve_refuses_a_retired_key(key):
 
 
 @pytest.mark.parametrize("key", RETIRED)
-def test_the_env_flag_of_a_retired_key_raises(key, monkeypatch):
+@pytest.mark.parametrize("value", ["1", "on", "true", "auto", "yes"])
+def test_the_env_flag_of_a_retired_key_raises_unless_it_opts_out(key, value, monkeypatch):
+    """Asking a retired heuristic to run (or anything but the opt-out) cannot be honoured."""
     var = f"DISCOPT_HEUR_{key.upper()}"
-    monkeypatch.setenv(var, "0")
-    with pytest.raises(ValueError, match=rf"{var} is set.*{key!r} is retired"):
+    monkeypatch.setenv(var, value)
+    with pytest.raises(ValueError, match=rf"{var}={value!r} is set.*{key!r} is retired"):
         SolverTuning()
+
+
+@pytest.mark.parametrize("key", RETIRED)
+@pytest.mark.parametrize("value", ["0", "off", "false", " OFF "])
+def test_the_env_opt_out_of_a_retired_key_warns_and_continues(key, value, monkeypatch):
+    """The documented opt-out asks for what is now always so: warn, do not break the run."""
+    var = f"DISCOPT_HEUR_{key.upper()}"
+    monkeypatch.setenv(var, value)
+    with pytest.warns(DeprecationWarning, match=rf"{var}=.*{key!r} is retired"):
+        t = SolverTuning()
+    assert not hasattr(t, f"heur_{key}")
+
+
+def test_a_solve_with_a_retired_env_opt_out_runs(monkeypatch):
+    monkeypatch.setenv("DISCOPT_HEUR_MPEC", "0")
+    with pytest.warns(DeprecationWarning, match="DISCOPT_HEUR_MPEC"):
+        r = _model().solve(time_limit=10)
+    assert r.status == "optimal"
 
 
 def test_an_unknown_key_still_raises():

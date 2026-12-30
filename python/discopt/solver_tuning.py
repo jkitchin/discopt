@@ -134,7 +134,8 @@ _SEED_STAGE_GONE = (
 
 #: Heuristic keys retired under CLAUDE.md section 5, each with why. A solve no longer
 #: runs what they switched, so ``heuristics={key: ...}`` and ``DISCOPT_HEUR_<KEY>``
-#: raise instead of being accepted and ignored. The standalone function of the same
+#: raise instead of being accepted and ignored (the env opt-out ``0``/``off``/``false``
+#: only warns: what it asks for is already the case). The standalone function of the same
 #: name in :mod:`discopt.heuristics` is kept and is unaffected.
 RETIRED_HEURISTIC_KEYS: dict[str, str] = {
     "linear_shift_repair": _SEED_STAGE_GONE,
@@ -156,11 +157,30 @@ def _retired_heuristic_message(key: str, how: str) -> str:
 
 
 def _refuse_retired_heuristic_env() -> None:
-    """Raise when a ``DISCOPT_HEUR_<KEY>`` of a retired heuristic key is set."""
+    """Check the ``DISCOPT_HEUR_<KEY>`` of every retired heuristic key.
+
+    The documented opt-out (``0``/``off``/``false``) asked for what is now always true:
+    the heuristic does not run in a solve. It warns (``DeprecationWarning``) and the
+    solve goes on, so a script or CI job that set it does not break. Any other value
+    asked for the heuristic to run, which no solve can do any more, so it raises.
+    """
+    import warnings
+
     for key in RETIRED_HEURISTIC_KEYS:
         var = f"DISCOPT_HEUR_{key.upper()}"
-        if os.environ.get(var) is not None:
-            raise ValueError(_retired_heuristic_message(key, f"{var} is set"))
+        raw = os.environ.get(var)
+        if raw is None:
+            continue
+        if raw.strip().lower() in ("0", "off", "false"):
+            warnings.warn(
+                f"{var}={raw!r}: the heuristic key {key!r} is retired: "
+                f"{RETIRED_HEURISTIC_KEYS[key]}. It no longer runs in a solve, so this "
+                "opt-out is already in effect and does nothing. Remove it.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            continue
+        raise ValueError(_retired_heuristic_message(key, f"{var}={raw!r} is set"))
 
 
 def canonical_heuristic_key(name: str) -> str:
