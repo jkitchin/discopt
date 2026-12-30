@@ -89,16 +89,23 @@ def test_incumbent_point_is_feasible():
     assert x[0] + x[1] >= 3.0 - 1e-4
 
 
-def test_native_kernel_zero_time_limit_is_honest():
+@pytest.mark.parametrize(
+    "build,of_box,opt",
+    [(_bilinear_min, 0.0, 2.0), (_bilinear_max, -4.0, -2.25), (_square_min, -2.0, -0.25)],
+    ids=["bilinear-min", "bilinear-max", "square-min"],
+)
+def test_native_kernel_zero_time_limit_is_honest(build, of_box, opt):
     """#788: an already-expired budget stops before the root node and never returns
-    a false ``optimal`` status. The untouched root frontier still gives the rigorous
-    (if weak) ``-inf`` lower bound for this minimization problem."""
-    res = solve_with_native_kernel(_bilinear_min(), time_limit_s=0.0)
+    a false ``optimal`` status. The untouched root frontier has the least value of the
+    objective over the root box as its bound (``DISCOPT_BOX_FLOOR``, performance-plan
+    section 298): rigorous, if weak, and nothing better, since no LP was solved."""
+    res = solve_with_native_kernel(build(), time_limit_s=0.0)
     assert res is not None
     assert res["status"] == "time_limit"
     assert res["node_count"] == 0
     assert res["incumbent"] is None
-    assert res["bound"] == -np.inf
+    assert res["bound"] == pytest.approx(of_box, abs=1e-9)
+    assert res["bound"] < opt
 
 
 def test_binding_budget_spellings_are_explicit():
