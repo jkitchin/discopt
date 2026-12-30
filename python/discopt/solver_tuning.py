@@ -160,9 +160,10 @@ def _refuse_retired_heuristic_env() -> None:
     """Check the ``DISCOPT_HEUR_<KEY>`` of every retired heuristic key.
 
     The documented opt-out (``0``/``off``/``false``) asked for what is now always true:
-    the heuristic does not run in a solve. It warns (``DeprecationWarning``) and the
-    solve goes on, so a script or CI job that set it does not break. Any other value
-    asked for the heuristic to run, which no solve can do any more, so it raises.
+    the heuristic does not run in a solve. It warns (``FutureWarning``, which Python shows
+    by default) and the solve goes on, so a script or CI job that set it does not break.
+    Any other value asked for the heuristic to run, which no solve can do any more, so it
+    raises.
     """
     import warnings
 
@@ -176,7 +177,7 @@ def _refuse_retired_heuristic_env() -> None:
                 f"{var}={raw!r}: the heuristic key {key!r} is retired: "
                 f"{RETIRED_HEURISTIC_KEYS[key]}. It no longer runs in a solve, so this "
                 "opt-out is already in effect and does nothing. Remove it.",
-                DeprecationWarning,
+                FutureWarning,
                 stacklevel=2,
             )
             continue

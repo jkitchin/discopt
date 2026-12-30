@@ -67,14 +67,14 @@ def test_the_env_opt_out_of_a_retired_key_warns_and_continues(key, value, monkey
     """The documented opt-out asks for what is now always so: warn, do not break the run."""
     var = f"DISCOPT_HEUR_{key.upper()}"
     monkeypatch.setenv(var, value)
-    with pytest.warns(DeprecationWarning, match=rf"{var}=.*{key!r} is retired"):
+    with pytest.warns(FutureWarning, match=rf"{var}=.*{key!r} is retired"):
         t = SolverTuning()
     assert not hasattr(t, f"heur_{key}")
 
 
 def test_a_solve_with_a_retired_env_opt_out_runs(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_MPEC", "0")
-    with pytest.warns(DeprecationWarning, match="DISCOPT_HEUR_MPEC"):
+    with pytest.warns(FutureWarning, match="DISCOPT_HEUR_MPEC"):
         r = _model().solve(time_limit=10)
     assert r.status == "optimal"
 
