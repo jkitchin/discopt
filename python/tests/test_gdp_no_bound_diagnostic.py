@@ -86,6 +86,19 @@ def test_linear_gdp_is_still_linear():
     assert _is_linear_model(_linear_gdp()) is True
 
 
+def test_a_row_the_reader_fails_on_counts_as_nonlinear_and_is_logged(monkeypatch, caplog):
+    """The diagnostic is conservative: an unreadable row is "not linear", said in the log."""
+    import discopt._relax.gdp_reformulate as gr
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("unreadable row")
+
+    monkeypatch.setattr(gr, "_extract_body_terms", boom)
+    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
+        assert _is_linear_model(_linear_gdp()) is False
+    assert any("unreadable row" in r.getMessage() for r in caplog.records)
+
+
 def test_ldsda_no_bound_message_names_the_local_search(caplog):
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         res = _trespalacios().solve(gdp_method="ldsda", time_limit=60)

@@ -4550,13 +4550,21 @@ def _is_linear_model(model: "Model") -> bool:
         with _setup_clock.setup_clock(_time.perf_counter()):
             if classify_problem(model) not in (ProblemClass.LP, ProblemClass.MILP):
                 return False
+            return _structured_rows_are_linear(model)
     except _setup_clock.SetupExpired:
         return False
-    return _structured_rows_are_linear(model)
 
 
 def _structured_rows_are_linear(model: "Model") -> bool:
-    """Whether every row in ``model``'s disjunctions and indicator constraints is affine."""
+    """Whether every row in ``model``'s disjunctions and indicator constraints is affine.
+
+    It runs under the caller's setup clock and polls it once a row, so a large GDP model
+    cannot hold the diagnostic past the time limit (``SetupExpired`` is not an
+    ``Exception`` and passes the handler below). A row the reader fails on is
+    logged and counts as nonlinear, the conservative answer for this diagnostic.
+    """
+    import logging
+
     from discopt._relax.gdp_reformulate import _extract_body_terms
 
     # ``builtins_sum``: this module's ``sum`` builds an expression.
@@ -4564,7 +4572,18 @@ def _structured_rows_are_linear(model: "Model") -> bool:
 
     def linear(item: Any) -> bool:
         if isinstance(item, Constraint):
-            return _extract_body_terms(item.body, model, n) is not None
+            _poll_setup_clock()
+            try:
+                return _extract_body_terms(item.body, model, n) is not None
+            except Exception as exc:  # a diagnostic: answer "not linear" and say why
+                logging.getLogger("discopt.solver").warning(
+                    "Could not read a structured row of model %r for the no-bound "
+                    "diagnostic (%s: %s); it is treated as nonlinear.",
+                    model.name,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
         if isinstance(item, _DisjunctiveConstraint):
             return all(linear(row) for group in item.disjuncts for row in group)
         if isinstance(item, _IndicatorConstraint):
