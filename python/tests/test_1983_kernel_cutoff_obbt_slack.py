@@ -16,11 +16,13 @@
   The log line named ``time_limit`` for a node-limit exit.
 * **Off-kernel warning.** It fired for a model the kernel never takes (an ``exp``
   rate law), and an explicit ``tuning`` moved a solve off the kernel silently.
+
+#2968 removed the kernel's entry from ``Model.solve`` along with the slack and the
+re-certification; the pq model's certificate is now checked on the default route.
 """
 
 from __future__ import annotations
 
-import logging
 import warnings
 from functools import reduce
 
@@ -139,13 +141,6 @@ def _quiet_solve(m, **kw):
 
 
 # ── the regression ──────────────────────────────────────────────────────────
-#
-# #2005: which arm pq_pooling's root takes is platform-dependent. On Linux CI the
-# exact-cutoff root LP ends undecided (and so does the kernel with the slack off);
-# on a macOS dev machine the same box fathoms by propagation and certifies with no
-# slack. The real-path tests below therefore assert only what holds on either arm
-# (sound certificate; the slack never adopted without a failed exact probe), and
-# the two mechanisms are pinned by constructing the undecided state directly.
 
 
 def _assert_pq_certified(r):
@@ -156,46 +151,17 @@ def _assert_pq_certified(r):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_slack_off_certifies_on_either_root_arm(monkeypatch):
-    """With the slack off, the real solve is sound whichever arm the platform's root
-    LP takes; a bound-less root is closed by the #933 fallback."""
+def test_pq_pooling_certifies_on_the_default_route(monkeypatch):
+    """The issue's model, which certified at node 1 before #1871 and ran 100,000 nodes
+    uncertified after it, certifies its optimum on the default route.
+
+    #2968 removed the native kernel's entry from ``Model.solve``, with the cutoff slack
+    (``_kernel_cutoff_slack``) and the bound-less kernel-exit re-certification this
+    module was written for; the default route is the Rust crate. What the issue
+    protected, a sound certificate at the optimum on this model, is asserted there."""
     r = _quiet_solve(pq_pooling(), max_nodes=200, time_limit=120)
+    assert str(r.algorithm_route).startswith("rust-"), r.algorithm_route
     _assert_pq_certified(r)
-    if r.solver_stats["root/status"] == "undecided":
-        assert r.bound_source == "root_relaxation"
-
-
-@pytest.mark.slow
-@pytest.mark.correctness
-def test_fallback_bound_that_closes_the_gap_certifies(monkeypatch, caplog):
-    """A bound-less ``node_limit`` kernel exit (what pq_pooling's kernel returns on
-    Linux with the slack off) is constructed on every platform: the #933 fallback
-    bound meets the incumbent, which is a proof, and the log names the real exit."""
-    import discopt._rust as R
-
-    real_tree = R.solve_spatial_tree_py
-    injected = []
-
-    def tree(**kw):
-        res = real_tree(**kw)
-        res["status"] = "node_limit"
-        res["bound"] = float("-inf")
-        res["root_bound"] = float("-inf")
-        res["root_status"] = "undecided"
-        injected.append(1)
-        return res
-
-    monkeypatch.setattr(R, "solve_spatial_tree_py", tree)
-    with caplog.at_level(logging.INFO, logger="discopt.solver"):
-        r = _quiet_solve(pq_pooling(), max_nodes=200, time_limit=120)
-    assert injected, "the kernel was never called: injection is blind"
-    assert r.solver_stats["root/status"] == "undecided"
-    assert r.bound_source == "root_relaxation"
-    _assert_pq_certified(r)
-    msgs = [rec.getMessage() for rec in caplog.records]
-    assert any("bound-less at node_limit" in s for s in msgs), msgs
-    assert any("node_limit -> optimal" in s for s in msgs), msgs
-    assert not any("bound-less at time_limit" in s for s in msgs)
 
 
 # ── the off-kernel warning ──────────────────────────────────────────────────

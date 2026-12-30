@@ -334,6 +334,9 @@ def test_an_accepted_point_survives_a_tree_that_loses_its_seed(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.correctness
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_psig40r_master_tree_is_small_with_restarts(monkeypatch):
     import os
     from pathlib import Path

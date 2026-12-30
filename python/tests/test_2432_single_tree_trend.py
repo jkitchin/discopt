@@ -135,6 +135,9 @@ def test_oa_guard_is_unchanged_by_the_flag(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.correctness
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_fo7_route_keeps_its_budget_and_stays_sound(monkeypatch):
     from discopt.modeling.core import from_nl
     from discopt.validation.feasibility import verify_point

@@ -89,6 +89,9 @@ def test_oa_cut_row_mask_marks_exactly_the_cut_block():
 
 @pytest.mark.slow
 @pytest.mark.correctness
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_clay0303hfsg_certifies_on_the_route(monkeypatch):
     import discopt
     import discopt._rust as rust

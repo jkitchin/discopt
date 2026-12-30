@@ -107,6 +107,9 @@ def test_flag_off_python_tree_stalls_at_zero(monkeypatch):
 
 @pytest.mark.slow
 @pytest.mark.correctness
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_flag_on_python_tree_lifts_the_bound_and_certifies(monkeypatch):
     r = _solve(monkeypatch, "1", max_nodes=150)
     picks = (r.solver_stats or {}).get("tree/py_spatial_score_picks", 0)

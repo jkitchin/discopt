@@ -68,7 +68,10 @@ def _solve(monkeypatch):
     m = convert_pyomo_gdp(cg.builder(NAME)()).model
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        r = m.solve(gdp_method="hull", time_limit=120)
+        # The refine retry lives in ``_solve_nlp_bb``, which #2968 made reachable only
+        # by asking for it (the automatic convex NLP-BB route is gone).
+        r = m.solve(gdp_method="hull", time_limit=120, nlp_bb=True)
+    assert r.algorithm_route.startswith("nlp-bb"), r.algorithm_route
     return r, solver.NLPBB_REFINE_RETRY_STATS
 
 
