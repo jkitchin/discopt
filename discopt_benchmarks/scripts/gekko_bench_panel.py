@@ -30,6 +30,9 @@ the bounds and the integer flags with the GEKKO model at random points.
 applies its time limit to each of those solves, not to all of them together, so it is stopped
 here at the limit, and then it has no answer.
 
+At its time limit GEKKO throws away the point that CPOPT, APOPT or IPOPT has; ``solve_gekko``
+keeps it, and ``analyze`` prints a second line, "as returned", without it.
+
 Usage::
 
     git clone https://github.com/BYU-PRISM/GEKKO-bench <bench>
@@ -38,6 +41,12 @@ Usage::
         --arms discopt,pounce,CPOPT,EOPT,IPOPT,APOPT,SCIP --workers 3 \\
         --discopt-solver <discopt-solver> --pounce <pounce>
     python .../gekko_bench_panel.py analyze --out <dir> --published <benchmarks.csv>
+
+MINLPLib is the suite's set X2 (1,250 models; larger ones are left out). At 30 s::
+
+    python -u .../gekko_bench_panel.py run --bench <bench> --suite full --sets X2 \\
+        --time-limit 30 --arms discopt,CPOPT,EOPT,APOPT,IPOPT,SCIP --workers 3 --pin \\
+        --out <dir> --discopt-solver <discopt-solver>
 
 ``run`` appends to ``<out>/results.jsonl`` and resumes. Models are taken in a shuffled order
 and the arms of one model run back to back in an order of their own, so that a run that is
@@ -70,8 +79,9 @@ from typing import Any
 
 INF = math.inf
 TOL = 1e-4
-LIMIT_S = 10.0
-KILL_S = 35.0
+LIMIT_S = 10.0  # the suite's own; --time-limit changes it
+LATE_S = 5.0  # past the limit, a GEKKO solver is stopped and an answer can be ruled out
+GRACE_S = 25.0  # past the limit, the child and its solver are stopped
 GEKKO_ARMS = ("CPOPT", "EOPT", "APOPT", "BPOPT", "IPOPT")
 CONTINUOUS_ONLY = ("pounce", "pounce-multistart", "IPOPT")
 CONTINUOUS = ("LP", "QP", "NLP")
@@ -472,7 +482,9 @@ def write_nl(g: Gekko, path: Path, fun: dict) -> tuple[list[int], list[int]]:
             total += c
             out.append(str(total))
     for i, entries in enumerate(jac):
-        out.append(f"J{i} {len(entries)}")
+        # AMPL writes no section for a row without variables, and SCIP's reader refuses one.
+        if entries:
+            out.append(f"J{i} {len(entries)}")
         out.extend(f"{k} {_num(c)}" for k, c in entries)
     if grad:
         out.append(f"G0 {len(grad)}")
@@ -520,9 +532,9 @@ def solve_nl(job: dict, g_of: Any, fun: dict) -> dict:
     t1 = time.perf_counter()
     n = len(order)
     if arm == "SCIP":
-        x, status = _scip(nl, n)
+        x, status = _scip(nl, n, job["limit_s"])
     else:
-        limit = LIMIT_S
+        limit = job["limit_s"]
         if arm.startswith("pounce"):
             cmd = [job["pounce"], str(nl), "-AMPL", f"max_wall_time={limit}", "print_level=0"]
             cmd += ["--multistart"] * (arm == "pounce-multistart")
@@ -551,13 +563,13 @@ def solve_nl(job: dict, g_of: Any, fun: dict) -> dict:
     return {"x": x, "elapsed_s": t2 - t0, "solver_s": t2 - t1, "termination": status}
 
 
-def _scip(nl: Path, n: int) -> tuple[list[float] | None, str]:
+def _scip(nl: Path, n: int, limit: float) -> tuple[list[float] | None, str]:
     import pyscipopt
 
     m = pyscipopt.Model()
     m.hideOutput()
     m.readProblem(str(nl))
-    m.setParam("limits/time", LIMIT_S)
+    m.setParam("limits/time", limit)
     m.setParam("parallel/maxnthreads", 1)
     m.optimize()
     if not m.getNSols():
@@ -576,26 +588,47 @@ def _scip(nl: Path, n: int) -> tuple[list[float] | None, str]:
 
 
 def solve_gekko(job: dict, m: Any) -> dict:
-    """A solver of GEKKO itself, called as the benchmark's ``run.py`` does."""
+    """A solver of GEKKO itself, called as the benchmark's ``run.py`` does but for one thing.
+
+    GEKKO kills CPOPT, APOPT and IPOPT at MAX_TIME, and calls a solve that stops itself there a
+    failure, so the solution they have by then is lost. discopt and SCIP hand theirs over. With
+    ``debug=2`` GEKKO does not kill: the solver stops at its own MAX_TIME and writes its point,
+    which is taken from the file and marked ``disowned``. ``analyze`` counts it both ways.
+    """
     import contextlib
     import io
 
     m.options.SOLVER = job["arm"]
-    m.options.MAX_TIME = LIMIT_S
-    why, x = "", None
+    m.options.MAX_TIME = job["limit_s"]
+    why, x, disowned = "", None, False
+    stop = threading.Timer(
+        job["limit_s"] + LATE_S, subprocess.run, [["pkill", "-KILL", "-P", str(os.getpid())]]
+    )
+    stop.daemon = True
+    stop.start()
     t0 = time.perf_counter()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            m.solve(disp=False)
+            m.solve(disp=False, debug=2)
         ok = m.options.APPSTATUS == 1
     except Exception as e:  # GEKKO raises for every solve without a solution; the row says why
         ok, why = False, " ".join(str(e).split())[:200]
     elapsed = time.perf_counter() - t0
+    stop.cancel()
     if ok:
-        found = [scalar(v) for v in m._variables]
-        x = [float(v[0] if hasattr(v, "__len__") else v) for v in found]
+        x = [first(scalar(v)) for v in m._variables]
         why = str(getattr(getattr(m, "_eopt_result", None), "termination", "") or "success")
-    return {"x": x, "elapsed_s": elapsed, "termination": why}
+    else:
+        written = Path(m._path) / "results.json"
+        if written.exists():
+            data = json.loads(written.read_text())
+            if all(v.name in data for v in m._variables):
+                x, disowned = [first(data[v.name]) for v in m._variables], True
+    return {"x": x, "elapsed_s": elapsed, "termination": why, "disowned": disowned}
+
+
+def first(v: Any) -> float:
+    return float(v[0] if hasattr(v, "__len__") else v)
 
 
 def child(job: dict) -> dict:
@@ -723,7 +756,8 @@ def cmd_check(a: argparse.Namespace) -> int:
 
 
 def run_child(job: dict, core: int | None) -> dict:
-    """The child's row; it and the solver it started are stopped after ``KILL_S``."""
+    """The child's row; it and the solver it started are stopped ``GRACE_S`` past the limit."""
+    kill = job["limit_s"] + GRACE_S
     with tempfile.TemporaryDirectory(prefix="gkb_") as d:
         env = {**os.environ, **ONE_THREAD, "TMPDIR": d, "PYTHONDONTWRITEBYTECODE": "1"}
         cmd = [sys.executable, str(Path(__file__).resolve()), "_one"]
@@ -741,11 +775,11 @@ def run_child(job: dict, core: int | None) -> dict:
                 start_new_session=True,
             )
             try:
-                out, _ = p.communicate(json.dumps(job), timeout=KILL_S)
+                out, _ = p.communicate(json.dumps(job), timeout=kill)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, signal.SIGKILL)
                 p.communicate()
-                return {"check": None, "elapsed_s": KILL_S, "termination": "killed"}
+                return {"check": None, "elapsed_s": kill, "termination": "killed"}
             err.seek(0)
             tail = " ".join(err.read().split())[-300:]
     lines = [s for s in out.splitlines() if s.startswith("@@")]
@@ -759,8 +793,13 @@ def cmd_run(a: argparse.Namespace) -> int:
     path = a.out / "results.jsonl"
     done = set()
     if path.exists():
-        done = {(r["case"], r["arm"]) for r in map(json.loads, path.read_text().splitlines())}
+        old = [json.loads(line) for line in path.read_text().splitlines()]
+        if old and limit_of(old) != a.time_limit:
+            raise SystemExit(f"{path} was run with a limit of {limit_of(old)} s")
+        done = {(r["case"], r["arm"]) for r in old}
     todo = [c for c in cases(a.bench, a.suite, a.cases) if c["reference"] is not None]
+    if a.sets:
+        todo = [c for c in todo if c["case"].split("/")[0] in a.sets.split(",")]
     arms = a.arms.split(",")
     commands = {"discopt": a.discopt_solver, "pounce": a.pounce}
     tools = {**commands, "pounce-multistart": a.pounce}
@@ -791,11 +830,12 @@ def cmd_run(a: argparse.Namespace) -> int:
             for arm in mine:
                 if (c["case"], arm) in done:
                     continue
-                job = {**c, "arm": arm, "bench": str(a.bench.resolve())}
+                job = {**c, "arm": arm, "bench": str(a.bench.resolve()), "limit_s": a.time_limit}
                 job.update((k, str(v)) for k, v in commands.items() if v)
                 row = run_child(job, core)
                 row.update({k: c[k] for k in ("case", "class", "reference", "sense")})
                 row.update(arm=arm, version=stamp.get(arm), load=os.getloadavg()[0])
+                row["limit_s"] = a.time_limit
                 row["verdict"] = verdict(row["check"], c["reference"], c["sense"])
                 with lock:
                     with open(path, "a") as f:
@@ -819,6 +859,14 @@ def cmd_run(a: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
+def limit_of(rows: list[dict]) -> float:
+    """The one time limit of ``rows``. Rows from before ``--time-limit`` ran with the suite's."""
+    limits = {r.get("limit_s", LIMIT_S) for r in rows}
+    if len(limits) != 1:
+        raise SystemExit(f"rows with different time limits: {sorted(limits)}")
+    return limits.pop()
+
+
 def load_rows(out: Path) -> dict[str, dict[str, dict]]:
     """``{arm: {case: row}}`` of a local run."""
     table: dict[str, dict[str, dict]] = collections.defaultdict(dict)
@@ -836,17 +884,23 @@ def load_published(path: Path) -> dict[str, dict[str, dict]]:
                 table[r["solver"]][r["case"]] = {
                     "class": r["problem_class"],
                     "verdict": "matched" if r["verified"] == "True" else r["status"],
-                    "elapsed_s": float(r["elapsed_s"] or KILL_S),
+                    "elapsed_s": float(r["elapsed_s"] or math.inf),
                     "reference": float(r["reference"]),
                 }
     return table
 
 
-def summary(rows: list[dict]) -> str:
+def as_returned(r: dict, limit: float) -> dict:
+    """The row under GEKKO's own rules: no point at its limit, or from a solve it calls failed."""
+    lost = r.get("disowned") or r["elapsed_s"] > limit
+    return {**r, "verdict": "no point"} if lost else r
+
+
+def summary(rows: list[dict], limit: float) -> str:
     won = [r["elapsed_s"] for r in rows if r["verdict"] == "matched"]
     sgm = math.exp(
         statistics.fmean(
-            math.log(1 + (min(r["elapsed_s"], LIMIT_S) if r["verdict"] == "matched" else LIMIT_S))
+            math.log(1 + (min(r["elapsed_s"], limit) if r["verdict"] == "matched" else limit))
             for r in rows
         )
     )
@@ -858,12 +912,22 @@ def summary(rows: list[dict]) -> str:
 
 def cmd_analyze(a: argparse.Namespace) -> int:
     local = load_rows(a.out)
+    limit = limit_of([r for rows in local.values() for r in rows.values()])
+    late = collections.Counter()
+    for s, rows in local.items():
+        for r in rows.values():
+            if r["verdict"] == "matched" and r["elapsed_s"] > limit + a.late:
+                r["verdict"] = "late"
+                late[s] += 1
+    print(f"matched, but more than {a.late:g} s past the limit, so not counted: {dict(late)}")
+    if a.published and limit != LIMIT_S:
+        raise SystemExit(f"the published rows have a limit of {LIMIT_S} s, these {limit} s")
     published = load_published(a.published) if a.published else {}
     arms = [s for s in a.arms.split(",") if s in local] if a.arms else sorted(local)
     scored = 0
     broken = [(s, k) for s in arms for k, r in local[s].items() if r.get("broken")]
     print(f"{len(broken)} children crashed: {broken[:5]}")
-    head = f"{'':14}{'matched':>14} {'<.1/<1 s':>9} {'median':>8} {'SGM10':>7}"
+    head = f"{'':14}{'matched':>14} {'<.1/<1 s':>9} {'median':>8} {'SGM':>7}"
     for cls in CLASSES:
         mine = [s for s in arms if cls in CONTINUOUS or s not in CONTINUOUS_ONLY]
         sets = [{k for k, r in local[s].items() if r["class"] == cls} for s in mine]
@@ -872,7 +936,10 @@ def cmd_analyze(a: argparse.Namespace) -> int:
             continue
         print(f"\n{cls}: {len(common)} models that every arm has\n{head}")
         for s in mine:
-            print(f"{s:14}{summary([local[s][k] for k in common])}")
+            rows = [local[s][k] for k in common]
+            print(f"{s:14}{summary(rows, limit)}")
+            if s in GEKKO_ARMS and any("disowned" in r for r in rows):
+                print(f"  as returned {summary([as_returned(r, limit) for r in rows], limit)}")
             scored += len(common)
         for s, rows in sorted(published.items()):
             if all(k in rows for k in common):
@@ -880,7 +947,7 @@ def cmd_analyze(a: argparse.Namespace) -> int:
                     ref = local[mine[0]][k]["reference"]
                     if abs(rows[k]["reference"] - ref) > 1e-9 * max(1, abs(ref)):
                         raise SystemExit(f"{k}: the published reference differs")
-                print(f"  pub:{s:10}{summary([rows[k] for k in common])}")
+                print(f"  pub:{s:10}{summary([rows[k] for k in common], limit)}")
     print(f"\n{scored} rows scored")
     return 0 if scored else 1
 
@@ -903,6 +970,8 @@ def main() -> int:
     s.add_argument("--arms", default="discopt,pounce,CPOPT,EOPT,IPOPT,APOPT,SCIP")
     s.add_argument("--discopt-solver", type=Path)
     s.add_argument("--pounce", type=Path)
+    s.add_argument("--time-limit", type=float, default=LIMIT_S, help="seconds for every arm")
+    s.add_argument("--sets", help="only these sets of the suite: X2 is MINLPLib")
     s.add_argument("--seed", type=int, default=0)
     s.add_argument("--pin", action="store_true", help="one core per worker (taskset)")
     s.add_argument("--first-core", type=int, default=0)
@@ -910,6 +979,7 @@ def main() -> int:
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--published", type=Path, help="benchmarks.csv of apmonitor.com/solvers")
     s.add_argument("--arms")
+    s.add_argument("--late", type=float, default=LATE_S, help="seconds an answer may be late")
     a = p.parse_args()
     return {"check": cmd_check, "run": cmd_run, "analyze": cmd_analyze}[a.cmd](a)
 
