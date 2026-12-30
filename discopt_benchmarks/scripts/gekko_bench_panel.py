@@ -26,6 +26,10 @@ A range row stays the ``r == f(x)`` with bounds on ``r`` that the scripts have. 
 reads every ``.nl`` back with GEKKO-bench's own reader and compares each row, the objective,
 the bounds and the integer flags with the GEKKO model at random points.
 
+``pounce-multistart`` is ``pounce --multistart``, which solves from several starting points. It
+applies its time limit to each of those solves, not to all of them together, so it is stopped
+here at the limit, and then it has no answer.
+
 Usage::
 
     git clone https://github.com/BYU-PRISM/GEKKO-bench <bench>
@@ -69,7 +73,7 @@ TOL = 1e-4
 LIMIT_S = 10.0
 KILL_S = 35.0
 GEKKO_ARMS = ("CPOPT", "EOPT", "APOPT", "BPOPT", "IPOPT")
-CONTINUOUS_ONLY = ("pounce", "IPOPT")
+CONTINUOUS_ONLY = ("pounce", "pounce-multistart", "IPOPT")
 CONTINUOUS = ("LP", "QP", "NLP")
 CLASSES = ("LP", "QP", "NLP", "MILP", "MIQP", "MINLP")
 ONE_THREAD = dict.fromkeys(
@@ -519,11 +523,16 @@ def solve_nl(job: dict, g_of: Any, fun: dict) -> dict:
         x, status = _scip(nl, n)
     else:
         limit = LIMIT_S
-        if arm == "pounce":
+        if arm.startswith("pounce"):
             cmd = [job["pounce"], str(nl), "-AMPL", f"max_wall_time={limit}", "print_level=0"]
+            cmd += ["--multistart"] * (arm == "pounce-multistart")
         else:
             cmd = [job["discopt"], str(nl), "-AMPL", "-q", f"time_limit={limit}", "threads=1"]
-        done = subprocess.run(cmd, capture_output=True, text=True)
+        stop = limit if arm == "pounce-multistart" else None
+        try:
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=stop)
+        except subprocess.TimeoutExpired:
+            return {"elapsed_s": time.perf_counter() - t0, "termination": "stopped at the limit"}
         sol = nl.with_suffix(".sol")
         if not sol.exists():
             tail = " ".join((done.stderr or done.stdout).split())[-300:]
@@ -753,10 +762,11 @@ def cmd_run(a: argparse.Namespace) -> int:
         done = {(r["case"], r["arm"]) for r in map(json.loads, path.read_text().splitlines())}
     todo = [c for c in cases(a.bench, a.suite, a.cases) if c["reference"] is not None]
     arms = a.arms.split(",")
-    tools = {"discopt": a.discopt_solver, "pounce": a.pounce}
+    commands = {"discopt": a.discopt_solver, "pounce": a.pounce}
+    tools = {**commands, "pounce-multistart": a.pounce}
     for arm in arms:
         if arm in tools and not (tools[arm] and Path(tools[arm]).is_file()):
-            raise SystemExit(f"--{arm}: no such file: {tools[arm]}")
+            raise SystemExit(f"{arm}: no such file: {tools[arm]}")
     stamp = {
         arm: subprocess.run(
             [str(tools[arm]), "--version"], capture_output=True, text=True, check=True
@@ -782,7 +792,7 @@ def cmd_run(a: argparse.Namespace) -> int:
                 if (c["case"], arm) in done:
                     continue
                 job = {**c, "arm": arm, "bench": str(a.bench.resolve())}
-                job.update((k, str(v)) for k, v in tools.items() if v)
+                job.update((k, str(v)) for k, v in commands.items() if v)
                 row = run_child(job, core)
                 row.update({k: c[k] for k in ("case", "class", "reference", "sense")})
                 row.update(arm=arm, version=stamp.get(arm), load=os.getloadavg()[0])
