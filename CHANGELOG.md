@@ -246,6 +246,11 @@ The release procedure that produces these entries is documented in
   nodes on the instances solved either way fall from 22,035 to 15,242.
 - **Linear-equality RLT rows are found by lookup instead of trying every pair (#2896).** The rows are the
   same; pinene50 spent 13 s of a 30 s solve on it.
+- **Known loss: the #2399 lyophilization GDP has no point at its 30 s limit again.** Since the Python routes the Rust
+  solver duplicates were removed (#2968), the default route (`rust-logic`) does not run the pre-root configuration wave and
+  ends `time_limit` with no incumbent; the Python spatial route still runs it and finds the 24537.24 schedule, but its
+  exit gate refuses that point (a row near a pole) and withdraws it. `test_issue_2399_reproducer_recovers_an_incumbent`
+  is skipped with this measurement until a route recovers it.
 
 ### Fixed
 
@@ -257,6 +262,12 @@ The release procedure that produces these entries is documented in
   dtype, the dtype they had, so results are unchanged. It showed as 126 warnings in one
   `solve(nlp_bb=True)` (the nlp_bb and tutorial_solver_selection notebooks).
 
+- **`nlp_solver="ipm"` and `"sparse_ipm"` now do exactly what `"pounce"` does, and warn.** The two names were rewritten to
+  `"pounce"` only deep in `solve_model`, after the check that sends a model to the Rust solver had read them as a non-default
+  option. A mixed-integer model under `"ipm"` therefore ran the Python tree, and the LP/QP routes' choice of engine differed. The
+  names now become `"pounce"` where `Model.solve` and `solve_model` are entered, with a `FutureWarning`: the JAX interior-point
+  method they named is retired. Route, status and objective are now those of `"pounce"`; on a small MINLP the objective moved in its
+  last digit (`-6.2434535465051875` to `-6.243453546505186`) because the Rust solver now runs it. `solver="pounce"` now accepts them.
 - **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
   had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
   500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with

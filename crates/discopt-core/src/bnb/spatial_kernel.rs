@@ -3449,6 +3449,74 @@ mod tests {
         assert_eq!(n_checked, 2, "both fixtures exercised");
     }
 
+    /// #2202's slack-basis retry, made to fire. Since #2212 the engine decides the nous1
+    /// fixtures above itself, and since #2968 no solver-level test reaches a node the
+    /// retry decides, so this is the probe that the mechanism still runs and decides.
+    ///
+    /// `min x0 + x1` s.t. `x0 + x1 + s = 1`, `x, s >= 0`, `x <= 1`. The start with `x0`
+    /// basic is not optimal (`s` prices out), so with no pivots allowed and the dual
+    /// routes declining, the first solve ends undecided. The sign-matched slack basis is
+    /// already optimal (`x = 0`, `s = 1`), so the retry decides it in no pivots.
+    #[test]
+    fn an_undecided_node_lp_is_decided_by_the_slack_retry_2202() {
+        use crate::lp::basis::{AT_LOWER, BASIC};
+        let (m, n) = (1usize, 3usize);
+        let sp = SparseCols::from_dense(&[1.0, 1.0, 1.0], m, n);
+        let (c, l, u, b) = ([1.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1e20], [1.0]);
+        let start = Basis {
+            dse: None,
+            col_status: vec![BASIC, AT_LOWER, AT_LOWER],
+            basic_vars: vec![0],
+        };
+        let capped = SimplexOptions {
+            max_iter: 0,
+            ..SimplexOptions::default()
+        };
+        ROUTES_DECLINE.with(|f| f.set(true));
+        let run = |opts: &SimplexOptions, retry: bool| {
+            solve_node_lp(&sp, m, n, &c, &l, &u, &b, Some(&start), false, opts, retry)
+        };
+        let (first, solves_off, _, outcome_off) = run(&capped, false);
+        let (sol, solves_on, pivots_on, outcome_on) = run(&capped, true);
+        // A start that already IS the slack basis is not retried.
+        let slack = cold_dual_start_basis(&c, &l, &u, m, n).expect("dual-feasible slack basis");
+        let (_, solves_slack, _, outcome_slack) =
+            solve_node_lp(&sp, m, n, &c, &l, &u, &b, Some(&slack), true, &capped, true);
+        // With pivots allowed, the first solve decides and the retry does not fire.
+        let (free, solves_free, _, outcome_free) = run(&SimplexOptions::default(), true);
+        ROUTES_DECLINE.with(|f| f.set(false));
+        let mut checks = 0usize;
+        assert!(
+            matches!(first.status, LpStatus::IterLimit | LpStatus::Numerical),
+            "premise gone: the capped first solve ended {:?}",
+            first.status
+        );
+        checks += 1;
+        assert_eq!((solves_off, outcome_off), (1, None));
+        checks += 1;
+        assert_eq!(
+            (solves_on, outcome_on),
+            (2, Some(true)),
+            "the retry fired and decided"
+        );
+        checks += 1;
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(sol.obj.abs() <= 1e-12, "obj {}", sol.obj);
+        assert_eq!(pivots_on, first.iters, "the slack basis needed no pivot");
+        checks += 1;
+        let bound = node_safe_bound(&sol, &sp, m, n, &c, &l, &u, &b);
+        assert!(bound.is_finite() && bound <= 1e-12, "safe bound {bound}");
+        checks += 1;
+        assert_eq!((solves_slack, outcome_slack), (1, None));
+        checks += 1;
+        assert_eq!(
+            (free.status, solves_free, outcome_free),
+            (LpStatus::Optimal, 1, None)
+        );
+        checks += 1;
+        assert_eq!(checks, 7);
+    }
+
     /// The pole chain `r = 1/(0.1 + x0 + x1)`, `w = x2 * (1e-3 * r)`, with `r` and `w`
     /// on the `1e20` sentinel at the root (`DISCOPT_KERNEL_POLE_AUX`). Columns:
     /// x0, x1 in [-1, 1], x2 in [0.5, 2], r = 3, w = 4.

@@ -48,7 +48,9 @@ def test_c513_certified_infeasible_within_node_budget(monkeypatch):
     # Prove the probe fired (CLAUDE.md §6): the conflict search ran, and its LP dual
     # proof step saw infeasible LPs.
     assert ctr.get("HighsMipSearchProofCalls", 0) > 0, ctr
-    assert "native-milp" in r.algorithm_route, r.algorithm_route
+    # Since #2968 a pure MILP is answered by the Rust crate's MILP engine, the same
+    # conflict search (measured 2026-12-30: infeasible in 29,114 nodes).
+    assert r.algorithm_route.startswith("rust-linear"), r.algorithm_route
     assert r.status == "infeasible", (r.status, int(r.node_count))
     assert r.node_count < NODE_BUDGET
     # Nearly every infeasible LP yields a proof row, as in HiGHS.

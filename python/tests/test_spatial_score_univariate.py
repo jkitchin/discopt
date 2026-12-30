@@ -116,6 +116,9 @@ def test_binding_rejects_partial_or_ragged_univariate_terms():
 @pytest.mark.slow
 @pytest.mark.correctness
 @pytest.mark.parametrize("flag, certifies", [("1", True), ("0", False)])
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_reduced_ann_fermentation_certifies_only_with_univariate_terms(
     monkeypatch, flag, certifies
 ):

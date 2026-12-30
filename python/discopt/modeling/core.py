@@ -12060,8 +12060,16 @@ class Model:
         # #1873: refuse the retired McCormick-"nlp" route's options before any
         # route (native kernel, convex kernel, HiGHS, ...) can take the model and
         # silently ignore them.
-        from discopt.solver import _open_time_limit, _refuse_retired_relaxation_options
+        from discopt.solver import (
+            _open_time_limit,
+            _refuse_retired_relaxation_options,
+            _resolve_nlp_solver_alias,
+        )
 
+        # A retired alias of ``nlp_solver="pounce"`` ("ipm", "sparse_ipm") is "pounce"
+        # for every decision below, the Rust crate's included (one warning, here).
+        if "nlp_solver" in kwargs:
+            kwargs["nlp_solver"] = _resolve_nlp_solver_alias(kwargs["nlp_solver"])
         time_limit = _open_time_limit(time_limit)
         _refuse_retired_relaxation_options(
             kwargs.get("mccormick_bounds", "auto"),
