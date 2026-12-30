@@ -142,7 +142,9 @@ def test_the_opt_out_is_live():
 # because "does this machine reproduce it" is itself a measurement, the test below
 # takes it rather than assumes it.
 _BUDGET = 5.0
-_CASCTANKS_VALID_BOUND = 5.698  # the #654 do-not-regress value; a proven lower bound
+# MINLPLib's =best=, the most that a valid bound of this minimization can be. It was 5.698,
+# a proven lower bound of #654, which a better and valid bound (6.76 in 5 s) went past.
+_CASCTANKS_BEST = 9.1634793880
 
 
 def _solve_casctanks(tuning=None):
@@ -162,11 +164,7 @@ def _assert_sound(res):
     assert res.status != "infeasible", "FALSE-INFEASIBLE on a feasible instance"
     if res.bound is None:
         return
-    ceiling = (
-        _CASCTANKS_VALID_BOUND
-        if res.objective is None
-        else min(_CASCTANKS_VALID_BOUND, res.objective)
-    )
+    ceiling = _CASCTANKS_BEST if res.objective is None else min(_CASCTANKS_BEST, res.objective)
     assert res.bound <= ceiling + 1e-4 * max(1.0, abs(ceiling)), (
         f"unsound dual bound {res.bound} > {ceiling} on a minimization"
     )

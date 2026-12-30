@@ -280,26 +280,29 @@ def test_only_a_point_that_is_taken_steers():
 # ── lifecycle abuse: quit-early status validity (e2e) ────────────────────────
 
 
-def _spatial_model():
-    m = do.Model("adv_dbg")
+def _searched(name):
+    """A model and its objective that takes the default solve 21 nodes. The one before it was
+    proved by its tightened box, without a node (performance-plan section 299): the commands of
+    these tests then reach no search."""
+    m = do.Model(name)
     x = m.continuous("x", lb=0.1, ub=4.0)
     y = m.continuous("y", lb=0.1, ub=4.0)
     z = m.integer("z", lb=0, ub=3)
     m.subject_to(x * y + z >= 3.0)
-    m.subject_to(y == do.exp(x) - 1.0)
-    m.minimize(x + 0.5 * y + 0.3 * z)
+    m.subject_to(x + y <= 4.5)
+    return m, do.sin(3 * x) * y + 0.4 * x * z - 0.3 * y * y
+
+
+def _spatial_model():
+    m, f = _searched("adv_dbg")
+    m.minimize(f)
     return m
 
 
 def _spatial_model_max():
     """Same feasible set, maximize sense — probes internal sign handling."""
-    m = do.Model("adv_dbg_max")
-    x = m.continuous("x", lb=0.1, ub=4.0)
-    y = m.continuous("y", lb=0.1, ub=4.0)
-    z = m.integer("z", lb=0, ub=3)
-    m.subject_to(x * y + z >= 3.0)
-    m.subject_to(y == do.exp(x) - 1.0)
-    m.maximize(-(x + 0.5 * y + 0.3 * z))
+    m, f = _searched("adv_dbg_max")
+    m.maximize(-f)
     return m
 
 
@@ -392,7 +395,7 @@ def test_step_through_every_checkpoint_is_bound_neutral():
 
 @pytest.mark.smoke
 @pytest.mark.requires_pounce
-def test_garbage_hints_cannot_corrupt_certificate():
+def test_garbage_hints_cannot_corrupt_certificate(capsys):
     """Hostile branch hints (bogus node ids, out-of-range/negative variable
     indices) may at most reorder the search; the certified optimum must be
     unchanged and the commands must not crash the REPL."""
@@ -411,13 +414,14 @@ def test_garbage_hints_cannot_corrupt_certificate():
         res = _spatial_model().solve(time_limit=20.0)
     finally:
         debug.detach()
+    assert "@before_import" in capsys.readouterr().err, "the commands reached no search"
     assert res.status == "optimal"
     assert res.objective == pytest.approx(base.objective, rel=1e-6, abs=1e-6)
 
 
 @pytest.mark.smoke
 @pytest.mark.requires_pounce
-def test_inject_on_maximize_model_keeps_certificate():
+def test_inject_on_maximize_model_keeps_certificate(capsys):
     """Sign-flip probe: `inject` on a MAXIMIZE model must validate in the
     internal min sense; the certified optimum must match the baseline."""
     base = _spatial_model_max().solve(time_limit=20.0)
@@ -429,6 +433,7 @@ def test_inject_on_maximize_model_keeps_certificate():
         res = _spatial_model_max().solve(time_limit=20.0)
     finally:
         debug.detach()
+    assert "@before_import" in capsys.readouterr().err, "the commands reached no search"
     assert res.status == "optimal"
     assert res.objective == pytest.approx(base.objective, rel=1e-6, abs=1e-6)
 
@@ -522,9 +527,10 @@ class TraceFrontend:
         return Control.STEPI
 
 
-def _assert_trace_invariants(trace):
+def _assert_trace_invariants(trace, *, sign=1.0):
     """Certificate + lifecycle invariants that must hold at EVERY checkpoint,
-    not just at the end of the solve (internal min sense throughout):
+    not just at the end of the solve (min sense throughout; ``sign=-1`` for a maximization of
+    the Rust solver, whose values have the sign of the model):
     bound never crosses the incumbent, the dual bound never regresses, the
     incumbent never worsens, iterations are monotone, TERMINATED fires exactly
     once and last, INCUMBENT_FOUND always carries an incumbent."""
@@ -536,6 +542,7 @@ def _assert_trace_invariants(trace):
     prev_inc = np.inf
     prev_iter = 0
     for cp, bound, inc, it in trace:
+        bound, inc = sign * bound, None if inc is None else sign * inc
         if inc is not None and np.isfinite(bound):
             assert bound <= inc + 1e-6 * max(1.0, abs(inc)), (
                 f"UNSOUND at {cp}: bound {bound} crossed incumbent {inc}"
@@ -670,7 +677,8 @@ def test_trace_invariants_spatial_loop():
 def test_trace_invariants_spatial_maximize():
     res, trace = _traced_solve(_spatial_model_max())
     assert res.status == "optimal"
-    _assert_trace_invariants(trace)
+    assert sum(cp == "after_process" for cp, *_ in trace) > 4, "no search was traced"
+    _assert_trace_invariants(trace, sign=-1.0)
 
 
 @pytest.mark.smoke

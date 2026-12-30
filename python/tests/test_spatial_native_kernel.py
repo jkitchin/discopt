@@ -89,16 +89,43 @@ def test_incumbent_point_is_feasible():
     assert x[0] + x[1] >= 3.0 - 1e-4
 
 
-def test_native_kernel_zero_time_limit_is_honest():
+@pytest.mark.parametrize(
+    "build,of_box,opt",
+    [(_bilinear_min, 0.0, 2.0), (_bilinear_max, -4.0, -2.25), (_square_min, -2.0, -0.25)],
+    ids=["bilinear-min", "bilinear-max", "square-min"],
+)
+def test_native_kernel_zero_time_limit_is_honest(build, of_box, opt):
     """#788: an already-expired budget stops before the root node and never returns
-    a false ``optimal`` status. The untouched root frontier still gives the rigorous
-    (if weak) ``-inf`` lower bound for this minimization problem."""
-    res = solve_with_native_kernel(_bilinear_min(), time_limit_s=0.0)
+    a false ``optimal`` status. The untouched root frontier has the least value of the
+    objective over the root box as its bound (``DISCOPT_BOX_FLOOR``, performance-plan
+    section 299): rigorous, if weak, and nothing better, since no LP was solved."""
+    res = solve_with_native_kernel(build(), time_limit_s=0.0)
     assert res is not None
     assert res["status"] == "time_limit"
     assert res["node_count"] == 0
     assert res["incumbent"] is None
-    assert res["bound"] == -np.inf
+    assert res["bound"] == pytest.approx(of_box, abs=1e-9)
+    assert res["bound"] < opt
+
+
+def test_native_kernel_zero_time_over_an_open_box_has_no_bound():
+    """The other half of the test above: where the box gives the objective no end, a search
+    without a node knows nothing. The kernel says so with the end that stands for an
+    undeclared bound (9.999e19), and ``Model.solve`` with ``None``."""
+
+    def build():
+        m = Model()
+        x = m.continuous("x", lb=0)
+        y = m.continuous("y", lb=1, ub=2)
+        m.minimize(x * y - 3 * x)
+        m.subject_to(x + y <= 9)
+        return m
+
+    res = solve_with_native_kernel(build(), time_limit_s=0.0)
+    assert res["status"] == "time_limit" and res["node_count"] == 0
+    assert res["incumbent"] is None and res["bound"] <= -2 * 9.999e19
+    r = build().solve(time_limit=0.0)
+    assert r.bound is None and not r.gap_certified and r.status != "optimal"
 
 
 def test_binding_budget_spellings_are_explicit():

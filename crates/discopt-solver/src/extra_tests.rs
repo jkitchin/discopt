@@ -291,6 +291,82 @@ fn an_open_side_that_never_pays_is_closed() {
     assert!((plain - own).abs() < 1e-3, "{plain} {own}");
 }
 
+/// `sum (100 x^2 - 98 x) - 4 (x0 x1 + x2 x3 + ..) <= side` over integers: each pair is -49 at
+/// `(0.5, 0.5)`, and never negative on integers.
+fn pairs(n: usize, side: f64) -> Model {
+    let mut m = Model::new();
+    let x: Vec<Var> = (0..n)
+        .map(|_| m.add_var(Integer, -100.0, INF).unwrap())
+        .collect();
+    let squares = sum(x.iter().map(|&x| 100.0 * x.pow(2.0) - 98.0 * x));
+    let cross = sum(x.chunks(2).map(|p| 4.0 * p[0] * p[1]));
+    m.add_constraint(-INF, squares - cross, side).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, sum(x.iter().map(|&x| 1.0 * x)))
+        .unwrap();
+    m
+}
+
+/// A row that no integer point keeps is seen without a search, which would have to refute
+/// every corner around the middle.
+#[test]
+fn a_row_without_an_integer_point_needs_no_search() {
+    let none = pairs(30, -1.0).solve().unwrap();
+    assert_eq!((none.status, none.nodes), (SolveStatus::Infeasible, 0));
+    // The row is convex, and the search for convex models asks for the same proof first.
+    let alone = crate::solve_if_convex(&repr(&pairs(30, -1.0)), &Default::default(), None);
+    let alone = alone.unwrap().expect("a convex model");
+    assert_eq!((alone.status, alone.nodes), (SolveStatus::Infeasible, 0));
+    // Every point with all its pairs at (0, 0) or (1, 1) keeps this one.
+    let some = pairs(6, 0.0).solve().unwrap();
+    assert_eq!(some.status, SolveStatus::Optimal);
+    assert!(some.objective.unwrap().abs() < 1e-6, "{some:?}");
+}
+
+/// The proof against all of a lattice.
+#[test]
+fn a_refuted_row_has_no_integer_point() {
+    let mut r = Rng(23);
+    let (mut refuted, mut plain, mut kept) = (0, 0, 0);
+    for case in 0..300 {
+        let mut m = Model::new();
+        let x: [Var; 3] = vars(&mut m, Integer, -5.0, 5.0);
+        let q: Vec<f64> = (0..9).map(|_| r.int(-3, 3)).collect();
+        let lines = (0..2 + case % 2).map(|i| {
+            let line = sum((0..3).map(|j| q[3 * i + j] * x[j]));
+            line.pow(2.0)
+        });
+        let own = sum(x.map(|x| x.pow(2.0) + 0.5 * r.int(-9, 9) * x));
+        let (body, side) = (sum(lines) + own, 0.25 * r.int(-24, 8));
+        match case % 3 {
+            0 => m.add_constraint(-side, -1.0 * body, INF).unwrap(),
+            _ => m.add_constraint(-INF, body, side).unwrap(),
+        };
+        let model = repr(&m);
+        let row = &model.constraints[0];
+        let mut points = 0;
+        for k in 0..11 * 11 * 11 {
+            let at = [k % 11, k / 11 % 11, k / 121].map(|i| f64::from(i) - 5.0);
+            let v = model.arena.evaluate(row.body, &at);
+            points += usize::from(match case % 3 {
+                0 => v >= row.rhs,
+                _ => v <= row.rhs,
+            });
+        }
+        match pattern_bounds::refuted_on_integers(&model, None).unwrap() {
+            Some(_) => {
+                assert_eq!(points, 0, "{case}");
+                refuted += 1;
+            }
+            None if points > 0 => kept += 1,
+            None => plain += 1,
+        }
+    }
+    assert!(
+        refuted > 40 && kept > 40 && plain < refuted / 4,
+        "{refuted} {plain} {kept}"
+    );
+}
+
 /// The answer is the same with the option, on models with every kind of row.
 #[test]
 fn pattern_bounds_change_no_answer() {
@@ -393,6 +469,48 @@ fn both(m: &mut Model, option: &str) -> [crate::Outcome; 2] {
         assert!((a - b).abs() <= 3e-4 * a.abs().max(1.0), "{option} {a} {b}");
     }
     [plain, own]
+}
+
+/// A smaller box holds an image of each point, and not the point: MINLPLib case_1scv2 had one
+/// from the caller's finder and ended without any, for only the start was moved.
+#[test]
+fn a_start_and_a_finder_move_into_the_smaller_box() {
+    let options = |point: &[f64]| {
+        let (start, found) = (point.to_vec(), point.to_vec());
+        crate::SolveOptions {
+            start: Some(start),
+            finder: Some(crate::PointFinder::new(move || Some(found.clone()))),
+            ..crate::SolveOptions::default()
+        }
+    };
+    // `x` gains nothing above 1, `t` is read by a sine only, and `y` keeps its place.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, f64::INFINITY).unwrap();
+    let y = m.add_var(Continuous, 1.0, 2.0).unwrap();
+    let t = m.add_var(Continuous, 0.0, 1e3).unwrap();
+    m.add_constraint(1.0, x * y, f64::INFINITY).unwrap();
+    m.set_objective(ObjectiveSense::Minimize, x + t.sin())
+        .unwrap();
+    let found = bounds(&m);
+    let (top, turn) = (found.hi[0], found.periods[0].1);
+    assert!(top < 10.0 && found.dominated == [0] && found.periods[0].0 == 2);
+    let given = [10.0, 1.5, 1.0 + 3.0 * turn];
+    let (own, opts) = crate::on_box(&repr(&m), found, options(&given));
+    assert_eq!(own.variables[0].ub[0], top);
+    let to = opts.start.unwrap();
+    assert_eq!(to[..2], [top, 1.5]);
+    assert!((to[2] - 1.0).abs() < 1e-9);
+    assert_eq!(opts.finder.unwrap().ask(), Some(to));
+    // One that is too short is for the search to refuse.
+    let (_, opts) = crate::on_box(&repr(&m), bounds(&m), options(&[1.0]));
+    assert_eq!(opts.start, Some(vec![1.0]));
+    assert_eq!(opts.finder.unwrap().ask(), Some(vec![1.0]));
+    // And into the half of a box that is its own mirror image.
+    let flips = vec![(0, vec![0, 2])];
+    let to = move |x| crate::symmetry::mirror(&flips, x);
+    let opts = crate::with_points_moved(options(&[-1.0, -2.0, 3.0]), 3, to);
+    assert_eq!(opts.start, Some(vec![1.0, -2.0, -3.0]));
+    assert_eq!(opts.finder.unwrap().ask(), opts.start);
 }
 
 /// The sum of the numbers in front of `tail` in the log of `m`.
@@ -524,7 +642,8 @@ fn split_terms_change_no_answer() {
 fn root_cuts_change_no_answer() {
     let mut r = Rng(41);
     let (mut solved, mut cut) = (0, 0);
-    for _ in 0..12 {
+    // Tightening proves most of them at the root, before there is a cut to make.
+    for _ in 0..24 {
         let mut m = Model::new();
         let [p, q]: [Var; 2] = vars(&mut m, Continuous, 1.0, 9.0);
         let [s, t]: [Var; 2] = vars(&mut m, Continuous, -90.0, 90.0);
@@ -545,7 +664,7 @@ fn root_cuts_change_no_answer() {
         m.solve().unwrap();
         cut += usize::from(*lines.lock().unwrap() > 0);
     }
-    assert!(solved >= 7 && cut >= 5, "{solved} {cut}");
+    assert!(solved >= 14 && cut >= 5, "{solved} {cut}");
 }
 
 /// A convex quadratic over binaries is solved as a MILP with a column per product, and with the
@@ -854,4 +973,23 @@ fn a_factor_that_would_be_rounded_keeps_its_model_2953() {
         assert_eq!(found.objective.map(f64::round), Some(-1.0), "{big}");
         assert_eq!(*times.lock().unwrap() > 0, taken, "{big}");
     }
+}
+
+/// Of a variable without bounds a node's relaxation may say nothing. Its other values, with the
+/// best point's in that place, are tried before a local solve from where it happens to be.
+#[test]
+fn the_best_point_fills_in_what_the_relaxation_leaves_open() {
+    let mut m = Model::new();
+    let [x, y] = vars(&mut m, Continuous, -INF, INF);
+    let z = m.add_var(Continuous, 1.0, INF).unwrap();
+    m.set_objective(
+        ObjectiveSense::Minimize,
+        x * x.exp() + y.cos() + z.pow(3.0) - z.pow(2.0),
+    )
+    .unwrap();
+    let found = m.solve().unwrap();
+    assert_eq!(found.status, SolveStatus::Optimal);
+    let best = -(-1f64).exp() - 1.0;
+    assert!((found.objective.unwrap() - best).abs() < 1e-7, "{found:?}");
+    assert!(found.nodes <= 5, "{} nodes", found.nodes); // 23 without this
 }

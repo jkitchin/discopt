@@ -2173,6 +2173,8 @@ struct WalkBox<'a> {
     /// Where a preimage has two branches and only one of them meets the box: the node and
     /// the operand.
     one_branch: Vec<(ExprId, u8)>,
+    /// The nodes still to be visited, with what their outputs have to be in.
+    left: Vec<(ExprId, Interval)>,
 }
 
 impl WalkBox<'_> {
@@ -2213,6 +2215,7 @@ fn backward_walk(
         bounds: var_bounds,
         before: Vec::new(),
         one_branch: Vec::new(),
+        left: Vec::new(),
     };
     backward_propagate_with(
         arena,
@@ -2243,6 +2246,10 @@ fn backward_walk(
     }
 }
 
+/// Take `output_bound` of node `id` down to the variables below it.
+///
+/// Depth first with a list of its own: a sum written term by term is as deep as it is long, and
+/// one call a node ended the process on a row of 300,000 terms, whose stack was full.
 fn backward_propagate_with(
     arena: &ExprArena,
     id: ExprId,
@@ -2250,6 +2257,35 @@ fn backward_propagate_with(
     node_bounds: &[Interval],
     var_bounds: &mut WalkBox<'_>,
     reduce_counts: &[Option<usize>],
+) {
+    let mut left = std::mem::take(&mut var_bounds.left);
+    left.push((id, output_bound));
+    while let Some((id, bound)) = left.pop() {
+        let below = left.len();
+        backward_step(
+            arena,
+            id,
+            bound,
+            node_bounds,
+            var_bounds,
+            reduce_counts,
+            &mut left,
+        );
+        left[below..].reverse(); // the first operand next
+    }
+    var_bounds.left = left;
+}
+
+/// One node of [`backward_propagate_with`]: what `output_bound` says of its operands goes to
+/// `next`, in the order they are to be visited.
+fn backward_step(
+    arena: &ExprArena,
+    id: ExprId,
+    output_bound: Interval,
+    node_bounds: &[Interval],
+    var_bounds: &mut WalkBox<'_>,
+    reduce_counts: &[Option<usize>],
+    next: &mut Vec<(ExprId, Interval)>,
 ) {
     // Intersect the output bound with the forward-propagated bound.
     //
@@ -2284,22 +2320,8 @@ fn backward_propagate_with(
                         Interval::new(sub_down(tightened.lo, r.hi), sub_up(tightened.hi, r.lo));
                     let new_r =
                         Interval::new(sub_down(tightened.lo, l.hi), sub_up(tightened.hi, l.lo));
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                    backward_propagate_with(
-                        arena,
-                        *right,
-                        new_r,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((*left, new_l));
+                    next.push((*right, new_r));
                 }
                 BinOp::Sub => {
                     // a - b in [lo, hi]
@@ -2310,22 +2332,8 @@ fn backward_propagate_with(
                         Interval::new(add_down(tightened.lo, r.lo), add_up(tightened.hi, r.hi));
                     let new_r =
                         Interval::new(sub_down(l.lo, tightened.hi), sub_up(l.hi, tightened.lo));
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
-                    backward_propagate_with(
-                        arena,
-                        *right,
-                        new_r,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((*left, new_l));
+                    next.push((*right, new_r));
                 }
                 BinOp::Mul if square_mul_enabled() && same_scalar_operand(arena, *left, *right) => {
                     // #2491: `a * a` in [lo, hi] is `a^2`: |a| in [sqrt(max(lo, 0)), sqrt(hi)],
@@ -2339,14 +2347,7 @@ fn backward_propagate_with(
                         let mut one_branch = false;
                         let new = abs_preimage_hull(&root, &l, &mut one_branch);
                         var_bounds.note(id, 0, one_branch);
-                        backward_propagate_with(
-                            arena,
-                            *left,
-                            new,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((*left, new));
                     }
                 }
                 BinOp::Mul
@@ -2359,14 +2360,7 @@ fn backward_propagate_with(
                     if let Some((x, c)) = signed_square_match(arena, *left, *right) {
                         let s = interval_div(&tightened, &Interval::point(c));
                         let new = signed_square_preimage(&s);
-                        backward_propagate_with(
-                            arena,
-                            x,
-                            new,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((x, new));
                     }
                 }
                 BinOp::Mul => {
@@ -2385,14 +2379,7 @@ fn backward_propagate_with(
                     };
                     var_bounds.note(id, 0, one_branch);
                     if let Some(new_l) = new_l {
-                        backward_propagate_with(
-                            arena,
-                            *left,
-                            new_l,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((*left, new_l));
                     }
                     let mut one_branch = false;
                     let new_r = if l.lo > 0.0 || l.hi < 0.0 {
@@ -2404,39 +2391,18 @@ fn backward_propagate_with(
                     };
                     var_bounds.note(id, 1, one_branch);
                     if let Some(new_r) = new_r {
-                        backward_propagate_with(
-                            arena,
-                            *right,
-                            new_r,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((*right, new_r));
                     }
                 }
                 BinOp::Div => {
                     // a / b in [lo, hi]
                     // a in [lo, hi] * b
                     let new_l = interval_mul(&tightened, &r);
-                    backward_propagate_with(
-                        arena,
-                        *left,
-                        new_l,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((*left, new_l));
                     // b in a / [lo, hi] (if [lo,hi] doesn't contain 0)
                     if tightened.lo > 0.0 || tightened.hi < 0.0 {
                         let new_r = interval_div(&l, &tightened);
-                        backward_propagate_with(
-                            arena,
-                            *right,
-                            new_r,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((*right, new_r));
                     }
                 }
                 BinOp::Pow => {
@@ -2469,14 +2435,7 @@ fn backward_propagate_with(
                                     base = Interval::new(lo, hi);
                                 }
                             }
-                            backward_propagate_with(
-                                arena,
-                                *left,
-                                base,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
+                            next.push((*left, base));
                         }
                         if matches!(kind, ExponentKind::Int(_)) && exp_int > 0 {
                             // Roots are VERIFIED outward (#1504): `powf(1/n)`
@@ -2493,28 +2452,14 @@ fn backward_propagate_with(
                                 let new_lo = root_down(tightened.lo, n);
                                 let new_hi = root_up(tightened.hi, n);
                                 let new_base = Interval::new(new_lo, new_hi);
-                                backward_propagate_with(
-                                    arena,
-                                    *left,
-                                    new_base,
-                                    node_bounds,
-                                    var_bounds,
-                                    reduce_counts,
-                                );
+                                next.push((*left, new_base));
                             } else {
                                 // Even power: u^n in [lo, hi] with u^n >= 0 always.
                                 // |u| in [root_lo, root_hi] where
                                 //   root_hi = hi^(1/n), root_lo = max(0, lo)^(1/n).
                                 // A negative upper bound on the output is infeasible.
                                 if tightened.hi < 0.0 {
-                                    backward_propagate_with(
-                                        arena,
-                                        *left,
-                                        Interval::empty(),
-                                        node_bounds,
-                                        var_bounds,
-                                        reduce_counts,
-                                    );
+                                    next.push((*left, Interval::empty()));
                                     return;
                                 }
                                 let root_hi = root_up(tightened.hi, n);
@@ -2532,14 +2477,7 @@ fn backward_propagate_with(
                                     // soundly relax to the hull [-root_hi, root_hi].
                                     Interval::new(-root_hi, root_hi)
                                 };
-                                backward_propagate_with(
-                                    arena,
-                                    *left,
-                                    new_base,
-                                    node_bounds,
-                                    var_bounds,
-                                    reduce_counts,
-                                );
+                                next.push((*left, new_base));
                             }
                         }
                     }
@@ -2551,27 +2489,13 @@ fn backward_propagate_with(
                 UnOp::Neg => {
                     // -a in [lo, hi] => a in [-hi, -lo]
                     let new = interval_neg(&tightened);
-                    backward_propagate_with(
-                        arena,
-                        *operand,
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((*operand, new));
                 }
                 UnOp::Abs => {
                     // |a| in [lo, hi] => a in [-hi, -lo] union [lo, hi]
                     // Conservative: a in [-hi, hi]
                     let new = Interval::new(-tightened.hi, tightened.hi);
-                    backward_propagate_with(
-                        arena,
-                        *operand,
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((*operand, new));
                 }
             }
         }
@@ -2594,52 +2518,24 @@ fn backward_propagate_with(
                         f64::NEG_INFINITY
                     };
                     let new = Interval::new(new_lo, new_hi);
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Log => {
                     // log(a) in [lo, hi] => a in [exp(lo), exp(hi)]
                     let new = Interval::new(exp_down(tightened.lo), exp_up(tightened.hi));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Sqrt => {
                     // sqrt(a) in [lo, hi] => a in [lo^2, hi^2] (lo >= 0)
                     let lo = tightened.lo.max(0.0);
                     let new = Interval::new(mul_down(lo, lo), mul_up(tightened.hi, tightened.hi));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Log2 => {
                     // log2(a) in [lo, hi] => a in [2^lo, 2^hi]
                     let new =
                         Interval::new(lib_down(tightened.lo.exp2()), lib_up(tightened.hi.exp2()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Log10 => {
                     // log10(a) in [lo, hi] => a in [10^lo, 10^hi]
@@ -2647,14 +2543,7 @@ fn backward_propagate_with(
                         lib_down(10f64.powf(tightened.lo)),
                         lib_up(10f64.powf(tightened.hi)),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Log1p => {
                     // log1p(a)=ln(1+a) in [lo, hi] => a in [e^lo - 1, e^hi - 1]
@@ -2662,14 +2551,7 @@ fn backward_propagate_with(
                         lib_down(tightened.lo.exp_m1()),
                         lib_up(tightened.hi.exp_m1()),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Expm1 => {
                     // expm1 increasing onto (-1, inf), inverse log1p. An output
@@ -2683,40 +2565,19 @@ fn backward_propagate_with(
                         }
                     };
                     let new = Interval::new(inv(tightened.lo, lib_down), inv(tightened.hi, lib_up));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Sinh => {
                     // sinh increasing, inverse asinh.
                     let new =
                         Interval::new(lib_down(tightened.lo.asinh()), lib_up(tightened.hi.asinh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Asinh => {
                     // asinh increasing, inverse sinh.
                     let new =
                         Interval::new(lib_down(tightened.lo.sinh()), lib_up(tightened.hi.sinh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Tanh => {
                     // tanh increasing onto (-1, 1), inverse atanh.
@@ -2728,27 +2589,13 @@ fn backward_propagate_with(
                         |x| lib_up(x.tanh()),
                         |x| lib_down(x.tanh()),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        pre,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], pre));
                 }
                 MathFunc::Atanh => {
                     // atanh increasing on (-1, 1), inverse tanh.
                     let new =
                         Interval::new(lib_down(tightened.lo.tanh()), lib_up(tightened.hi.tanh()));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 MathFunc::Tan => {
                     // tan is monotone within a single branch. If the forward
@@ -2763,14 +2610,7 @@ fn backward_propagate_with(
                         // `k_pi` is a rounded multiple of pi: absolute error.
                         let new_lo = abs_down(tightened.lo.atan() + k_pi, k_pi.abs() + PI);
                         let new_hi = abs_up(tightened.hi.atan() + k_pi, k_pi.abs() + PI);
-                        backward_propagate_with(
-                            arena,
-                            args[0],
-                            Interval::new(new_lo, new_hi),
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((args[0], Interval::new(new_lo, new_hi)));
                     }
                 }
                 MathFunc::Atan => {
@@ -2787,28 +2627,14 @@ fn backward_propagate_with(
                         |x| lib_up(x.atan()),
                         |x| lib_down(x.atan()),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        pre,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], pre));
                 }
                 MathFunc::Asin => {
                     // asin increasing onto [-pi/2, pi/2], inverse sin; preimage in [-1, 1].
                     use std::f64::consts::FRAC_PI_2;
                     let lo = lib_down(tightened.lo.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
                     let hi = lib_up(tightened.hi.clamp(-FRAC_PI_2, FRAC_PI_2).sin());
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        Interval::new(lo, hi),
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], Interval::new(lo, hi)));
                 }
                 MathFunc::Acos => {
                     // acos decreasing onto [0, pi], inverse cos; preimage in [-1, 1].
@@ -2816,40 +2642,22 @@ fn backward_propagate_with(
                     let lo_in = tightened.lo.clamp(0.0, PI);
                     let hi_in = tightened.hi.clamp(0.0, PI);
                     // decreasing: a in [cos(hi_in), cos(lo_in)]
-                    backward_propagate_with(
-                        arena,
+                    next.push((
                         args[0],
                         Interval::new(abs_down(hi_in.cos(), 1.0), abs_up(lo_in.cos(), 1.0)),
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    ));
                 }
                 MathFunc::Acosh => {
                     // acosh increasing onto [0, inf), inverse cosh; preimage in [1, inf).
                     let lo = lib_down(tightened.lo.max(0.0).cosh());
                     let hi = lib_up(tightened.hi.max(0.0).cosh());
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        Interval::new(lo, hi),
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], Interval::new(lo, hi)));
                 }
                 MathFunc::Cosh => {
                     // cosh(a) in [lo, hi] (hi >= 1) is even; conservative symmetric preimage
                     // a in [-acosh(hi), acosh(hi)].
                     let r = lib_up(libm::acosh(tightened.hi.max(1.0)));
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        Interval::new(-r, r),
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], Interval::new(-r, r)));
                 }
                 MathFunc::Sigmoid => {
                     // sigmoid increasing onto (0, 1), inverse logit a = ln(p/(1-p)).
@@ -2864,14 +2672,7 @@ fn backward_propagate_with(
                         |x| abs_up(sig(x), 1.0),
                         |x| abs_down(sig(x), 1.0),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        pre,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], pre));
                 }
                 MathFunc::Softplus => {
                     // softplus increasing onto (0, inf), inverse a = s + ln(1 - e^{-s}), s > 0.
@@ -2890,14 +2691,7 @@ fn backward_propagate_with(
                         |x| lib_up(sp(x)),
                         |x| lib_down(sp(x)).max(0.0),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        pre,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], pre));
                 }
                 MathFunc::Entropy => {
                     // `x*ln(x)` is not monotone: it falls on [0, 1/e] and rises
@@ -2908,14 +2702,7 @@ fn backward_propagate_with(
                     // rather than pretend.
                     let inp = node_bounds[args[0].0];
                     if let Some(pre) = entropy_preimage(&inp, &tightened) {
-                        backward_propagate_with(
-                            arena,
-                            args[0],
-                            pre,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((args[0], pre));
                     }
                 }
                 MathFunc::Centropy => {
@@ -2928,24 +2715,10 @@ fn backward_propagate_with(
                         let px = centropy_x_preimage(&xb, &yb, &tightened, &mut one_branch);
                         var_bounds.note(id, 0, one_branch);
                         if let Some(px) = px {
-                            backward_propagate_with(
-                                arena,
-                                xa,
-                                px,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
+                            next.push((xa, px));
                         }
                         if let Some(py) = centropy_y_preimage(&xb, &yb, &tightened) {
-                            backward_propagate_with(
-                                arena,
-                                ya,
-                                py,
-                                node_bounds,
-                                var_bounds,
-                                reduce_counts,
-                            );
+                            next.push((ya, py));
                         }
                     }
                 }
@@ -2960,14 +2733,7 @@ fn backward_propagate_with(
                         |x| lib_up(libm::erf(x)),
                         |x| lib_down(libm::erf(x)),
                     );
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        pre,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], pre));
                 }
                 MathFunc::Sin => {
                     // sin has extrema at pi/2 + k*pi; piece k = [e_k, e_{k+1}] is
@@ -2992,14 +2758,7 @@ fn backward_propagate_with(
                         }
                     });
                     if let Some(pre) = pre {
-                        backward_propagate_with(
-                            arena,
-                            args[0],
-                            pre,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((args[0], pre));
                     }
                 }
                 MathFunc::Cos => {
@@ -3020,14 +2779,7 @@ fn backward_propagate_with(
                         }
                     });
                     if let Some(pre) = pre {
-                        backward_propagate_with(
-                            arena,
-                            args[0],
-                            pre,
-                            node_bounds,
-                            var_bounds,
-                            reduce_counts,
-                        );
+                        next.push((args[0], pre));
                     }
                 }
                 MathFunc::Abs if FUNC_ABS.with(|c| c.get()) => {
@@ -3038,14 +2790,7 @@ fn backward_propagate_with(
                     let mut one_branch = false;
                     let new = abs_preimage_hull(&tightened, &cur, &mut one_branch);
                     var_bounds.note(id, 0, one_branch);
-                    backward_propagate_with(
-                        arena,
-                        args[0],
-                        new,
-                        node_bounds,
-                        var_bounds,
-                        reduce_counts,
-                    );
+                    next.push((args[0], new));
                 }
                 _ => {
                     // No backward propagation for the remaining functions
@@ -3064,7 +2809,7 @@ fn backward_propagate_with(
                         sub_down(tightened.lo, others_hi),
                         sub_up(tightened.hi, others_lo),
                     );
-                    backward_propagate_with(arena, *t, new, node_bounds, var_bounds, reduce_counts);
+                    next.push((*t, new));
                 }
                 return;
             }
@@ -3083,18 +2828,11 @@ fn backward_propagate_with(
                     sub_down(tightened.lo, others_hi),
                     sub_up(tightened.hi, others_lo),
                 );
-                backward_propagate_with(arena, *t, new, node_bounds, var_bounds, reduce_counts);
+                next.push((*t, new));
             }
         }
         ExprNode::Index { base, .. } => {
-            backward_propagate_with(
-                arena,
-                *base,
-                tightened,
-                node_bounds,
-                var_bounds,
-                reduce_counts,
-            );
+            next.push((*base, tightened));
         }
         ExprNode::Sum { operand, .. } => {
             // Handing `tightened` straight to the operand asserts that EVERY element
@@ -3113,14 +2851,7 @@ fn backward_propagate_with(
             let preimage =
                 sum_backward_preimage(tightened, hull, reduce_counts.get(id.0).copied().flatten());
             if let Some(pre) = preimage {
-                backward_propagate_with(
-                    arena,
-                    *operand,
-                    pre,
-                    node_bounds,
-                    var_bounds,
-                    reduce_counts,
-                );
+                next.push((*operand, pre));
             }
         }
         ExprNode::Constant(_)

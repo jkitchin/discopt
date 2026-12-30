@@ -417,6 +417,7 @@ pub fn solve_spatial_tree_py<'py>(
         plunge,
         plunge_min_gap,
         plunge_max_quot,
+        uni_width_share: false, // measured on the crate's own trees only
     };
     // The node LP's start basis (`SimplexOptions::cold_dual_start`, default OFF,
     // set from `DISCOPT_LP_COLD_DUAL_START`). Everything else is the default.

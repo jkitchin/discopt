@@ -55,13 +55,14 @@ TRUE_OPT = -(3.0 + 1.0 / 3.0)
 
 
 def _spatial_model():
-    """A model the search actually branches on: 39 nodes, 22 callback invocations
-    over 12 distinct boxes (measured). The hyperbola model above closes in one
+    """A model the search actually branches on: 57 nodes, 47 callback invocations
+    over 47 distinct boxes (measured). The hyperbola model above closes in one
     batch of one node, so "fires at every node" cannot be tested on it."""
     m = dm.Model("spatial")
     v = [m.continuous(f"v{i}", lb=0.1, ub=3.0) for i in range(3)]
     m.subject_to(v[0] + v[1] + v[2] == 4.0)
-    m.minimize(v[0] * v[1] * v[2] - dm.exp(v[0]) - dm.sin(3 * v[1]))
+    waves = sum(dm.sin(2 * (i + 1) * v[i]) * v[(i + 1) % 3] for i in range(3))
+    m.minimize(waves + 0.3 * (v[0] * v[1] + v[0] * v[2] + v[1] * v[2]))
     return m, v
 
 

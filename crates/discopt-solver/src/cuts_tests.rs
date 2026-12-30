@@ -546,6 +546,49 @@ fn that_nothing_is_left_is_not_proved_by_rows_alone() {
     assert!(caught > 5, "{caught}");
 }
 
+/// The crate looks for a point of a nonlinear model of integers beside the search. With wrong rows
+/// the search can say that there is none, and this point shows that it is the rows that are wrong.
+#[test]
+fn a_point_from_beside_the_search_is_compared_with_the_rows() {
+    let mut caught = 0;
+    for seed in 1..=400 {
+        let mut r = Random(seed * 4409);
+        let mut m = Model::new();
+        let x: Vec<Var> = (0..5)
+            .map(|_| m.add_var(VarType::Integer, -1.0, 2.0).unwrap())
+            .collect();
+        for _ in 0..3 {
+            let row: Expr = x.iter().map(|&x| r.within(-6, 11) * x).sum();
+            m.add_constraint(-INF, row, r.within(4, 12)).unwrap();
+        }
+        let products = x.windows(2).map(|w| r.within(-5, 5) * w[0] * w[1]);
+        let products: Expr = products.sum();
+        let goal: Expr = x.iter().map(|&x| r.within(-15, 15) * x).sum();
+        m.set_objective(ObjectiveSense::Minimize, goal + products)
+            .unwrap();
+        let rows: Vec<Row> = (0..3)
+            .map(|_| {
+                let side = r.within(4, 14);
+                Row {
+                    terms: (0..5).map(|j| (j, r.within(-3, 4))).collect(),
+                    lower: side,
+                    upper: side,
+                }
+            })
+            .collect();
+        // No time to look for a proof afterwards, which may find a point as well.
+        let (found, report, _) =
+            cut_within(Duration::ZERO, &whole(&m), &opts(), move |_| rows.clone());
+        let what = format!("{seed} {found:?} {report:?}");
+        if found.refuted.is_some() {
+            assert!(report.excluded.is_some(), "{what}");
+            caught += 1;
+        }
+    }
+    println!("{caught} caught");
+    assert!(caught > 2, "{caught}");
+}
+
 /// The box is the same with all signs changed, and so is the model: half of it would do. The
 /// caller keeps the other half, and his rows say so before a point is refused.
 #[test]

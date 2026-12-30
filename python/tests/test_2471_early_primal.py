@@ -117,6 +117,34 @@ def test_budget_is_a_clamped_fraction_of_the_limit():
     assert ep.budget_seconds(float("inf")) == pytest.approx(ep._BUDGET_MAX_S)
 
 
+def test_a_constant_objective_gets_the_whole_budget():
+    # The first point ends the solve, so there is nothing to save the time for.
+    for limit in (1.0, 10.0, 30.0, 3600.0):
+        assert ep.budget_seconds(limit, True) == pytest.approx(ep._BUDGET_MAX_S)
+
+
+@pytest.mark.parametrize("constant", [True, False])
+def test_more_equations_than_columns(constant):
+    """The interior point solver refuses 3 equations on 2 columns, consistent or not. With a
+    constant objective the point is the answer, and the pass asks again with a width of 1e-6
+    around each (MINLPLib ``gancns``: 193 equations on 191 columns once it is presolved)."""
+    m = dm.Model("overdetermined")
+    x = m.continuous("x", lb=0.0, ub=5.0)
+    y = m.continuous("y", lb=0.0, ub=5.0)
+    m.subject_to(x * y == 2.0)
+    m.subject_to(x * x + y * y == 5.0)
+    m.subject_to(x + y == 3.0)
+    m.minimize(7.0 if constant else x * x)
+    m.set_initial_point({x: 0.7, y: 2.4})
+    seed = ep.run(m, deadline=time.perf_counter() + 5.0)
+    if not constant:
+        assert seed is None  # left to the search, which has a bound to prove as well
+        return
+    assert seed is not None and seed.source.endswith("+subnlp")
+    assert verify_point(m, seed.x).ok
+    assert sorted(seed.x) == pytest.approx([1.0, 2.0], abs=1e-5)
+
+
 def test_lock_point_goes_to_the_less_locked_bound():
     import scipy.sparse as sp
 
@@ -605,3 +633,133 @@ def test_public_wrapper_returns_a_verified_point_and_declines_on_a_milp():
     m.subject_to(y[0] + y[1] + y[2] >= 1)
     m.minimize(y[0] + 2 * y[1] + 3 * y[2])
     assert heuristics.early_primal(m, time_limit=1.0).status == "not_found"
+
+
+# ---------------------------------------------- held back by the Rust solver's route
+def _late_model():
+    """Products to maximize over two rows and one binary: not convex, and not a pure
+    continuous model, whose local solve the crate would try first."""
+    m = dm.Model("late")
+    x = m.continuous("x", 2, lb=0, ub=4)
+    z = m.continuous("z", 2, lb=0, ub=4)
+    b = m.binary("b")
+    m.subject_to(x[0] + x[1] <= 3)
+    m.subject_to(z[0] + z[1] <= 4 + b)
+    m.maximize(x[0] * x[1] + x[0] + z[0] * z[1] + z[0])
+    return m
+
+
+def _asked(monkeypatch, answer):
+    """The pass and the spatial search, in the order they are asked; ``answer`` is the
+    search's."""
+    order = []
+    seed, ask = S._early_seed, S._ask_crate
+
+    def find(*args):
+        order.append("point")
+        return seed(*args)
+
+    def search(model, which, *args, **kwargs):
+        if which != "spatial":
+            return ask(model, which, *args, **kwargs)
+        order.append("search")
+        return answer()
+
+    monkeypatch.setattr(S, "_early_seed", find)
+    monkeypatch.setattr(S, "_ask_crate", search)
+    return order
+
+
+def _open_answer(objective=None, x=None):
+    return SolveResult(
+        status="time_limit",
+        objective=objective,
+        x=x,
+        wall_time=0.0,
+        node_count=0,
+        bound_valid=False,
+        algorithm_route="rust-spatial: test",
+    )
+
+
+def _is_a_point(r):
+    flat = np.concatenate([np.atleast_1d(r.x[k]) for k in ("x", "z", "b")])
+    verdict = verify_point(_late_model(), flat, with_objective=True)
+    return verdict.ok and verdict.objective == pytest.approx(r.objective)
+
+
+def test_a_search_with_the_time_before_it_is_not_preceded_by_the_pass(monkeypatch):
+    order = _asked(monkeypatch, _open_answer)
+    _late_model().solve(time_limit=100)
+    assert order[0] == "search"
+
+
+def test_a_late_search_leaves_the_early_point(monkeypatch):
+    """Where the set-up took a good part of the limit, the pass goes first and the search,
+    which does not hear of it, ends without a point: MINLPLib telecomsp_pacbell, at 30 s."""
+    monkeypatch.setattr(S, "_EARLY_POINT_AFTER", 0.0)
+    order = _asked(monkeypatch, _open_answer)
+    r = _late_model().solve(time_limit=100)
+    assert order == ["point", "search"]
+    assert r.status == "time_limit" and not r.gap_certified
+    assert _is_a_point(r) and r.objective > 0.0
+
+
+def test_the_early_point_replaces_only_a_worse_one(monkeypatch):
+    monkeypatch.setattr(S, "_EARLY_POINT_AFTER", 0.0)
+    zero = {"x": np.zeros(2), "z": np.zeros(2), "b": np.array(0.0)}
+    best = {"x": np.array([2.0, 1.0]), "z": np.array([3.0, 2.0]), "b": np.array(1.0)}
+    for value, x in ((0.0, zero), (13.0, best)):
+        order = _asked(monkeypatch, lambda value=value, x=x: _open_answer(value, x))
+        r = _late_model().solve(time_limit=100)
+        assert order[:2] == ["point", "search"] and _is_a_point(r)
+        assert r.objective >= value and (value == 13.0 or r.objective > value)
+        monkeypatch.undo()
+        monkeypatch.setattr(S, "_EARLY_POINT_AFTER", 0.0)
+
+
+def test_the_limit_in_the_set_up_after_the_pass_keeps_its_point(monkeypatch):
+    """No engine ran: the answer is a limit, and the point that was found before it."""
+    monkeypatch.setattr(S, "_EARLY_POINT_AFTER", 0.0)
+
+    def slow(*args, **kwargs):
+        time.sleep(3.5)
+        return False
+
+    monkeypatch.setattr(S, "_plainly_nonconvex", slow)
+    monkeypatch.setattr(S, "_proved_convex_here", lambda *args: False)
+    order = _asked(monkeypatch, lambda: None)  # what a crate without time says
+    t = time.perf_counter()
+    r = _late_model().solve(time_limit=3)
+    assert time.perf_counter() - t < 8.0
+    assert order[0] == "point"
+    assert r.status == "time_limit" and not r.gap_certified and r.bound is None
+    assert "no engine ran" in r.algorithm_route and _is_a_point(r)
+
+
+def test_the_pass_is_off_where_its_key_is(monkeypatch):
+    monkeypatch.setattr(S, "_EARLY_POINT_AFTER", 0.0)
+    for value, first in (("off", "search"), ("auto", "point")):
+        monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", value)
+        order = _asked(monkeypatch, _open_answer)
+        _late_model().solve(time_limit=100)
+        assert order[0] == first and order.count("point") == (value == "auto")
+
+
+def test_the_set_up_of_the_pass_moves_its_deadline_up_to_the_latest(monkeypatch):
+    """Reading the rows took longer than the budget on MINLPLib pooling_sppc1pq."""
+    rows = ep.linear_rows
+
+    def slow(model, deadline):
+        time.sleep(0.3)
+        return rows(model, deadline=deadline)
+
+    monkeypatch.setattr(ep, "linear_rows", slow)
+
+    def run(latest):
+        now = time.perf_counter()
+        end = None if latest is None else now + latest
+        return ep.run(_seed_model(), deadline=now + 0.25, latest=end)
+
+    assert run(None) is None and run(0.2) is None
+    assert run(20.0) is not None

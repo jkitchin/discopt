@@ -2965,11 +2965,11 @@ pub(super) fn solve_lp_warm_or_none(
     }
 }
 
-/// Solve an LP by the dual simplex alone, in four stages (#2858): warm from `start`;
+/// Solve an LP by the dual simplex alone, in five stages (#2858): warm from `start`;
 /// presolved from the slack basis; warm again at the looser [`DUAL_ROUTES_RETRY_TOL`];
 /// the full LP from the slack basis, finished unscaled when its point misses the audit
-/// ([`cleanup_unscaled`]). `None` when none of them decides it; the caller then runs its own
-/// route, the cold two-phase primal among it.
+/// ([`cleanup_unscaled`]); the same at the looser tolerance. `None` when none of them decides
+/// it; the caller then runs its own route, the cold two-phase primal among it.
 ///
 /// [`solve_lp_warm_csc`] answers a warm breakdown with the cold primal inside the scaled
 /// solve, and once more on the unscaled matrix. On the MINLPLib crudeoil_pooling node LPs
@@ -3026,12 +3026,28 @@ pub(crate) fn solve_lp_dual_routes_csc(
             return sol;
         }
     }
-    let (sol, accepted) =
-        super::scaled_problem::cold_dual_csc_unchecked(sp, m, n, c, l, u, b, &cold);
-    if accepted && usable(&sol) {
-        return Some(sol);
+    // The first LP of a search has no `start`, so it has had no solve at the looser tolerance
+    // yet: without one, the root of MINLPLib hda went to the cold primal, which took the
+    // 17 s that were left of the limit and decided nothing. It takes 0.05 s here.
+    for (pass, tol) in [cold.tol, DUAL_ROUTES_RETRY_TOL].into_iter().enumerate() {
+        if pass > 0 && (tol <= cold.tol || past()) {
+            return None;
+        }
+        let o = SimplexOptions {
+            tol,
+            ..cold.clone()
+        };
+        let (sol, accepted) =
+            super::scaled_problem::cold_dual_csc_unchecked(sp, m, n, c, l, u, b, &o);
+        if accepted && usable(&sol) {
+            return Some(sol);
+        }
+        let clean = cleanup_unscaled(&sol, sp, m, n, c, l, u, b, opts);
+        if clean.is_some() {
+            return clean;
+        }
     }
-    cleanup_unscaled(&sol, sp, m, n, c, l, u, b, opts)
+    None
 }
 
 /// Whether a stage of [`solve_lp_dual_routes_csc`] decided the given LP. The children start
@@ -3113,7 +3129,7 @@ fn cleanup_unscaled(
     ok.then_some(clean)
 }
 
-/// The simplex tolerance of the warm retry in [`solve_lp_dual_routes_csc`]. It is HiGHS's
+/// The simplex tolerance of the retries in [`solve_lp_dual_routes_csc`]. It is HiGHS's
 /// default; as the node LPs' first tolerance it was measured worse in the tree (#2858).
 const DUAL_ROUTES_RETRY_TOL: f64 = 1e-7;
 
@@ -6458,6 +6474,61 @@ mod tests {
         assert!(super::super::primal::point_passes_original_audit(
             &got.x, &sp, m, n, &b, &l, &u
         ));
+    }
+
+    /// An LP without a start basis whose solves at the first tolerance all break down has one
+    /// more at the looser one, and is not left to the cold primal.
+    #[test]
+    fn dual_routes_solve_a_first_lp_again_at_the_looser_tolerance() {
+        let (m, k) = (5usize, 6usize);
+        let n = k + m;
+        let mut a = vec![0.0; m * n];
+        for i in 0..m {
+            for j in 0..k {
+                a[i * n + j] = ((3 * i + 5 * j) % 7) as f64 - 2.0;
+            }
+            a[i * n + k + i] = 1.0;
+        }
+        let c: Vec<f64> = (0..n)
+            .map(|j| if j < k { 1.5 - j as f64 } else { 0.0 })
+            .collect();
+        let (l, b) = (vec![0.0; n], [4.0, 7.0, 3.0, 6.0, 5.0]);
+        let u: Vec<f64> = (0..n).map(|j| if j < k { 3.0 } else { 40.0 }).collect();
+        let sp = SparseCols::from_dense(&a, m, n);
+        let opts = SimplexOptions::default();
+        let mut cold = opts.clone();
+        milp_lp_members(&mut cold);
+        cold.max_iter = cold.max_iter.min(2 * m + 200);
+        // As many breakdowns as the stages at the first tolerance have loops.
+        let loops = (1..50u32).find(|&k| {
+            FORCE_BREAKDOWNS.set(k);
+            let _own = NoColdFallback::enter();
+            let of = (&sp, m, n, &c[..], &l[..], &u[..], &b[..]);
+            let presolved = super::super::lp_presolve::solve_equality_presolved(
+                of.0, of.1, of.2, of.3, of.4, of.5, of.6, &cold, &cold,
+            );
+            let left_over = !presolved.is_some_and(|s| s.0.status == LpStatus::Optimal);
+            let (_, accepted) = super::super::scaled_problem::cold_dual_csc_unchecked(
+                of.0, of.1, of.2, of.3, of.4, of.5, of.6, &cold,
+            );
+            left_over && !accepted && FORCE_BREAKDOWNS.get() == 0
+        });
+        let loops = loops.expect("a number of loops");
+        FORCE_BREAKDOWNS.set(loops);
+        let got = solve_lp_dual_routes_csc(&sp, m, n, &c, &l, &u, &b, None, &opts);
+        let left = FORCE_BREAKDOWNS.replace(0);
+        let got = got.expect("the routes decide this LP");
+        let lp = LpView {
+            a: &a,
+            m,
+            n,
+            c: &c,
+            l: &l,
+            u: &u,
+        };
+        let want = super::super::primal::solve_lp(&lp, &b, &opts);
+        assert_eq!((got.status, left), (LpStatus::Optimal, 0));
+        assert!((got.obj - want.obj).abs() < 1e-6 && want.obj < -1.0);
     }
 
     /// The dual routes (#2858) end where the primal does, on random bounded LPs warm-started

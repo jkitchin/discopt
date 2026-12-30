@@ -561,11 +561,11 @@ pub fn solve_geometric(
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
     let own = expanded.as_ref().unwrap_or(model);
+    let folded = (check_nesting(own).is_err()).then(|| crate::rewrite::chains_as_sums(own));
+    let own = folded.as_ref().unwrap_or(own);
     if crate::linear::is_linear(own) {
         return Ok(None);
     }
-    let folded = (check_nesting(own).is_err()).then(|| crate::rewrite::chains_as_sums(own));
-    let own = folded.as_ref().unwrap_or(own);
     let _written_out = debug::stands_as_it_is(own, model);
     let model = own;
     check_nesting(model)?;

@@ -16,8 +16,11 @@ without the flag and 15 with it. Those refusals come from the kernel's
 incumbent-cutoff OBBT, which #2649 skips when the seed already closes the gap, as it
 does here (0 warm refusals in both arms, #2787), so the probe keeps that pass running
 with ``DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE=0``: measured 2026-12-22, 14 refusals and 1
-rescue without the flag, 11 and 10 with it. The flag is read once per process, so each arm runs in
-a subprocess; the profiler counters prove the warm entry refused (CLAUDE.md section 6).
+rescue without the flag, 11 and 10 with it. ``DISCOPT_LP_PRIMAL_PIVOT_REFUSAL`` prevents most of
+the refusals at their source (2 are left, and the arms are alike), so the probe turns that off
+as well: measured 2026-12-30, 14 refusals and no rescue without the flag, 11 and 9 with it. The
+flag is read once per process, so each arm runs in a subprocess; the profiler counters prove the
+warm entry refused (CLAUDE.md section 6).
 """
 
 from __future__ import annotations
@@ -60,6 +63,7 @@ def _run(flag: str) -> dict:
         DISCOPT_PROFILE="1",
         DISCOPT_LP_PRIMAL_DUAL_CLEANUP_WIDE=flag,
         DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE="0",  # see the module docstring
+        DISCOPT_LP_PRIMAL_PIVOT_REFUSAL="0",  # likewise
     )
     env.pop("DISCOPT_LP_PRIMAL_DUAL_CLEANUP", None)
     cp = subprocess.run(

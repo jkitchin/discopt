@@ -32,12 +32,130 @@ pub struct LinearRow {
     pub rhs: f64,
 }
 
+/// The coefficients of a linear expression and its constant.
+struct LinearPart {
+    coeffs: Vec<(usize, f64)>,
+    offset: f64,
+    /// Where each column stands in `coeffs`, once there are more than a few. Without it a sum
+    /// of n columns costs n^2: 60 ms at 20,000 (#2610).
+    place: Option<HashMap<usize, usize>>,
+}
+
+impl LinearPart {
+    fn new(coeffs: Vec<(usize, f64)>, offset: f64) -> Self {
+        Self {
+            coeffs,
+            offset,
+            place: None,
+        }
+    }
+
+    /// `self + other`, or `self - other`.
+    fn join(&mut self, other: Self, minus: bool) {
+        for (column, coeff) in other.coeffs {
+            if self.place.is_none() && self.coeffs.len() >= 32 {
+                let known = self.coeffs.iter().enumerate();
+                self.place = Some(known.map(|(k, &(i, _))| (i, k)).collect());
+            }
+            let known = match &self.place {
+                Some(place) => place.get(&column).copied(),
+                None => self.coeffs.iter().position(|&(i, _)| i == column),
+            };
+            match known {
+                Some(k) if minus => self.coeffs[k].1 -= coeff,
+                Some(k) => self.coeffs[k].1 += coeff,
+                None => {
+                    if let Some(place) = &mut self.place {
+                        place.insert(column, self.coeffs.len());
+                    }
+                    self.coeffs
+                        .push((column, if minus { -coeff } else { coeff }));
+                }
+            }
+        }
+        if minus {
+            self.offset -= other.offset;
+        } else {
+            self.offset += other.offset;
+        }
+    }
+
+    fn times(mut self, by: f64) -> Self {
+        self.coeffs.iter_mut().for_each(|(_, c)| *c *= by);
+        self.offset *= by;
+        self
+    }
+}
+
 /// Extract linear coefficients from an expression.
 ///
 /// Returns `Some((coeffs_map, offset))` where `coeffs_map` maps
 /// variable index -> coefficient. Returns `None` if the expression
 /// is not linear.
+///
+/// The operands of a node are read before it, from a list and not by one call a node: a sum
+/// written term by term is as deep as it is long, and 10,000 terms filled a thread's stack.
 pub fn extract_linear_coeffs(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usize, f64)>, f64)> {
+    // A node still to be read, or (`true`) one whose operands are the last of `parts`.
+    let mut todo = vec![(id, false)];
+    let mut parts: Vec<LinearPart> = Vec::new();
+    while let Some((id, read)) = todo.pop() {
+        match arena.get(id) {
+            ExprNode::BinaryOp { op: BinOp::Pow, .. } => return None, // Not linear
+            ExprNode::BinaryOp { left, right, .. } if !read => {
+                todo.extend([(id, true), (*right, false), (*left, false)]);
+            }
+            ExprNode::BinaryOp { op, .. } => {
+                let (r, mut l) = (parts.pop()?, parts.pop()?);
+                parts.push(match op {
+                    BinOp::Add | BinOp::Sub => {
+                        l.join(r, *op == BinOp::Sub);
+                        l
+                    }
+                    // c * expr or expr * c
+                    BinOp::Mul if l.coeffs.is_empty() => r.times(l.offset),
+                    BinOp::Mul if r.coeffs.is_empty() => l.times(r.offset),
+                    // Division by constant
+                    BinOp::Div if r.coeffs.is_empty() && r.offset.abs() > 1e-30 => {
+                        l.times(1.0 / r.offset)
+                    }
+                    _ => return None,
+                });
+            }
+            ExprNode::UnaryOp { op: UnOp::Abs, .. } => return None, // Not linear
+            ExprNode::UnaryOp { operand, .. } if !read => {
+                todo.extend([(id, true), (*operand, false)]);
+            }
+            ExprNode::UnaryOp { .. } => {
+                let mut of = parts.pop()?;
+                of.coeffs.iter_mut().for_each(|(_, c)| *c = -*c);
+                of.offset = -of.offset;
+                parts.push(of);
+            }
+            // Sum of a linear expression is linear
+            ExprNode::Sum { operand, .. } => todo.push((*operand, false)),
+            ExprNode::SumOver { terms } if !read => {
+                todo.push((id, true));
+                todo.extend(terms.iter().rev().map(|&t| (t, false)));
+            }
+            ExprNode::SumOver { terms } => {
+                let mut sum = LinearPart::new(Vec::new(), 0.0);
+                for term in parts.split_off(parts.len() - terms.len()) {
+                    sum.join(term, false);
+                }
+                parts.push(sum);
+            }
+            _ => {
+                let (coeffs, offset) = linear_leaf(arena, id)?;
+                parts.push(LinearPart::new(coeffs, offset));
+            }
+        }
+    }
+    parts.pop().map(|p| (p.coeffs, p.offset))
+}
+
+/// [`extract_linear_coeffs`] of a node without operands of its own to read.
+fn linear_leaf(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usize, f64)>, f64)> {
     match arena.get(id) {
         ExprNode::Constant(v) => Some((vec![], *v)),
         ExprNode::ConstantArray(data, _) => {
@@ -59,85 +177,6 @@ pub fn extract_linear_coeffs(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usiz
                 Some((vec![], value[0]))
             } else {
                 None
-            }
-        }
-        ExprNode::BinaryOp { op, left, right } => {
-            match op {
-                BinOp::Add => {
-                    let (mut lc, lo) = extract_linear_coeffs(arena, *left)?;
-                    let (rc, ro) = extract_linear_coeffs(arena, *right)?;
-                    for (idx, coeff) in rc {
-                        if let Some(entry) = lc.iter_mut().find(|(i, _)| *i == idx) {
-                            entry.1 += coeff;
-                        } else {
-                            lc.push((idx, coeff));
-                        }
-                    }
-                    Some((lc, lo + ro))
-                }
-                BinOp::Sub => {
-                    let (mut lc, lo) = extract_linear_coeffs(arena, *left)?;
-                    let (rc, ro) = extract_linear_coeffs(arena, *right)?;
-                    for (idx, coeff) in rc {
-                        if let Some(entry) = lc.iter_mut().find(|(i, _)| *i == idx) {
-                            entry.1 -= coeff;
-                        } else {
-                            lc.push((idx, -coeff));
-                        }
-                    }
-                    Some((lc, lo - ro))
-                }
-                BinOp::Mul => {
-                    let l = extract_linear_coeffs(arena, *left);
-                    let r = extract_linear_coeffs(arena, *right);
-                    match (l, r) {
-                        (Some((lc, lo)), Some((rc, ro))) => {
-                            // c * expr or expr * c
-                            if lc.is_empty() {
-                                // Left is constant
-                                let scale = lo;
-                                let coeffs: Vec<(usize, f64)> =
-                                    rc.iter().map(|(i, c)| (*i, c * scale)).collect();
-                                Some((coeffs, scale * ro))
-                            } else if rc.is_empty() {
-                                // Right is constant
-                                let scale = ro;
-                                let coeffs: Vec<(usize, f64)> =
-                                    lc.iter().map(|(i, c)| (*i, c * scale)).collect();
-                                Some((coeffs, lo * scale))
-                            } else {
-                                // Both sides have variables — not linear
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
-                }
-                BinOp::Div => {
-                    let l = extract_linear_coeffs(arena, *left)?;
-                    let r = extract_linear_coeffs(arena, *right)?;
-                    if r.0.is_empty() && r.1.abs() > 1e-30 {
-                        // Division by constant
-                        let scale = 1.0 / r.1;
-                        let coeffs: Vec<(usize, f64)> =
-                            l.0.iter().map(|(i, c)| (*i, c * scale)).collect();
-                        Some((coeffs, l.1 * scale))
-                    } else {
-                        None
-                    }
-                }
-                BinOp::Pow => None, // Not linear
-            }
-        }
-        ExprNode::UnaryOp { op, operand } => {
-            match op {
-                UnOp::Neg => {
-                    let (coeffs, offset) = extract_linear_coeffs(arena, *operand)?;
-                    let neg_coeffs: Vec<(usize, f64)> =
-                        coeffs.iter().map(|(i, c)| (*i, -c)).collect();
-                    Some((neg_coeffs, -offset))
-                }
-                UnOp::Abs => None, // Not linear
             }
         }
         ExprNode::Index { base, index } => {
@@ -170,45 +209,16 @@ pub fn extract_linear_coeffs(arena: &ExprArena, id: ExprId) -> Option<(Vec<(usiz
                 _ => None,
             }
         }
-        ExprNode::Sum { operand, .. } => {
-            // Sum of a linear expression is linear
-            extract_linear_coeffs(arena, *operand)
-        }
-        ExprNode::SumOver { terms } => {
-            let mut all_coeffs: Vec<(usize, f64)> = vec![];
-            let mut total_offset = 0.0;
-            // Where each column stands in `all_coeffs`. Without it a sum of n columns
-            // costs n^2: 60 ms at 20,000 (#2610).
-            let indexed = terms.len() > 32;
-            let mut place: HashMap<usize, usize> = HashMap::new();
-            for t in terms {
-                let (coeffs, offset) = extract_linear_coeffs(arena, *t)?;
-                total_offset += offset;
-                for (idx, coeff) in coeffs {
-                    let known = if indexed {
-                        place.get(&idx).copied()
-                    } else {
-                        all_coeffs.iter().position(|(i, _)| *i == idx)
-                    };
-                    match known {
-                        Some(k) => all_coeffs[k].1 += coeff,
-                        None => {
-                            if indexed {
-                                place.insert(idx, all_coeffs.len());
-                            }
-                            all_coeffs.push((idx, coeff));
-                        }
-                    }
-                }
-            }
-            Some((all_coeffs, total_offset))
-        }
         // `exp(p)` of a parameter is a number.
         ExprNode::FunctionCall { .. } => {
             let q = arena.quadratic_form(id, 1)?;
             (q.degree() == 0).then_some((vec![], q.constant))
         }
-        ExprNode::MatMul { .. } => None,
+        ExprNode::MatMul { .. }
+        | ExprNode::BinaryOp { .. }
+        | ExprNode::UnaryOp { .. }
+        | ExprNode::Sum { .. }
+        | ExprNode::SumOver { .. } => None,
     }
 }
 

@@ -39,19 +39,17 @@ const MAX_TERMS: usize = 200_000;
 pub(crate) struct Halved {
     pub(crate) model: ModelRepr,
     /// Sets of variables, each after the one that is nonnegative now.
-    flips: Vec<(usize, Vec<usize>)>,
+    pub(crate) flips: Vec<(usize, Vec<usize>)>,
 }
 
-impl Halved {
-    /// The image of `x` in the half.
-    pub(crate) fn mirror(&self, mut x: Vec<f64>) -> Vec<f64> {
-        for (first, all) in &self.flips {
-            if x[*first] < 0.0 {
-                all.iter().for_each(|&j| x[j] = -x[j]);
-            }
+/// The image of `x` in the half of [`Halved::flips`].
+pub(crate) fn mirror(flips: &[(usize, Vec<usize>)], mut x: Vec<f64>) -> Vec<f64> {
+    for (first, all) in flips {
+        if x[*first] < 0.0 {
+            all.iter().for_each(|&j| x[j] = -x[j]);
         }
-        x
     }
+    x
 }
 
 fn toggle(e: &mut Equation, j: usize) {
@@ -254,7 +252,7 @@ mod tests {
         let sets: Vec<&Vec<usize>> = h.flips.iter().map(|f| &f.1).collect();
         assert_eq!(sets.len(), 2);
         assert!(sets.iter().all(|s| s.len() == 3), "{sets:?}");
-        let there = h.mirror(vec![-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, 1.0]);
+        let there = mirror(&h.flips, vec![-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, 1.0]);
         assert!(h.flips.iter().all(|f| there[f.0] > 0.0));
         assert_eq!(there[6], 1.0);
     }

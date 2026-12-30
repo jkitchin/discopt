@@ -24,7 +24,7 @@ The flags, with their defaults:
 
 - `--seeds 0..100`: a model is given by its family and seed.
 - `--family a,b`: some of `lp milp scaled choices qp cones nlp minlp allops poly tight edits
-  wide bowls`. All by default.
+  wide bowls twins`. All by default.
 - `--budget 60`: seconds after which no new model is taken.
 - `--time 5`: seconds for a solve of discopt.
 - `--others 1`: seconds for one of SCIP or HiGHS; 0 leaves them out.
@@ -36,6 +36,7 @@ The flags, with their defaults:
 model several times and compares the solver that keeps it with a new one. `scaled` has
 coefficients of very different sizes. `wide` has a small planted point and ranges that reach up to 1e10.
 `bowls` has convex models over variables without bounds, some of them without an optimum.
+`twins` has products of two functions of one inner part, such as `(0.3 x)^4 exp(-(0.3 x)^2)`.
 
 ## What is checked
 

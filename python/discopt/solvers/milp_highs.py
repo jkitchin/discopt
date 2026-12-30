@@ -919,7 +919,7 @@ def _solve_milp_once(
         # validates it itself -- but it must not pass unnoticed either.
         h.setSolution(sol)
 
-    run_highs(h, mip=True)  # #2766: charged to the ``highs`` timing bucket
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     wall = time.time() - t0
     if not presolve and last_refusal(h) is not None:
         left = None if time_limit is None else float(time_limit) - wall
