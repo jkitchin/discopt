@@ -2233,3 +2233,15 @@ An option of the crate, as above. The measurements are in `performance-plan.md` 
 | flag | what | evidence | state |
 |---|---|---|---|
 | `DISCOPT_NODE_BOX_FLOOR` (`_relax/mccormick_lp.py` `solve_at_node`; `SolverTuning.node_box_floor`; counter `box_floor` in `BOUND_PROVENANCE`) | A node of the Python tree reports the objective's bound over the box of its columns where the certified bound of its LP is below that. | `performance-plan.md` section 293: 874 boxes of 177 models, none looser, 43 raised, no violation at 45,960 points and 440 LPs. 74 models on the Python tree, 8 s: 53 proved in both arms, 1,101 and 1,108 nodes. | **Graduated, default ON** (2026-12-29): neutral, and what the pivot rule of section 292 needs; `=0` opts out. |
+
+### Rows added 2026-12-30 (Rosenbrock on the Python spatial tree)
+
+Since #2968, `solver="bb"` runs the Python spatial tree, where the 2-variable
+Rosenbrock (x, y in [-5, 5]) stopped certifying. The class: an additive even power of a
+polynomial sum of two or more variables (`(y - x**2)**2`). Two candidate fixes were
+measured; one graduated and one was retired.
+
+| flag | what | evidence | state |
+|---|---|---|---|
+| `DISCOPT_LIFT_EVEN_SUM_POWERS` (`_relax/factorable_reform.py` `_prelift_even_sum_powers`, `_split_even_sum_powers`) | The factorable pass keeps `c * g**(2k)` as `c * t**(2k)`, with `t == g` an exact aux, where `g` is a polynomial sum of two or more variables, instead of multiplying it out. The structural scan counts the term as an atom. | Rosenbrock, `bb`, 200 nodes: `feasible`, bound -10.39, 205 nodes -> certified in 3. One-variable bases excluded after `nvs20` lost its certificate (47 nodes in 60 s against 379). Panel, `bb`, 60 s, 74 in-repo models plus 18 MINLPLib models selected by the property: 0 problems, 173 incumbent checks, certified 69 -> 70, none lost. Nodes over the 69 certified in both arms 14,304 -> 5,862 (`rbrock` 8,375 -> 3, `mathopt1` 47 -> 3). | **Graduated, default ON** (2026-12-30); `=0` opts out. |
+| ~~`DISCOPT_SERIAL_NODE_INTERVAL_BOUND`~~ (`solver.py` serial node loop; deleted) | Every serial node takes the interval bound of the objective (lifted and pre-reform), not only a node whose own NLP converged, as the batch path does. | Alone, it certifies Rosenbrock in 1 node. Panel on top of the graduated lift, `bb`, 60 s, same 92 models: 0 problems besides `hs62`, which deterministic interleaved runs show is a timing artifact (2,323 nodes and the same bound in both arms, load ~250); nodes over the 66 certified in both arms 2,279 -> 2,277. It raised a bound at 1-9 nodes per model. Neutral on four models outside the lift's reach (`exp`, `sin` and `1/x` bases). | **Retired** (2026-12-30): neutral, and neither a reference-solver component nor a prerequisite; deleted in the PR that measured it. |

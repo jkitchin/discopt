@@ -1243,6 +1243,203 @@ def _prelift_blowup_products(
     return expr
 
 
+def _lift_even_sum_powers_enabled() -> bool:
+    """``DISCOPT_LIFT_EVEN_SUM_POWERS``: keep an additive even power of a polynomial
+    sum as the square of one aux instead of multiplying it out.
+
+    The factorable pass distributes every body before lifting it, so the convex
+    square ``100*(y - x**2)**2`` becomes ``100*y**2 - 200*y*x**2 + 100*x**4`` and
+    the cross term is relaxed as a bilinear product ``y*w`` with ``w == x**2``.
+    That loses the convexity of the square: the McCormick slack of ``w`` is
+    multiplied by ``200*y`` and survives every split of ``y``. Measured on the
+    Python tree (``solver="bb"``, ``max_nodes=5000``): Rosenbrock with ``+x``
+    added, Rosenbrock in a disk and the 3-variable Rosenbrock stop at 5000 nodes
+    uncertified (bounds -1.48, 0.00184, -9.3) and certify in 5, 5 and 3 nodes when
+    the pass is skipped. At one node box the lifted LP bound is 0.600 against a box
+    minimum of 0.773, with the aux box already FBBT-tight.
+
+    With the flag on, ``c * g**(2k)`` appearing as an additive term of an
+    objective or row, with ``g`` a polynomial sum of at least two variables, is
+    rewritten ``c * t**(2k)`` with ``t == g`` an exact aux row
+    (:meth:`_Lifter.expression`), and the structural scan treats such a term as an
+    atom, so a model whose only factorable "work" came from distributing it is
+    left unreformulated. Exact identity substitution: it cuts no feasible point.
+    Bound-changing (the relaxation of ``t**2`` is the convex even-power envelope
+    instead of a sum of monomial and bilinear envelopes).
+
+    Graduated default-ON (2026-12-30) on the CLAUDE.md section-5 panel: the 74
+    in-repo models plus 18 MINLPLib models selected by the property (an additive
+    even power of a polynomial sum of two or more variables, <= 60 variables, a
+    ``.solu`` entry), ``solver="bb"``, 60 s: cert-clean (173 incumbent checks, 0
+    problems), 69 -> 70 certified, none lost; nodes over the 69 certified in both
+    arms 14,304 -> 5,862 (``rbrock`` 8,375 -> 3, ``mathopt1`` 47 -> 3). A model
+    with no such term takes the unchanged code path. ``=0`` restores the old
+    distribution. Recorded in ``docs/dev/flag-retirement-audit.md``.
+    """
+    import os
+
+    return os.environ.get("DISCOPT_LIFT_EVEN_SUM_POWERS", "1").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _polynomial_variables(expr: Expression) -> set[tuple] | None:
+    """The keys (:func:`_affine_atom_key`) of the scalar variables of *expr* when it
+    is built only from them, constants, ``+ - *``, negation, division by a constant
+    and non-negative integer powers; ``None`` otherwise (a call, a division by a
+    non-constant, a fractional power)."""
+    stack = [expr]
+    seen: set[int] = set()
+    keys: set[tuple] = set()
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (Variable, IndexExpression)):
+            if not _holds_one_value(node):
+                return None
+            keys.add(_affine_atom_key(node))
+            continue
+        if isinstance(node, Constant):
+            continue
+        if isinstance(node, UnaryOp):
+            if node.op != "neg":
+                return None
+            stack.append(node.operand)
+            continue
+        if isinstance(node, BinaryOp):
+            if node.op in ("+", "-", "*"):
+                stack.extend((node.left, node.right))
+                continue
+            if node.op == "/" and isinstance(node.right, Constant):
+                stack.append(node.left)
+                continue
+            if node.op == "**" and is_scalar_constant(node.right):
+                p = float(node.right.value)
+                if p >= 0.0 and p == int(p):
+                    stack.append(node.left)
+                    continue
+            return None
+        if isinstance(node, SumOverExpression):
+            stack.extend(node.terms)
+            continue
+        return None
+    return keys
+
+
+def _even_sum_power_base(expr: Expression) -> Expression | None:
+    """The base ``g`` when *expr* is ``g ** (2k)`` (``k >= 1``) with ``g`` a
+    polynomial sum of at least two variables, else ``None``.
+
+    A base of one variable (``(1 - x)**2``, ``(x**2 + x + 1)**2``) is excluded: it
+    distributes into monomials of that variable, which the univariate relaxation
+    and separators already handle; the convexity lost by distributing is that of
+    the cross terms between different variables. Measured: lifting the univariate
+    bases of ``nvs20`` (``(x**2 + x + 1)**2``) cut its node rate about tenfold
+    (``solver="bb"``, 47 nodes in 60 s against 379 in 20 s) and lost its
+    certificate."""
+    if not (isinstance(expr, BinaryOp) and expr.op == "**" and is_scalar_constant(expr.right)):
+        return None
+    p = float(expr.right.value)
+    if p < 2.0 or p != int(p) or int(p) % 2 != 0:
+        return None
+    base = expr.left
+    is_sum = (isinstance(base, BinaryOp) and base.op in ("+", "-")) or isinstance(
+        base, SumOverExpression
+    )
+    if not is_sum or not _holds_one_value(base):
+        return None
+    keys = _polynomial_variables(base)
+    if keys is None or len(keys) < 2:
+        return None
+    return base
+
+
+def _map_additive_even_sum_powers(
+    expr: Expression, fn: Callable[[Expression, Expression], Expression]
+) -> Expression:
+    """Rebuild *expr* with ``fn(term, base)`` in place of every even sum power
+    (:func:`_even_sum_power_base`) reached through additive structure only:
+    ``+``, ``-``, negation, ``dm.sum`` and scaling by a constant. A power under a
+    product with a non-constant, a call or a division by a non-constant is not
+    reached. Identity-preserving (the same object) when nothing changes."""
+    base = _even_sum_power_base(expr)
+    if base is not None:
+        return fn(expr, base)
+    if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
+        # A long sum is a deep left-folded ``+`` chain (``from_nl``): walk its spine
+        # iteratively so the depth of the recursion does not grow with its length.
+        spine: list[BinaryOp] = []
+        node: Expression = expr
+        while isinstance(node, BinaryOp) and node.op in ("+", "-"):
+            spine.append(node)
+            node = node.left
+        acc = _map_additive_even_sum_powers(node, fn)
+        for parent in reversed(spine):
+            right = _map_additive_even_sum_powers(parent.right, fn)
+            if acc is parent.left and right is parent.right:
+                acc = parent
+            else:
+                acc = BinaryOp(parent.op, acc, right)
+        return acc
+    if isinstance(expr, BinaryOp):
+        new_left: Expression = expr.left
+        new_right: Expression = expr.right
+        if expr.op == "*" and isinstance(expr.left, Constant):
+            new_right = _map_additive_even_sum_powers(expr.right, fn)
+        elif expr.op in ("*", "/") and isinstance(expr.right, Constant):
+            new_left = _map_additive_even_sum_powers(expr.left, fn)
+        else:
+            return expr
+        if new_left is expr.left and new_right is expr.right:
+            return expr
+        return BinaryOp(expr.op, new_left, new_right)
+    if isinstance(expr, UnaryOp) and expr.op == "neg":
+        operand = _map_additive_even_sum_powers(expr.operand, fn)
+        return expr if operand is expr.operand else UnaryOp("neg", operand)
+    if isinstance(expr, SumOverExpression):
+        terms = [_map_additive_even_sum_powers(t, fn) for t in expr.terms]
+        if all(a is b for a, b in zip(terms, expr.terms)):
+            return expr
+        return SumOverExpression(terms)
+    return expr
+
+
+def _prelift_even_sum_powers(expr: Expression, model: Model, lifter: "_Lifter") -> Expression:
+    """Rewrite each additive ``g**(2k)`` (see :func:`_lift_even_sum_powers_enabled`)
+    as ``t**(2k)`` with ``t == g`` an exact, bounded aux. A base whose aux cannot
+    be bounded is left as it is (distributed downstream, exactly as before)."""
+    if not _lift_even_sum_powers_enabled():
+        return expr
+
+    def lift_term(term: Expression, base: Expression) -> Expression:
+        lifter.tick()
+        t = lifter.expression(base)
+        if isinstance(t, Variable) and isinstance(term, BinaryOp):
+            return BinaryOp("**", t, term.right)
+        return term
+
+    return _map_additive_even_sum_powers(expr, lift_term)
+
+
+def _split_even_sum_powers(expr: Expression) -> tuple[Expression, list[Expression]]:
+    """For the structural scan: *expr* with every additive even sum power replaced
+    by ``0`` (the lifted ``t**(2k)`` is a monomial, never work), and the bases,
+    whose defining rows ``t == g`` the lift would add and which are scanned in
+    their own right."""
+    bases: list[Expression] = []
+
+    def take(term: Expression, base: Expression) -> Expression:
+        bases.append(base)
+        return Constant(0.0)
+
+    return _map_additive_even_sum_powers(expr, take), bases
+
+
 def _prelift_call_powers(expr: Expression, model: Model, lifter: "_Lifter") -> Expression:
     """TD-A pre-pass: lift an integer power of a univariate call ``g(x)**n`` (n >= 2)
     to the monomial ``t**n`` with ``t == g(x)`` a bounded aux, *before*
@@ -1991,6 +2188,15 @@ def _has_factorable_work_inner(
         # own right (pre-distribute, the same walk the prelift makes).
         if _lift_affine_monomials_enabled() and _scan_for_translated_monomial(expr):
             return True
+        if _lift_even_sum_powers_enabled():
+            # An additive even sum power is lifted to ``t**(2k)``, never
+            # distributed: what is left is the rest of the body and each row
+            # ``t == g``.
+            rest, bases = _split_even_sum_powers(expr)
+            return any(distributed_scan(e) for e in (rest, *bases))
+        return distributed_scan(expr)
+
+    def distributed_scan(expr: Expression) -> bool:
         dist = distribute_charged(expr, budget)
         if dist is None:
             raise _ScanBudgetExhausted
@@ -2935,6 +3141,7 @@ def _rebuild_and_lift(
             return source, sense
         body = _prelift_call_powers(cleared[0], new_model, lifter)
         body = _prelift_blowup_products(body, new_model, lifter)
+        body = _prelift_even_sum_powers(body, new_model, lifter)
         body = distribute_products(body)
         body = _lift_objective_atoms(body, new_model, lifter)
         return _lift_expr(body, new_model, lifter), cleared[1]
@@ -2979,6 +3186,7 @@ def _rebuild_and_lift(
             obj_expr = _reciprocal_atoms(obj_expr, new_model, lifter)
         obj_expr = _prelift_call_powers(obj_expr, new_model, lifter)
         obj_expr = _prelift_blowup_products(obj_expr, new_model, lifter)
+        obj_expr = _prelift_even_sum_powers(obj_expr, new_model, lifter)
         obj_expr = distribute_products(obj_expr)
         obj_expr = _lift_objective_atoms(obj_expr, new_model, lifter)
         lifted_obj = _lift_expr(obj_expr, new_model, lifter)
