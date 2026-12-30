@@ -246,6 +246,11 @@ The release procedure that produces these entries is documented in
   nodes on the instances solved either way fall from 22,035 to 15,242.
 - **Linear-equality RLT rows are found by lookup instead of trying every pair (#2896).** The rows are the
   same; pinene50 spent 13 s of a 30 s solve on it.
+- **Known loss: the #2399 lyophilization GDP has no point at its 30 s limit again.** Since the Python routes the Rust
+  solver duplicates were removed (#2968), the default route (`rust-logic`) does not run the pre-root configuration wave and
+  ends `time_limit` with no incumbent; the Python spatial route still runs it and finds the 24537.24 schedule, but its
+  exit gate refuses that point (a row near a pole) and withdraws it. `test_issue_2399_reproducer_recovers_an_incumbent`
+  is skipped with this measurement until a route recovers it.
 
 ### Fixed
 

@@ -322,7 +322,16 @@ def test_no_certificate_where_the_rows_cannot_be_judged_together(monkeypatch, wi
     else:
         m.subject_to(z <= t)
     m.minimize(x + y)
-    r = m.solve(time_limit=10, solver="bb")
+    # Since #2968 solver="bb" is the Python tree, and a 10 s wall clock decided whether it had
+    # a point: on a loaded runner the logic arm stopped at 29-31 nodes with none. Measured
+    # 2026-12-30 at load 18-39: the logic arm, deterministic, ends on its own at 3 nodes with a
+    # point (7.0-10.9 s, 8 of 8 reps, either way of missing the check); unseeded at 10 s it
+    # ran 103 nodes into the limit. The arm without logic ends on its own at 3 nodes (9.0-9.5
+    # s, 4 of 4), which the old 10 s limit barely covered; deterministic, that arm's point is
+    # refused by #1561 before the pole check runs, so it stays unseeded. The time limit is a
+    # backstop; max_nodes is the work budget.
+    budget = {"max_nodes": 50, "deterministic": True} if logic else {}
+    r = m.solve(time_limit=120, solver="bb", **budget)
     assert r.x is not None, "no point: this says nothing about its certificate"
     assert r.status != "optimal" and not r.gap_certified
     assert r.solver_stats["certificate/pole_check_unavailable"] == 1.0

@@ -447,6 +447,10 @@ def test_bound_neutral_where_the_lift_certifies_in_its_slice(name, premise_requi
         )
 
 
+#: Certified by both the Python race and the Rust solver (2026-12-30).
+DENSE_QP_18_1_OPT = -1774.4830794360828
+
+
 def _dense_qp(n, seed):
     rng = np.random.default_rng(seed)
     m = dm.Model(f"dense_qp_n{n}_s{seed}")
@@ -461,12 +465,18 @@ def _dense_qp(n, seed):
 @pytest.mark.slow
 @pytest.mark.correctness
 def test_the_race_declines_a_lift_that_loses(monkeypatch):
-    """The #1940 dense integer QP, n=15 seed 0: the spatial route certifies in
-    ~3 s, the lift in ~25 s. The race must hand the answer to the un-lifted arm
-    and certify the same optimum.
+    """A dense integer QP on which the lift loses: the race must hand the answer to the
+    un-lifted arm and certify the same optimum.
 
-    The race is the Python route's: by default the Rust solver takes the whole model
-    (0.5 s), so the route is named here."""
+    The instance was n=15 seed 0 (spatial ~3 s, lift ~25 s) until the lift began
+    certifying it inside its 5 s slice (~4 s; the PR #2968 body records this failing on
+    main ``e17207edc`` before #2968). n=18 seed 1 has the premise again, measured
+    2026-12-30 under load ~30: the lift alone (``DISCOPT_IPX_RACE=0``) certifies in
+    54 s, the race in 22 s through the un-lifted arm; the Rust solver's optimum is the
+    same, -1774.4830794360828.
+
+    The race is the Python route's: by default the Rust solver takes the whole model,
+    so the route is named here."""
     real_declines = S._crate_declines
     monkeypatch.setattr(S, "_crate_declines", lambda options: "a test of the Python routes")
     monkeypatch.delenv("DISCOPT_IPX_CHEAP_FIRST", raising=False)
@@ -479,15 +489,16 @@ def test_the_race_declines_a_lift_that_loses(monkeypatch):
         return real(*a, **k)
 
     monkeypatch.setattr(S, "solve_model", spy)
-    r = _dense_qp(15, 0).solve(time_limit=60.0)
+    # 120 s is a backstop over the 22 s measured, not the quality bar.
+    r = _dense_qp(18, 1).solve(time_limit=120.0)
     assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(-1060.5575443498, rel=1e-6)
+    assert r.objective == pytest.approx(DENSE_QP_18_1_OPT, rel=1e-6)
     assert r.bound <= r.objective + 1e-6 * abs(r.objective)
     assert "unlifted" in arms, f"the un-lifted arm never ran: {arms}"
     assert not math.isnan(r.wall_time)
 
     monkeypatch.setattr(S, "_crate_declines", real_declines)
-    r = _dense_qp(15, 0).solve(time_limit=60.0)
+    r = _dense_qp(18, 1).solve(time_limit=120.0)
     assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(-1060.5575443498, rel=1e-6)
+    assert r.objective == pytest.approx(DENSE_QP_18_1_OPT, rel=1e-6)
     assert "discopt-solver" in r.algorithm_route
