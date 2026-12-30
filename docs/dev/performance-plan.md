@@ -33565,9 +33565,21 @@ It takes milliseconds, and the point is poor: 31 to 96% from the reference.
 | `DISCOPT_OPEN_SIDE_TERMS`, 3 nodes: below 60 kB | 1,037 | 891 | 288 and 291 |
 | the best point alone, 4 s: models with open and closed variables | 165 | 132 | 73 and 73 |
 
-What differs in the tables is where the clock cut a solve, but for this. The switch changes two bounds, both for the better: `least` (-1e-12 to 0, the optimum) and `pricing050`. The retry gives `portfol_shortfall100_04` a bound where it had none, and moves the values of `ex1244` and `tspn10` in the 11th and 14th digit. Two points that the last panel had only in one arm are the same in both in four repetitions. No bound or value is past its reference in `minlplib.solu` (4,539 checks in the first three panels). The time where both prove is 50.7 and 50.6 s in the first, 53.4 and 52.7 s in the last.
+What differs in the tables is where the clock cut a solve, but for this. The switch changes two bounds, both for the better: `least` (-1e-12 to 0, the optimum) and `pricing050`. (Measured again on the later state of the branch, see the correction below: 6 bounds, 4 better and 2 worse.) The retry gives `portfol_shortfall100_04` a bound where it had none, and moves the values of `ex1244` and `tspn10` in the 11th and 14th digit. Two points that the last panel had only in one arm are the same in both in four repetitions. No bound or value is past its reference in `minlplib.solu` (4,539 checks in the first three panels). The time where both prove is 50.7 and 50.6 s in the first, 53.4 and 52.7 s in the last.
 
 *24 small models over open variables, 6 s:* 0.18.0 proves 18, `main` 15, and this 22. `divn` is open in all three. **A regression that stays:** `min z^3 - 4 z^2 - y` with `0 <= y <= z` was proved by 0.18.0 in 15 nodes and has no bound here. The floor of the polynomial takes `y` by its range, which is open; what it needs is `y <= z` inside the polynomial's floor.
+
+**Correction: the first version of `DISCOPT_OPEN_SIDE_TERMS` gave false certificates** (found in the review of [#2993](https://github.com/jkitchin/discopt/pull/2993), before the merge). `(c x)^4 e^(-(c x)^2)` is lifted as `c^4 w`, and `w` got the range of the whole product: too narrow by `c^4` where `c < 1`. `min -(0.1 x)^4 e^(-(0.1 x)^2)` was "optimal" at 0 instead of `-1/e`, because the search now begins with the bound of the box (section 298). `w` has the range of the product over what was taken out of it now, rounded outward.
+
+The panels could not see it. On the 59 of their models that have an exponential, the wrong line and the right one give the same bounds (3 nodes). The tests looked at the range of the whole product and not at the box of the column. What looks there now:
+
+- `a_scaled_power_times_an_exponential_is_in_the_box_of_its_column`: 1,200 ways to write the scales, with every column, row and cost at 41 points of the box each.
+- the family `twins` of `oximo_fuzz`, products of two functions of one inner part, which no other family writes: 3 false bounds in 169 models with the old line, none in 412 with the new one. All 15 families: 9,564 comparisons without a finding.
+- random sums of such products through `Model.solve(solver="rust")`, both senses, against 49,000 sampled points each: 17 wrong certificates in 2,694 solves with the old line, none in 11,204 with the new one.
+
+The panel of the switch alone, repeated with the correction (1,038 models below 60 kB, 3 nodes, `deterministic=1`): 328 proved with it and without, 6 bounds differ, 4 better (`ndcc13` 56.9 to 70.2, `ndcc14persp`, `ndcc16persp`, and `pricing050`, a maximum, -962 to -1,049) and 2 worse (`ndcc12persp` 100.1 to 100.0, `ndcc15` 80.8 to 80.6). None of 2,795 bounds is past its reference. So it is neutral on MINLPLib, and default ON for the models over open variables below.
+
+**The certificate that the repair takes back.** `test_nonlinear_mpcc_solves_to_global_optimum` asks for a gap of 5e-4 now, not 1e-4. The first point of the search uses the tolerance of its rows (3.99964, the optimum is 4), and the search closes to 9e-5 of it. `Model.solve` then moves the point onto the rows (#1537), to 4.0, and the bound of 3.99928 is 1.8e-4 away from that, so the status is `feasible` at the default gap. 0.18.0 had 3.99978 and was `optimal`. The test fails on `main` at 1e-4 too. Not repaired.
 
 **A wrong reference in a test.** `undecided_retry_never_certifies_a_wrong_value` compared bounds with an incumbent that was better than the optimum by its feasibility tolerance (-8.625001246). The optimum is -8.625 (`x0 = -1`, `x1 = x2 = 7/4`, multiplier 9/2), and the test compares with that now, to 1e-9 where it was 1e-6.
 
@@ -33643,6 +33655,18 @@ Section 298 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, 
 | after | 204 | 98,832 and 190.3 s | 346 |
 
 Won is `sfacloc2_2_90`, lost are `csched1` and `pooling_adhya4stp`, all three in the last 0.25 s of the limit; the two lost ones take the same nodes in both builds. Of the models that stay open in both, the gap is better on 14 and worse on 8. No value is past its reference (345 checks). The panel ran on the models as the files have them; through `Model.solve()` only the models above and `ex1243` and `ex1244` were run.
+
+*Panel of each switch alone*, the same 374 models, 5 s, `deterministic=1`, the three arms in turns, with builds and tests beside it (load 6 to 17, so only the nodes of models that both arms prove are free of the clock):
+
+| | proved | nodes where both prove, off and on | with a point | open gaps with it |
+|---|---|---|---|---|
+| all on | 187 | | 339 | |
+| `DISCOPT_UNI_WIDTH_SHARE=0` | 185 | 78,631 and 78,199 on 183 | 339 | 24 better, 21 worse |
+| `DISCOPT_POLY_CUTS=0` | 183 | 77,943 and 77,452 on 182 | 341 | 30 better, 20 worse |
+
+The rows of the polynomials change the nodes of 11 models that both prove, each time to fewer. The shares by width change 15, 8 to fewer and 7 to more. On 1,038 models and 3 nodes the polynomials' rows prove 5 more at the root (`ex4_1_4`, `ex4_1_7`, `ex8_1_5`, `mathopt5_8`, `poly3_opp`) and lose none. No bound is past its reference (996 here, 2,795 there).
+
+*A row for a power with two columns.* The rows of the polynomials counted one of two columns of the same power if their coefficients were equal, and such a row cuts points off. The lift gives a power one column, so no model is known that had one. It gets no row now (`a_power_with_two_columns_gets_no_row`).
 
 *Falsified: gaps in the units of the model's rows.* `|w - f(x)|` is added up over lifted columns `w` that are liters in one row and dollars in the next. Weighing each gap by what it moves in the rows that read its column, through at most eight nested columns, and leaving out columns with less than 1% of the largest gap, proves `alkylation` in 319 nodes, and nothing else tried does. It is harmful elsewhere. On 16 models of a market with a leader and followers (`shares.rs`, `market(n, e)`, at most 200 nodes each) it takes 1,091 nodes against 662, one of them 1,500 without a proof against 85, and `a_market_is_solved` fails. `ex1233` and `hhfair` had a worse bound in each run (`ex1233` at 20 s: 144,450 against 154,141, best point 155,011). The parts apart: without the nesting `alkylation` is not proved, without the 1% it takes 943 nodes, and neither helps the markets. On 374 models it was level, 199 proved with and without. Removed, with its switch.
 
