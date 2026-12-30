@@ -269,6 +269,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The missing-bound warning no longer calls a nonlinear disjunctive model linear.** `gdp_method="ldsda"` on a model whose
+  disjuncts hold `exp`, squares and quotients returned `feasible` with no bound and warned "The model is linear, so no relaxation
+  envelope is involved". The test for a linear model read only the ordinary rows, not those inside a disjunction or an indicator
+  constraint, and the warning ignored the reason the method had recorded. It now gives that reason ("LD-SDA is a local search; it
+  proves no bound") and the route, and the linear-model test reads disjuncts and indicator rows.
 - **No numpy 2.6 `FutureWarning` from `np.append` on int32 data.** The separable
   epigraph's pooled tangent rows (`A.indices`, CSR int32) and the MILP relaxation's
   integrality flags, when an objective-tangent column is added, appended a Python int to
