@@ -254,6 +254,13 @@ The release procedure that produces these entries is documented in
   envelope is involved". The test for a linear model read only the ordinary rows, not those inside a disjunction or an indicator
   constraint, and the warning ignored the reason the method had recorded. It now gives that reason ("LD-SDA is a local search; it
   proves no bound") and the route, and the linear-model test reads disjuncts and indicator rows.
+- **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
+  had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
+  500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with
+  it, until it ends. That model has a solution within 2.2% of the bound at time limits of 45 s and up. Of 85 continuous nonconvex models,
+  78 of them MINLPLib's without a solution after 12 s, 24 have one after 30 s where 14 had. Where a local solve does not end in
+  the time limit, the bound at the limit is up to 0.4% looser; so it is for the largest pooling models of MINLPLib, which still have no
+  solution after 30 s. Models with integers are solved as before.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every

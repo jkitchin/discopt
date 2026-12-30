@@ -107,7 +107,7 @@ impl Elementary {
             Asin => t.asin(),
             Acos => t.acos(),
             Asinh => t.asinh(),
-            Acosh => t.acosh(),
+            Acosh => libm::acosh(t), // std cancels near 1
             Atanh => libm::atanh(t),
             Log1p => t.ln_1p(),
             Sigmoid => crate::expr::sigmoid(t),
