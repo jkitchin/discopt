@@ -231,12 +231,6 @@ def test_a_python_function_is_refused():
 
 
 @built
-def test_a_cut_callback_is_refused():
-    with pytest.raises(ValueError, match="solver='rust'"):
-        _nonconvex().solve(solver="rust", cut_callback=lambda *a: [])
-
-
-@built
 def test_options_of_the_default_search_are_named():
     with pytest.warns(UserWarning, match="ignores strategy, cuts:"):
         _nonconvex().solve(solver="rust", strategy="depth_first", cuts="none")

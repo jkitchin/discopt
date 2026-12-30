@@ -841,7 +841,6 @@ def test_a_condition_is_met_as_it_is_written():
         ("gdp_method", "simplex"),
         ("gdp_method", "binary_multiplication"),
         ("gdp_method", "loa"),
-        ("cut_callback", lambda ctx, model: []),
         ("solution_pool", True),
         ("solution_pool_capacity", 5),
         ("milp_backend", "highs"),
@@ -866,6 +865,7 @@ def test_an_option_the_crate_lacks_keeps_the_other_routes(option, value):
         # Asked only of the classes in ``_CRATE_TREES`` (``_solve_by_crate``).
         ("lazy_constraints", lambda ctx, model: []),
         ("incumbent_callback", lambda ctx, model, sol: True),
+        ("cut_callback", lambda ctx, model: []),
     ],
 )
 def test_an_option_the_crate_honours_is_passed_to_it(option, value):
@@ -876,7 +876,6 @@ def test_an_option_the_crate_honours_is_passed_to_it(option, value):
 @pytest.mark.parametrize(
     "options",
     [
-        {"cut_callback": lambda ctx, model: []},
         {"tuning": SolverTuning()},
     ],
     ids=lambda o: next(iter(o)),

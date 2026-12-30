@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from discopt import solver
 from discopt.callbacks import cut_result_to_dense
 from discopt.ml import DenseLayer, NetworkDefinition, NNFormulation
 from discopt.modeling import Model
@@ -241,8 +242,42 @@ def test_rust_engine_route_separates_at_nodes(monkeypatch):
     assert r.root_bound is not None and float(r.root_bound) <= float(r.objective) + 1e-6
 
 
+@pytest.mark.parametrize("own", [True, False])
+def test_only_discopts_own_separator_needs_no_word_for_its_cuts(own, monkeypatch):
+    """Its inequalities are theorems. An object that names neurons of its own is a caller."""
+    monkeypatch.setenv("DISCOPT_LP_MILP_BACKEND", "rust")
+    m, nn = _build(_net([2, 8, 8, 1], 1), True)  # the network of the test above
+
+    class Other:
+        native_milp_spec = nn.cut_callback.native_milp_spec
+
+        def __call__(self, ctx, model):
+            raise AssertionError("separated natively")
+
+    r = m.solve(time_limit=60, cut_callback=nn.cut_callback if own else Other())
+    assert "native-relu-cuts" in r.algorithm_route
+    assert r.solver_stats["ml/relu_ideal_native_cuts"] > 0
+    assert (r.status, r.gap_certified) == (("optimal", True) if own else ("feasible", False))
+
+
+@pytest.mark.requires_rust_solver
+def test_the_separator_needs_no_word_at_pythons_side_either(monkeypatch):
+    """With another callback it is called from Python, and its cuts are looked at like others."""
+    m, nn = _build(_net([3, 8, 8, 1], 0), True)
+    real = solver._report_cuts
+
+    def none_proven(result, cuts):
+        real(result, {**cuts, "proved": 0, "unproved": cuts["rows"]})
+
+    monkeypatch.setattr(solver, "_report_cuts", none_proven)
+    r = m.solve(time_limit=120, cut_callback=nn.cut_callback, node_callback=lambda ctx, model: None)
+    assert "discopt-solver" in r.algorithm_route
+    assert r.solver_stats["cut_validation/unproven"] > 0
+    assert r.status == "optimal" and r.gap_certified and r.bound_valid
+
+
 def test_wrapped_separator_keeps_the_python_callback_route():
-    net = _net([2, 4, 1], 0)
+    net = _net([3, 8, 8, 1], 0)  # a smaller one is settled before it needs a cut
     ref, _ = _build(net, False)
     r0 = ref.solve(time_limit=60)
     m, nn = _build(net, True)
@@ -250,7 +285,7 @@ def test_wrapped_separator_keeps_the_python_callback_route():
     def cb(ctx, model):
         return nn.cut_callback(ctx, model)
 
-    r = m.solve(time_limit=120, cut_callback=cb)
+    r = m.solve(time_limit=120, cut_callback=cb, trust_cuts=True)
     assert r.status == "optimal"
     assert "native-relu-cuts" not in (r.algorithm_route or "")
     assert abs(float(r.objective) - float(r0.objective)) <= 1e-5

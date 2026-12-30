@@ -376,8 +376,8 @@ def test_node_callback_with_explicit_highs_is_refused():
 
 
 def test_cut_callback_on_a_milp_is_called():
-    """Neither MILP engine nor the NLP-BB auto-select has a cut hook; the callback
-    used to be silently skipped (0 calls) on every pure-MILP route."""
+    """The callback used to be silently skipped (0 calls) on every pure-MILP route: the MILP
+    engines behind the Rust solver and the NLP-BB auto-select have no cut hook."""
     calls = []
 
     def cut(ctx, model):
@@ -385,9 +385,15 @@ def test_cut_callback_on_a_milp_is_called():
         return []
 
     ref = _knapsack(n=10).solve()
-    res = _knapsack(n=10).solve(cut_callback=cut)
+    res = _knapsack(n=10).solve(cut_callback=cut, solver="bb")
     assert calls
     assert res.objective == pytest.approx(ref.objective, abs=1e-6)
+    # The Rust solver settles that one at the root, before there is a node to cut at, and says
+    # so (test_2610_cut_callback.py has the models where it calls).
+    calls.clear()
+    with pytest.warns(UserWarning, match="cut_callback not called"):
+        res = _knapsack(n=10).solve(cut_callback=cut)
+    assert not calls and res.objective == pytest.approx(ref.objective, abs=1e-6)
 
 
 def test_cut_callback_with_explicit_nlp_bb_is_refused():

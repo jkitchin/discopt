@@ -121,6 +121,8 @@ def test_callbacks_get_the_declared_model_and_columns(kind):
     for hook in ("lazy_constraints", "incumbent_callback", "cut_callback"):
         before = len(seen)
         m.solve(time_limit=20, **{hook: look})
+        if hook == "cut_callback":  # the default solver may have no node to call it for
+            m.solve(time_limit=20, solver="bb", **{hook: look})
         assert len(seen) > before, hook
     assert all(seen)
 

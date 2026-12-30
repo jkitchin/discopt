@@ -63,13 +63,13 @@ def test_highs_root_separation_keeps_native_cuts(atol, monkeypatch):
 
 
 def test_wrapped_callback_still_takes_the_ordinary_route():
-    net = _net([2, 4, 1], 0)
+    net = _net([3, 8, 8, 1], 0)  # a smaller one is settled before it needs a cut
     m, nn = _build(net, True)
 
     def cb(ctx, model):
         return nn.cut_callback(ctx, model)
 
-    r = m.solve(time_limit=120, cut_callback=cb, abs_gap_tolerance=1e-8)
+    r = m.solve(time_limit=120, cut_callback=cb, abs_gap_tolerance=1e-8, trust_cuts=True)
     assert r.status == "optimal"
     assert "native-relu-cuts" not in (r.algorithm_route or "")
     assert nn.cut_callback.n_calls > 0

@@ -24,6 +24,10 @@ mod certificate;
 mod columns;
 mod complementarity;
 mod cones;
+mod cut_proofs;
+mod cuts;
+#[cfg(test)]
+mod cuts_tests;
 #[cfg(test)]
 mod debug_tests;
 mod direct;
@@ -73,6 +77,8 @@ mod tables;
 mod tasks;
 mod valid;
 mod verdict;
+#[cfg(test)]
+mod verdict_tests;
 
 /// The README's example is a test.
 #[doc = include_str!("../README.md")]
@@ -84,6 +90,7 @@ pub mod debug;
 
 pub use arrays::Array;
 pub use case_search::ChoiceOptions;
+pub use cuts::{cut_at_nodes, CutNode, CutReport, CutsAtNodes, Excluded, OnCut};
 pub use direct::DirectOptions;
 pub use discopt_core::bnb::outer_approx::{OaCuts, OaOptions, OaStart, OaStep};
 pub use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
@@ -137,7 +144,7 @@ use discopt_core::bnb::spatial_solve::{
 use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::clock::Instant;
-use discopt_core::debug::{first, stands_as_it_is, stands_for, within, Stands};
+use discopt_core::debug::{first, stands_as_it_is, stands_for, within, Columns, Stands};
 use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::Duration;
@@ -984,6 +991,9 @@ fn made_smaller(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     if !opts.extra.shrink || opts.switched {
         return None; // the conditions that rows stand for do not survive a substitution
     }
+    if discopt_core::caller_cuts::is_on() {
+        return None; // a column can be a sum of others, and a row of the caller has no way there
+    }
     let started = Instant::now();
     check_nesting(model).ok()?;
     let part = within("a smaller model");
@@ -1018,6 +1028,7 @@ fn made_smaller(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         stands_for(
             &small.model,
             model,
+            Columns::Curved,
             // `Small::of` has taken one back, and only the lengths can be wrong.
             move |x, _| to.whole(&x).expect("a point of the smaller model"),
             |b| b,
@@ -1070,6 +1081,7 @@ fn fewer_columns(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         stands_for(
             &less.model,
             model,
+            Columns::Are(less.columns()),
             move |x, _| whole.whole(&x),
             weaker(summed.off, given),
         ),
@@ -1138,7 +1150,7 @@ fn stands_for_given<'m>(
     summed: &exact_sums::Folded,
 ) -> Stands<'m> {
     let bound = weaker(summed.off, given.objective_sense);
-    stands_for(model, given, first(given.n_vars), bound)
+    stands_for(model, given, Columns::First, first(given.n_vars), bound)
 }
 
 /// `opts` for a model with `numbers` as fixed columns after the others.
