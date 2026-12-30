@@ -374,6 +374,10 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **Convex models solve in the browser page again.** With the Rust solver in the browser wheel, a default solve of a
+  convex QP or NLP panicked ("tried to drop a ref to Id(0)") or stopped Pyodide. Rust's `libc::rusage` is 64 bytes
+  shorter than emscripten's, so each reading of POUNCE's CPU clock zeroed part of the caller's stack. The extension now
+  has its own `getrusage` on that platform; other platforms are unchanged. The page's test also checks for it.
 - **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
   outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
   the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
@@ -10759,7 +10763,7 @@ git log v0.2.0..v0.2.1
 
 Going forward, every release will have a section above with curated entries.
 
-[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.19.0...HEAD
 [0.19.0]: https://github.com/jkitchin/discopt/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/jkitchin/discopt/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/jkitchin/discopt/compare/v0.16.0...v0.17.0

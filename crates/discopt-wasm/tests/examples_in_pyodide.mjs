@@ -156,6 +156,19 @@ print("discopt imported; no jax/jaxlib/highspy in sys.modules")
   fail('import discopt.modeling failed under Pyodide');
 }
 
+// Emscripten's getrusage writes past the end of Rust's `libc::rusage` and corrupts the
+// caller's stack; the extension brings its own (crates/discopt-python/src/lib.rs). Whether a
+// solve then fails depends on the stack's layout, so look at the imports.
+{
+  const so = pyodide.runPython('import discopt._rust; discopt._rust.__file__');
+  const imports = WebAssembly.Module.imports(new WebAssembly.Module(pyodide.FS.readFile(so)));
+  if (!imports.length) fail(`${so} lists no imports, so the getrusage check saw nothing`);
+  if (imports.some((i) => i.name === 'getrusage')) {
+    fail(`${so} imports getrusage from emscripten, which overruns Rust's rusage`);
+  }
+  console.log(`extension imports: ${imports.length}, none is getrusage`);
+}
+
 // Every use of the extension in the package's source against what it exports. A
 // mismatch the examples do not reach is reported and does not fail the check.
 const [apiChecked, apiProblems] = JSON.parse(pyodide.runPython(`
