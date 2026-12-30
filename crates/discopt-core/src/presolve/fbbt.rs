@@ -1332,9 +1332,11 @@ fn eval_node_interval(
                     Interval::new(lib_down_exact0(a0.lo.asinh()), lib_up_exact0(a0.hi.asinh()))
                 }
                 MathFunc::Acosh => {
-                    // acosh defined on [1, inf), monotonically increasing
-                    let lo = a0.lo.max(1.0).acosh();
-                    let hi = a0.hi.max(1.0).acosh();
+                    // acosh defined on [1, inf), monotonically increasing. `libm::acosh`, not
+                    // `f64::acosh`: std (measured on Rust 1.92) cancels near 1, far outside
+                    // the `lib_down`/`lib_up` margin (`tests/libm_ulps.rs`).
+                    let lo = libm::acosh(a0.lo.max(1.0));
+                    let hi = libm::acosh(a0.hi.max(1.0));
                     Interval::new(lib_down_exact0(lo).max(0.0), lib_up_exact0(hi))
                 }
                 MathFunc::Atanh => {
@@ -2654,7 +2656,7 @@ fn backward_step(
                 MathFunc::Cosh => {
                     // cosh(a) in [lo, hi] (hi >= 1) is even; conservative symmetric preimage
                     // a in [-acosh(hi), acosh(hi)].
-                    let r = lib_up(tightened.hi.max(1.0).acosh());
+                    let r = lib_up(libm::acosh(tightened.hi.max(1.0)));
                     next.push((args[0], Interval::new(-r, r)));
                 }
                 MathFunc::Sigmoid => {
@@ -7563,6 +7565,39 @@ mod tests_adversarial_2026_11 {
             assert!(
                 r.lo <= truth && truth <= r.hi,
                 "atanh({x}) = {truth} not in {r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn acosh_near_one_encloses_true_value() {
+        // From `tests/data/libm_reference.txt`: x, then acosh(x) rounded down, so the
+        // true value lies in [lo, next double). `f64::acosh` on Rust 1.92 misses each
+        // of these by more than the margin.
+        let cases = [
+            (0x3ff000011cbe0f2b_u64, 0x3f57dd27324dfece_u64),
+            (0x3ff000002deb80cf, 0x3f432aa7d971b586),
+            (0x3ff00000015e0771, 0x3f1a75679447cae7),
+            (0x3ff000994a4946c7, 0x3f91825c71109833),
+        ];
+        for (xb, lob) in cases {
+            let (x, lo) = (f64::from_bits(xb), f64::from_bits(lob));
+            let hi = f64::from_bits(lob + 1);
+            let mut arena = ExprArena::new();
+            let v = arena.add(ExprNode::Variable {
+                name: "x".into(),
+                index: 0,
+                size: 1,
+                shape: vec![],
+            });
+            let f = arena.add(ExprNode::FunctionCall {
+                func: MathFunc::Acosh,
+                args: vec![v],
+            });
+            let r = forward_propagate(&arena, f, &[Interval::new(x, x)])[f.0];
+            assert!(
+                r.lo <= lo && hi <= r.hi,
+                "acosh({x:e}) in [{lo:e}, {hi:e}] not in {r:?}"
             );
         }
     }

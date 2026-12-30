@@ -35,7 +35,7 @@ const LP_INF: f64 = 1e20;
 
 /// `DISCOPT_BOX_FLOOR`: the tree of [`solve_spatial_tree`] begins with [`linear_floor`] as its
 /// bound, so a point of that value ends the search before any LP. Default ON; `0` opts out, for
-/// a comparison (performance-plan section 296).
+/// a comparison (performance-plan section 298).
 ///
 /// [`solve_spatial_tree`]: crate::bnb::spatial_tree::solve_spatial_tree
 fn box_floor_enabled() -> bool {

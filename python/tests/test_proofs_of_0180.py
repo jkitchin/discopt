@@ -1,7 +1,7 @@
 """Models of MINLPLib that 0.18.0 proved and the first builds of the Rust search did not.
 
 Each has a node limit about twice what it takes, and no clock decides. Causes and panels:
-``docs/dev/performance-plan.md`` section 297.
+``docs/dev/performance-plan.md`` section 299.
 """
 
 from pathlib import Path

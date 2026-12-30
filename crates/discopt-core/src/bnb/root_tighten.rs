@@ -38,7 +38,7 @@ const MAX_TAIL_LPS: usize = 48;
 /// Sweeps over the variables. Another is worth it only when the last one took off this
 /// share of the widths on average, and while each does they can gain speed: on `ex7_2_1` the
 /// first four took 30, 31, 42 and 47%, and the model is proved without a branch after 14
-/// (0.13 s). It took 4 at most before (performance-plan section 297). The time ends them.
+/// (0.13 s). It took 4 at most before (performance-plan section 299). The time ends them.
 const MAX_SWEEPS: usize = 50;
 const WORTH: f64 = 0.1;
 

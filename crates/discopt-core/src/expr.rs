@@ -2214,7 +2214,7 @@ impl ExprArena {
                     MathFunc::Acos => a0.acos(),
                     MathFunc::Tanh => a0.tanh(),
                     MathFunc::Asinh => a0.asinh(),
-                    MathFunc::Acosh => a0.acosh(),
+                    MathFunc::Acosh => libm::acosh(a0), // std cancels near 1
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
                     MathFunc::Custom(op) => op.get().value(a0),
@@ -2658,7 +2658,7 @@ impl ModelRepr {
                     MathFunc::Acos => a0.acos(),
                     MathFunc::Tanh => a0.tanh(),
                     MathFunc::Asinh => a0.asinh(),
-                    MathFunc::Acosh => a0.acosh(),
+                    MathFunc::Acosh => libm::acosh(a0), // std cancels near 1
                     MathFunc::Atanh => libm::atanh(a0), // std cancels near -1
                     MathFunc::Erf => libm::erf(a0),
                     MathFunc::Custom(op) => op.get().value(a0),
