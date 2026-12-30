@@ -304,29 +304,20 @@ def _rounding_model():
     return m
 
 
-def _only(key_on: bool) -> dict:
-    from discopt.solver_tuning import HEURISTIC_KEYS
-
-    out = {k: False for k in HEURISTIC_KEYS}
-    out["linear_shift_repair"] = key_on
-    return out
-
-
 class TestDefaultOffMechanism:
     def test_default_off_mechanism(self, monkeypatch):
         """``DEFAULT_OFF_HEURISTICS`` ships empty (items 1 and 2 graduated); a
         member's ``"auto"`` declines and ``"on"`` runs, so the next new heuristic
-        can start off. (The in-solve tests of the shift went with the native
-        kernel's seed stage, its only caller inside a solve.)"""
+        can start off. (The shift's own solve key is retired: its only caller
+        inside a solve, the native kernel's seed stage, is gone; see
+        ``test_retired_heuristic_keys.py``.)"""
         from discopt import solver_tuning
 
-        monkeypatch.setattr(
-            solver_tuning, "DEFAULT_OFF_HEURISTICS", frozenset({"linear_shift_repair"})
-        )
+        monkeypatch.setattr(solver_tuning, "DEFAULT_OFF_HEURISTICS", frozenset({"dins"}))
         tuning = solver_tuning.SolverTuning()
-        assert not tuning.heuristic_runs("linear_shift_repair")
-        on = tuning.with_heuristics({"linear_shift_repair": True})
-        assert on.heuristic_runs("linear_shift_repair")
+        assert not tuning.heuristic_runs("dins")
+        on = tuning.with_heuristics({"dins": True})
+        assert on.heuristic_runs("dins")
 
 
 class TestCompleteDependentColumns:

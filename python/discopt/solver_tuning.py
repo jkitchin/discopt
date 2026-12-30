@@ -70,7 +70,6 @@ def _env_cut_inherit(name: str) -> Optional[bool]:
 HEURISTIC_KEYS: tuple[str, ...] = (
     "subnlp",
     "fractional_diving",
-    "objective_diving",
     "rins",
     "rens",
     "local_branching",
@@ -85,12 +84,9 @@ HEURISTIC_KEYS: tuple[str, ...] = (
     "milp_trivial",
     "trivial",
     "lp_feasibility_pump",
-    "linear_shift_repair",
     "undercover",
     "nonconvex_pump",
-    "nlp_diving",
     "consensus_multistart",
-    "mpec",
     "early_primal",
     "dins",
     "gins",
@@ -110,7 +106,9 @@ _HEUR_MODES = ("auto", "on", "off")
 #: ``docs/dev/flag-retirement-audit.md``. ``linear_shift_repair`` (#2441 item 1),
 #: ``undercover`` (item 2), ``nonconvex_pump`` (item 3), ``nlp_diving`` (item 4),
 #: ``mpec`` (item 5), ``consensus_multistart`` (item 6), ``early_primal`` (#2471) and
-#: ``linear_rounding`` (#2469) graduated on their panels. Of item 7's in-tree LNS
+#: ``linear_rounding`` (#2469) graduated on their panels; items 1, 4 and 5 ran only in
+#: the native kernel's seed stage and their keys were retired with it
+#: (:data:`RETIRED_HEURISTIC_KEYS`). Of item 7's in-tree LNS
 #: heuristics, ``gins`` and ``alns`` graduated on their §5 panel (2026-12-08); ``dins``
 #: stays here as a documented opt-in: SCIP ships DINS off (``HEUR_FREQ`` -1), its
 #: neighbourhood already runs by default as an ALNS arm, and alone it gained one panel
@@ -128,6 +126,41 @@ DEFAULT_OFF_HEURISTICS: frozenset[str] = frozenset({"dins"})
 #: item 3: it rounds and fixes, and the name now belongs to the projection pumps
 #: (``lp_feasibility_pump``, ``nonconvex_pump``).
 DEPRECATED_HEURISTIC_KEYS: dict[str, str] = {"feasibility_pump": "round_and_fix"}
+
+_SEED_STAGE_GONE = (
+    "it switched a heuristic of the native kernel's seed stage, which no solve has run "
+    "since the automatic Python routes the Rust solver replaces were deleted (cc69dab7c)"
+)
+
+#: Heuristic keys retired under CLAUDE.md section 5, each with why. A solve no longer
+#: runs what they switched, so ``heuristics={key: ...}`` and ``DISCOPT_HEUR_<KEY>``
+#: raise instead of being accepted and ignored. The standalone function of the same
+#: name in :mod:`discopt.heuristics` is kept and is unaffected.
+RETIRED_HEURISTIC_KEYS: dict[str, str] = {
+    "linear_shift_repair": _SEED_STAGE_GONE,
+    "nlp_diving": _SEED_STAGE_GONE,
+    "mpec": _SEED_STAGE_GONE,
+    "objective_diving": (
+        "no solve has ever run objective-order diving; the Python tree dives in "
+        "fractional order (the 'fractional_diving' key)"
+    ),
+}
+
+
+def _retired_heuristic_message(key: str, how: str) -> str:
+    return (
+        f"{how}: the heuristic key {key!r} is retired: {RETIRED_HEURISTIC_KEYS[key]}, so "
+        "the switch did nothing. Remove it. The standalone "
+        f"discopt.heuristics.{key}(model, ...) still runs the heuristic on a model."
+    )
+
+
+def _refuse_retired_heuristic_env() -> None:
+    """Raise when a ``DISCOPT_HEUR_<KEY>`` of a retired heuristic key is set."""
+    for key in RETIRED_HEURISTIC_KEYS:
+        var = f"DISCOPT_HEUR_{key.upper()}"
+        if os.environ.get(var) is not None:
+            raise ValueError(_retired_heuristic_message(key, f"{var} is set"))
 
 
 def canonical_heuristic_key(name: str) -> str:
@@ -2605,10 +2638,6 @@ class SolverTuning:
         default_factory=lambda: _env_heur("DISCOPT_HEUR_FRACTIONAL_DIVING")
     )
     """NLP diving on the most fractional integer: ``"auto"``, ``"on"`` or ``"off"``."""
-    heur_objective_diving: str = field(
-        default_factory=lambda: _env_heur("DISCOPT_HEUR_OBJECTIVE_DIVING")
-    )
-    """NLP diving in objective-gradient order: ``"auto"``, ``"on"`` or ``"off"``."""
     heur_rins: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RINS"))
     """RINS sub-NLP: ``"auto"``, ``"on"`` or ``"off"``."""
     heur_rens: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_RENS"))
@@ -2668,12 +2697,6 @@ class SolverTuning:
     )
     """LP-projection feasibility pump in the native kernel's seed (#2436): ``"auto"``,
     ``"on"`` or ``"off"``. ``DISCOPT_LP_FEASIBILITY_PUMP=0`` also opts out."""
-    heur_linear_shift_repair: str = field(
-        default_factory=lambda: _env_heur("DISCOPT_HEUR_LINEAR_SHIFT_REPAIR")
-    )
-    """Linear-shift repair of rejected points plus the sub-NLP start-point slot (#2441
-    item 1): ``"auto"`` (ON since its §5 panel; see
-    ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
     heur_undercover: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_UNDERCOVER"))
     """Undercover (#2441 item 2): fix a smallest cover of the nonlinear variables and
     solve the sub-MIP on the Rust MILP engine. ``"auto"`` (ON since its §5 panel,
@@ -2684,10 +2707,6 @@ class SolverTuning:
     """The nonconvex feasibility pump (D'Ambrosio et al. 2010; #2441 item 3):
     ``"auto"`` (ON since its §5 panel, ``docs/dev/minlp-primal-heuristics-plan.md``),
     ``"on"`` or ``"off"``."""
-    heur_nlp_diving: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_NLP_DIVING"))
-    """NLP diving, ported from SCIP's ``heur_nlpdiving.c`` (#2441 item 4), in the
-    native kernel's seed: ``"auto"`` (ON since its §5 panel,
-    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
     heur_consensus_multistart: str = field(
         default_factory=lambda: _env_heur("DISCOPT_HEUR_CONSENSUS_MULTISTART")
     )
@@ -2697,10 +2716,6 @@ class SolverTuning:
     (ON since its §5 panel, under bar 2(a): neutral, a component SCIP runs by default;
     row in ``docs/dev/flag-retirement-audit.md``), ``"on"`` or ``"off"`` (the opt-out)."""
 
-    heur_mpec: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_MPEC"))
-    """The MPEC heuristic for binary MINLP, ported from SCIP's ``heur_mpec.c`` (#2441
-    item 5), in the native kernel's seed: ``"auto"`` (ON since its §5 panel,
-    ``docs/dev/minlp-primal-heuristics-plan.md``), ``"on"`` or ``"off"``."""
     heur_early_primal: str = field(default_factory=lambda: _env_heur("DISCOPT_HEUR_EARLY_PRIMAL"))
     """Cheap root primal pass before the setup phases (#2471): trivial and lock points,
     Feasibility Jump, clique and shift-and-propagate dives over the linear rows, with
@@ -2765,6 +2780,7 @@ class SolverTuning:
     ``"off"`` (the opt-out)."""
 
     def __post_init__(self) -> None:
+        _refuse_retired_heuristic_env()
         for _hk in HEURISTIC_KEYS:
             _hv = getattr(self, f"heur_{_hk}")
             if _hv not in _HEUR_MODES:
@@ -2835,13 +2851,16 @@ class SolverTuning:
 
         Keys are :data:`HEURISTIC_KEYS`; values ``True``/``"on"``, ``False``/``"off"``
         or ``"auto"``. An unknown key or value raises ``ValueError``, naming the
-        valid ones, rather than being ignored.
+        valid ones, rather than being ignored; a key in :data:`RETIRED_HEURISTIC_KEYS`
+        raises one saying why it was retired.
         """
         if not isinstance(heuristics, Mapping):
             raise TypeError(f"heuristics must be a dict, got {type(heuristics).__name__}")
         changes = {}
         for key, val in heuristics.items():
             key = canonical_heuristic_key(key)
+            if key in RETIRED_HEURISTIC_KEYS:
+                raise ValueError(_retired_heuristic_message(key, f"heuristics[{key!r}]"))
             if key not in HEURISTIC_KEYS:
                 raise ValueError(
                     f"unknown heuristic {key!r}; valid names: {', '.join(HEURISTIC_KEYS)}"

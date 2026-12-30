@@ -291,6 +291,8 @@ What landed:
 - The key is `heuristics={"linear_shift_repair": ...}`, with the env flag
   `DISCOPT_HEUR_LINEAR_SHIFT_REPAIR`; `off` is the opt-out.
 
+  _Retired 2026-12-30: the native kernel seed stage, the only caller of this heuristic's in-solve entry point, was deleted in cc69dab7c, so `heuristics={"linear_shift_repair": ...}` was accepted and did nothing. The key, its env flag and the entry point are deleted and the key now raises (`solver_tuning.RETIRED_HEURISTIC_KEYS`); the standalone `discopt.heuristics.linear_shift_repair` stays. The measurements below are the record._
+
 In a solve it runs once, in the native kernel's seed stage, on the NLP relaxation
 point. A complete repair is a seed candidate, and the seed verifies it. A partial
 repair goes to the slot and becomes the base the seed's sub-NLPs start from.
@@ -492,6 +494,8 @@ What landed:
   - Offering only the re-solved point matters: on nvs05 the snapped point is 3e-9 cheaper, so a best-objective consumer would have taken it.
 - **In the solve,** the native kernel's seed offers the dive's candidates after the LP feasibility pump (the panel below explains why not earlier), on the source model with lift completion. The dive gets a `min(3 s, remaining)` role-2 budget, and SCIP's iteration budget and depth rule bound it by counts as well. Like the pump, it does not count toward `_seed_yielded`. The key is `heuristics={"nlp_diving": ...}` / `DISCOPT_HEUR_NLP_DIVING`, default ON since the panel below; `off` / `=0` opts out.
 
+  _Retired 2026-12-30: the native kernel seed stage, the only caller of this heuristic's in-solve entry point, was deleted in cc69dab7c, so `heuristics={"nlp_diving": ...}` was accepted and did nothing. The key, its env flag and the entry point are deleted and the key now raises (`solver_tuning.RETIRED_HEURISTIC_KEYS`); the standalone `discopt.heuristics.nlp_diving` stays. The measurements below are the record._
+
 Measurements (30 s per instance; output in the scratchpad, not the repo; standalone on `031cac0`, with the warm probing LP):
 - **Layer 1 (SCIP `checkSol` oracle):**
 
@@ -555,6 +559,8 @@ What landed:
     - **Status mapping.** Ipopt statuses are mapped the way SCIP's `nlpi_ipopt.cpp` maps them. A POUNCE "maximum iterations" result counts as feasible only when the point passes `verify_point`.
     - **It runs once,** in the seed. SCIP calls it every 50 nodes (`HEUR_FREQ 50`, after the LP).
 - **In the solve,** the native kernel's seed offers MPEC's candidates after NLP diving, on the source model with lift completion. It gets a `min(3 s, remaining)` role-2 budget. Like the other seed heuristics, it does not count toward `_seed_yielded`. The key is `heuristics={"mpec": ...}` / `DISCOPT_HEUR_MPEC`, default ON since the panel below; `off` / `=0` opts out.
+
+  _Retired 2026-12-30: the native kernel seed stage, the only caller of this heuristic's in-solve entry point, was deleted in cc69dab7c, so `heuristics={"mpec": ...}` was accepted and did nothing. The key, its env flag and the entry point are deleted and the key now raises (`solver_tuning.RETIRED_HEURISTIC_KEYS`); the standalone `discopt.heuristics.mpec` stays. The measurements below are the record._
 - **The public entry point** is `discopt.heuristics.mpec(model, start=, incumbent=, time_limit=, **options)`. Its options are SCIP's parameters, and an unknown option raises `TypeError`.
 
 **Entry experiment (§4).**
