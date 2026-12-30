@@ -166,36 +166,6 @@ def _per_element_lp(n: int, *, integer: bool = False):
 
 
 @pytest.mark.smoke
-@pytest.mark.parametrize("integer", [False, True])
-def test_convex_kernel_refuses_linear_model_without_a_tape(integer, monkeypatch):
-    """LP and linear MILP are refused before ``make_evaluator`` (they always were refused)."""
-    import discopt._tape_nlp_evaluator as tne
-    from discopt.solvers._convex_kernel import build_convex_spec
-
-    built = []
-    real = tne.make_evaluator
-    monkeypatch.setattr(tne, "make_evaluator", lambda *a, **k: built.append(1) or real(*a, **k))
-    assert build_convex_spec(_per_element_lp(4, integer=integer)) is None
-    assert built == []
-
-
-def test_convex_kernel_still_builds_for_nonlinear_minlp():
-    """The early refusal is linear-only: a convex MINLP still gets a spec."""
-    m = Model("cvx")
-    x = m.continuous("x", lb=0, ub=4)
-    y = m.binary("y")
-    m.minimize(-x + y)
-    m.subject_to(x**2 <= 4 + 5 * y)
-    assert build_convex_spec_ok(m)
-
-
-def build_convex_spec_ok(m) -> bool:
-    from discopt.solvers._convex_kernel import build_convex_spec
-
-    return build_convex_spec(m) is not None
-
-
-@pytest.mark.smoke
 @pytest.mark.parametrize(
     "backend,route",
     [("rust", "rust-lp"), pytest.param("highs", "highs-lp", marks=pytest.mark.requires_highs)],
@@ -244,7 +214,7 @@ def _record_linear_skips(monkeypatch):
 
 @pytest.mark.smoke
 @pytest.mark.parametrize("integer", [False, True])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_linear_model_skips_entropy_and_domain_rules(integer, monkeypatch):
     """LP/MILP: no entropy rewrite, and the domain pass runs with no rules -- the
     pass itself (box checks, crossover snapping) still runs."""
@@ -255,7 +225,7 @@ def test_linear_model_skips_entropy_and_domain_rules(integer, monkeypatch):
     assert seen["rules"] == [()]
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_nonlinear_model_keeps_entropy_and_domain_rules(monkeypatch):
     """The skips are linear-only: an entropy objective still gets both."""
     seen = _record_linear_skips(monkeypatch)

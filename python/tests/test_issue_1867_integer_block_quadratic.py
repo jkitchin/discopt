@@ -154,7 +154,7 @@ def test_integer_block_flag_defaults_on(monkeypatch):
     assert not N.integer_block_quadratic_enabled()
 
 
-# ── the convex route's box (ball_mk2) ──
+# ── the MIP-NLP route's box (ball_mk2) ──
 
 
 def _mk2(n: int = 10) -> Model:
@@ -165,8 +165,11 @@ def _mk2(n: int = 10) -> Model:
     return m
 
 
-def _route_box(monkeypatch, flag: str):
-    """Solve ``_mk2`` and capture the box the MIP-NLP route was handed."""
+def _route_box(monkeypatch, flag: str, time_limit: float = 20.0):
+    """Solve ``_mk2`` on the MIP-NLP route and capture the box the route was handed.
+
+    The route is asked for: the automatic convex-MINLP pick is gone, and the explicit
+    ``solver="mip-nlp"`` is where the tightened box is still used."""
     import discopt.solvers.mip_nlp as mip_nlp
 
     monkeypatch.setenv(BOX_FLAG, flag)
@@ -180,25 +183,23 @@ def _route_box(monkeypatch, flag: str):
     monkeypatch.setattr(mip_nlp, "solve_mip_nlp", spy)
     m = _mk2()
     declared = [(v.lb.copy(), v.ub.copy()) for v in m._variables]
-    r = m.solve(time_limit=20)
-    assert seen, "the convex route did not run -- the probe measured nothing"
+    r = m.solve(time_limit=time_limit, solver="mip-nlp")
+    assert seen, "the MIP-NLP route did not run -- the probe measured nothing"
     # The caller's model is never modified.
     for (lb, ub), v in zip(declared, m._variables):
         assert np.array_equal(lb, v.lb) and np.array_equal(ub, v.ub)
     return r, seen[0]
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_route_receives_the_tightened_box(monkeypatch):
     r, box = _route_box(monkeypatch, "1")
     assert all(float(lb) == 0.0 and float(ub) == 0.0 for lb, ub in box), box
     assert r.status == "optimal" and r.objective == pytest.approx(0.0)
-    assert (r.algorithm_route or "").startswith("mip-nlp/")
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_route_box_flag_off_is_the_declared_box(monkeypatch):
-    _, box = _route_box(monkeypatch, "0")
+    # Only the box is asserted; on the declared box the route runs to its limit.
+    _, box = _route_box(monkeypatch, "0", time_limit=2.0)
     assert all(float(lb) == -1.0 and float(ub) == 1.0 for lb, ub in box), box
 
 

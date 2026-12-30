@@ -29,7 +29,7 @@ def _model():
 
 
 @pytest.mark.parametrize("mc_mode", [None, "none"])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_infeasible_warm_start_starts_an_nlp(monkeypatch, mc_mode):
     seen: list[np.ndarray] = []
     node = S._solve_node_nlp

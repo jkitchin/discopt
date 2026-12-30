@@ -60,8 +60,8 @@ def _count(monkeypatch, name, calls):
     monkeypatch.setattr(S, name, counted)
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_rust_milp_route_wall_time_includes_dual_recovery(monkeypatch):
-    monkeypatch.setenv("DISCOPT_LP_ENGINE", "rust")
     rec, route = [], []
     _slow_recovery(monkeypatch, rec)
     _count(monkeypatch, "_solve_milp_simplex", route)
@@ -78,7 +78,8 @@ def test_rust_milp_route_wall_time_includes_dual_recovery(monkeypatch):
     assert res.wall_time >= SLEEP
 
 
-def test_miqp_route_wall_time_includes_dual_recovery(monkeypatch):
+@pytest.mark.usefixtures("python_routes")
+def test_miqp_route_wall_time_includes_dual_recovery(monkeypatch, python_routes):
     # The convex-MINLP route takes this model by default; its opt-out reaches the
     # convex MIQP branch and bound.
     monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")

@@ -21,6 +21,8 @@ import numpy as np
 import pytest
 import scipy.sparse as sp
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 @pytest.fixture(autouse=True)
 def _highs_milp_route(monkeypatch):

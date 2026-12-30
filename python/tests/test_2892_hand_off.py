@@ -53,33 +53,6 @@ def test_a_dive_without_a_point_does_not_end_the_phase():
     assert dive.asked >= 1
 
 
-def test_the_seed_point_is_lifted_onto_the_kernels_columns():
-    from discopt._relax.factorable_reform import factorable_reformulate
-
-    m = dm.Model("lift")
-    x = m.continuous("x", shape=(3,), lb=0.5, ub=2)
-    m.subject_to((x[0] * x[1] + 1) ** 2 * (x[2] - 3) <= 40.0)
-    m.minimize(-x[0] * x[1] * x[2])
-    lifted = factorable_reformulate(m.clone())
-    n = sum(v.size for v in lifted._variables)
-    assert n > 3, "the reformulation must add columns for this test to say anything"
-    point = np.array([1.1, 1.2, 1.3])
-    token = S._HEUR_FIRST_SEED.set((m, point))
-    try:
-        full = S._heur_first_seed_point(lifted, n, (m, 3))
-        assert S._heur_first_seed_point(lifted, n, None) is None
-        assert np.array_equal(S._heur_first_seed_point(m, 3, None), point)
-        other = _cubic()
-        assert S._heur_first_seed_point(lifted, n, (other, 2)) is None
-    finally:
-        S._HEUR_FIRST_SEED.reset(token)
-    assert full is not None and full.shape == (n,)
-    assert np.array_equal(full[:3], point)
-    from discopt.validation.feasibility import verify_point
-
-    assert verify_point(lifted, full).ok
-
-
 @pytest.mark.parametrize(
     "skip, reuse, proven, want",
     [("1", "1", True, True), ("0", "1", True, False), ("1", "0", True, False)],
@@ -96,22 +69,3 @@ def test_a_proof_the_solve_holds_is_not_repeated(skip, reuse, proven, want, monk
     m.subject_to(dm.exp(x[0]) + x[1] ** 2 <= 9 + b)
     m.minimize(-x[0] - x[1] + b)
     assert S._heur_first_convex_skips_dive(m, 30.0, proven=proven) is want
-
-
-@pytest.mark.parametrize(
-    "name, read",
-    [
-        ("DISCOPT_HEUR_FIRST_DIVE_ENDS", S._heur_first_dive_ends_enabled),
-        ("DISCOPT_HEUR_FIRST_ROUTE_SKIP", S._heur_first_route_skip_enabled),
-        ("DISCOPT_KERNEL_HELD_SEED", S._kernel_held_seed_enabled),
-        ("DISCOPT_KERNEL_SUBLEVEL_KEEP", S._kernel_sublevel_keep_enabled),
-    ],
-)
-def test_flags(name, read, monkeypatch):
-    monkeypatch.delenv(name, raising=False)
-    assert read()
-    monkeypatch.setenv(name, "0")
-    assert not read()
-    monkeypatch.setenv(name, "maybe")
-    with pytest.raises(ValueError):
-        read()

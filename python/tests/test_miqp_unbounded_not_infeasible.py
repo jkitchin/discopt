@@ -18,7 +18,6 @@ def _unbounded_miqp():
 
 @pytest.mark.parametrize("route", ["1", "0"])
 def test_unbounded_convex_miqp_not_infeasible(route, monkeypatch):
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", route)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         r = _unbounded_miqp().solve(time_limit=30)

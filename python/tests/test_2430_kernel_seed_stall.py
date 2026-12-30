@@ -13,7 +13,6 @@ the stop is checked deterministically.
 from __future__ import annotations
 
 import discopt.modeling as dm
-import discopt.solver as S
 import numpy as np
 import pytest
 
@@ -82,48 +81,3 @@ def test_a_gain_below_the_tolerance_keeps_the_point_but_not_the_clock(monkeypatc
     calls, out, stats = _run(monkeypatch, xs, stall_floor_s=2.0)
     assert len(calls) == 3 and stats == {"stall_stop": 1}
     assert out[0][0] == pytest.approx(0.5 - 2.5e-12, abs=0)
-
-
-def test_the_flag_defaults_on(monkeypatch):
-    monkeypatch.delenv(FLAG, raising=False)
-    assert S._kernel_seed_stall_enabled() is True
-    monkeypatch.setenv(FLAG, "1")
-    assert S._kernel_seed_stall_enabled() is True
-    monkeypatch.setenv(FLAG, "0")
-    assert S._kernel_seed_stall_enabled() is False
-
-
-def _seed_floor(monkeypatch, deterministic: bool):
-    """The ``stall_floor_s`` the native seed hands the multistart."""
-    import discopt._relax.primal_heuristics as ph
-
-    seen: list = []
-
-    def spy(*a, **k):
-        seen.append(k.get("stall_floor_s"))
-        return None
-
-    monkeypatch.setattr(ph, "continuous_multistart", spy)
-    monkeypatch.setattr(S, "_tuning", lambda: type("T", (), {"deterministic": deterministic})())
-    m = dm.Model()
-    x = m.continuous("x", lb=0, ub=1)
-    m.minimize((x - 0.3) ** 2)
-    list(
-        S._native_kernel_seed_candidates(
-            m, np.zeros(1), np.ones(1), 1, float("inf"), stop_when=None
-        )
-    )
-    assert len(seen) == 1, "the seed never reached the multistart"
-    return seen[0]
-
-
-def test_the_seed_arms_the_stop_only_with_the_flag(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    assert _seed_floor(monkeypatch, deterministic=False) == S._KERNEL_SEED_STALL_FLOOR_S
-    monkeypatch.setenv(FLAG, "0")
-    assert _seed_floor(monkeypatch, deterministic=False) is None
-
-
-def test_the_seed_never_arms_the_stop_under_deterministic(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    assert _seed_floor(monkeypatch, deterministic=True) is None

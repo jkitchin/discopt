@@ -19,7 +19,7 @@ import discopt.solver as SV
 import pytest
 from discopt._relax import primal_heuristics as PH
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 
 def test_default_on_and_opt_out(monkeypatch):
@@ -99,7 +99,6 @@ def _root_grants(monkeypatch, on: bool) -> tuple[list[tuple[float, ...]], list[f
     (``_gdp_config_root_until``'s arguments and result) and each grant the
     constructor received. The decision is checked against the rule exactly, so the
     test does not depend on how fast the machine runs the pre-constructor phase."""
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setenv("DISCOPT_GDP_LOA_PROPOSER", "0")
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_DEFER", "1")
     monkeypatch.setenv("DISCOPT_GDP_CONFIG_ROOT_SKI", "1" if on else "0")

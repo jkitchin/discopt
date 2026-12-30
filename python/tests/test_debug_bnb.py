@@ -20,11 +20,12 @@ from discopt.debug.session import DebugSession
 
 
 @pytest.fixture(autouse=True)
-def _pin_python_route(monkeypatch):
-    # #2421: DISCOPT_KERNEL_LINFORM_UNI lets the native kernel take this module's
-    # exp/log vehicle models; the assertions here belong to the route they were
-    # measured on.
-    monkeypatch.setenv("DISCOPT_KERNEL_LINFORM_UNI", "0")
+def _pin_python_route(python_routes):
+    # The assertions here belong to the Python spatial tree they were measured on. A
+    # default solve is answered by the Rust solver, whose debugger (#2933) is tested in
+    # test_2933_debug_rust_solver.py; it certifies this module's vehicle at its root, so
+    # a script waiting for node 2 never pauses.
+    pass
 
 
 # ── fakes ───────────────────────────────────────────────────────────────────

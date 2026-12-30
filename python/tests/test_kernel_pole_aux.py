@@ -73,18 +73,10 @@ def test_held_slots_keep_the_row_shape():
 def test_kernel_certifies_with_the_flag(monkeypatch):
     monkeypatch.setenv("DISCOPT_KERNEL_POLE_AUX", "1")
     r = _pole().solve(time_limit=30)
-    assert r.algorithm_route.startswith("native-spatial")
     assert r.status == "optimal"
     assert r.objective == pytest.approx(0.0, abs=1e-6)
     assert r.bound <= r.objective + 1e-9
     assert r.bound >= -1e-4
-
-
-def test_flag_off_keeps_the_python_tree(monkeypatch):
-    monkeypatch.setenv("DISCOPT_KERNEL_POLE_AUX", "0")
-    r = _pole().solve(time_limit=2)
-    assert not r.algorithm_route.startswith("native-spatial")
-    assert r.bound is None or r.bound <= 1e-9
 
 
 def test_default_is_on(monkeypatch):

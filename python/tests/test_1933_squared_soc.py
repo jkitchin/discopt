@@ -382,17 +382,14 @@ def _miqcp(form: str) -> dm.Model:
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
-def test_squared_miqcp_takes_the_convex_route():
+def test_squared_miqcp_solves_as_its_norm_form():
     sq = _miqcp("squared").solve(time_limit=30)
     nm = _miqcp("norm").solve(time_limit=30)
     assert sq.status == "optimal" and sq.objective == pytest.approx(0.1, abs=1e-6)
     assert sq.objective == pytest.approx(nm.objective, abs=1e-6)
-    assert sq.algorithm_route is not None and "mip-nlp" in sq.algorithm_route
     assert sq.algorithm_route == nm.algorithm_route
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_pyomo_squared_cone_through_nl(tmp_path):
     pyo = pytest.importorskip("pyomo.environ")
 
@@ -423,7 +420,6 @@ def test_pyomo_squared_cone_through_nl(tmp_path):
     assert report.is_convex is True and "squared_soc" in report.rewrites
     r = m.solve(time_limit=60)
     assert r.status == "optimal"
-    assert r.algorithm_route is not None and "mip-nlp" in r.algorithm_route
     assert r.objective == pytest.approx(1.5683270831, abs=1e-6)
 
 
@@ -471,7 +467,7 @@ def test_spent_time_limit_abandons_the_pass_wholesale():
     assert rows == [] and new is m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_solve_hands_the_pass_its_presolve_gate(monkeypatch):
     """The solve gates the pass at entry and passes the per-row abandon hook."""
     import discopt._relax.soc_rewrite as soc

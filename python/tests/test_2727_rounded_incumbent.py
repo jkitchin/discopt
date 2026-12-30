@@ -3,7 +3,8 @@
 The convex kernel accepted an LP vertex with ``b = 2^-17`` (inside ``int_tol``) as
 an incumbent, valued at the fractional vertex (``256 * 2^-17``) while the point it
 claims, ``b = 0``, is worth 0. It certified 0.00195 for a maximum of
-``2^-10 + 2^-27``.
+``2^-10 + 2^-27``. The kernel was replaced by the Rust crate; the model stays as a
+regression probe for whichever route takes it on the default path.
 """
 
 import numpy as np
@@ -26,12 +27,12 @@ def _model():
 
 
 @pytest.mark.smoke
-def test_convex_kernel_reports_the_rounded_point_and_its_value(monkeypatch):
-    # Pin the convex kernel: with the #1059 route off it takes this model.
-    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
+@pytest.mark.parametrize("route", ["1", "0"])
+def test_the_default_path_reports_the_rounded_point_and_its_value(route, monkeypatch):
+    # With the #1059 route on and off: off was the convex kernel's case.
+    monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", route)
     m = _model()
     r = m.solve(threads=1, time_limit=30, gap_tolerance=1e-4, abs_gap_tolerance=1e-6)
-    assert "convex-kernel" in (r.algorithm_route or "")
     assert r.status == "optimal"
     xb = float(r.x["b"])
     assert xb == round(xb), f"reported binary {xb} is fractional"
@@ -41,14 +42,3 @@ def test_convex_kernel_reports_the_rounded_point_and_its_value(monkeypatch):
     assert r.objective == pytest.approx(vr.objective, abs=1e-12)
     assert r.objective == pytest.approx(TRUTH, abs=1e-9)
     assert r.bound >= TRUTH - 1e-9
-
-
-def test_claimed_incumbent_snaps_and_revalues():
-    """The Python boundary alone: a fractional structural point is reported snapped."""
-    from discopt.solvers._convex_kernel import _claimed_incumbent
-
-    m = _model()
-    obj, x_dict, struct = _claimed_incumbent(m, np.array([0.0, E]))
-    assert float(x_dict["b"]) == 0.0
-    assert struct[1] == 0.0
-    assert obj == pytest.approx(0.0, abs=1e-15)

@@ -50,12 +50,9 @@ def test_explicit_ipopt_without_cyipopt_is_refused(no_cyipopt, backend):
 
 
 @pytest.mark.smoke
-@pytest.mark.usefixtures("other_routes")
 def test_default_backend_is_unaffected_without_cyipopt(no_cyipopt):
     """The default (POUNCE) never needs cyipopt: the same model certifies on the
-    convex MINLP route in one node."""
+    default route."""
     r = _small_convex_miqp().solve(time_limit=30)
     assert r.status == "optimal" and r.gap_certified, (r.status, r.algorithm_route)
     assert r.objective == pytest.approx(0.0, abs=1e-6)
-    assert r.algorithm_route.startswith("mip-nlp"), r.algorithm_route
-    assert "fell back" not in r.algorithm_route, r.algorithm_route

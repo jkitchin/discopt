@@ -35,6 +35,8 @@ from discopt.solvers.lp_pounce import (
 )
 from discopt.solvers.qp_pounce import solve_qp
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 # No marker: these are fast regression fences on a *certification* defect, so they
 # belong in the default PR suite (same as #1309's).
 
@@ -309,7 +311,7 @@ def test_bounded_qp_over_huge_bounds_solves_to_its_analytic_optimum(monkeypatch,
     assert r.objective == pytest.approx(-L, rel=1e-9)
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_bounded_qp_is_never_reported_unbounded_with_the_legacy_box(monkeypatch):
     """Legacy-box arm (the default): the first attempt still discards
     ``y >= -1e15``, so its verdict describes a larger box than the declared one

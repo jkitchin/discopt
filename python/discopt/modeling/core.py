@@ -70,208 +70,6 @@ from discopt._setup_clock import poll as _poll_setup_clock
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.solver_tuning import deterministic_active as _deterministic_active
 
-
-def _lp_spatial_fallback_enabled() -> bool:
-    """#844 no-incumbent fallback to the LP-per-node spatial engine.
-
-    **Default ON**; opt out with ``DISCOPT_LP_SPATIAL_FALLBACK=0``. It only ever fills
-    in an incumbent the default path failed to find, on models the engine provably
-    serves (pure-integer, minimize), so it cannot alter a solve that already produced
-    one.
-
-    **Graduation panel.** Load-gated idle machine (load 2.64, no process above 50%
-    CPU), 60 s budget, interleaved off/on, 2 reps — byte-identical across reps:
-
-    ==============  ===========  ====================  ==========
-    instance        off          on                    wall ratio
-    ==============  ===========  ====================  ==========
-    tln4            no incumbent 19.6 (opt 8.3)        1.00x
-    tln5            no incumbent 32.8 (opt 10.3)       1.00x
-    tln6            no incumbent 50.4 (opt 15.3)       1.00x
-    ball_mk2_30     no incumbent no incumbent          0.65x
-    nvs04/06/09/15  certified    identical, certified  ~0.00x
-    ==============  ===========  ====================  ==========
-
-    ``gains=3  lost_incumbents=0  cert_regressions=0  overshoots=0  unsound=0
-    false_primals=0``. Evidence: ``scratchpad/844_final_panel.log``.
-
-    **What closed the overshoot.** The engine used to overrun by 1.38-1.67x here, and
-    only when it ran *after* a primary solve in the same process — in isolation it
-    honoured its budget to 1.00x. Phase-timing both contexts found the cause:
-    ``model._solve_deadline`` is written once per ``solve_model`` and never cleared,
-    so by the time this fallback runs (necessarily *after* a primary that spent its
-    whole budget) that stash is in the past, and ``IncrementalMcCormickLP``'s #654
-    guard declined to build the structure at all. The engine then silently degraded to
-    the per-node cold build — no cuts, no feasibility pump — whose nodes are slow
-    enough that a single one runs past the top-of-loop deadline poll. On tln5 at a
-    21 s budget: 5 nodes in 43.8 s (2.08x, slowest node 42.4 s) versus 13158 nodes in
-    21.0 s (1.00x, slowest node 0.04 s) once the engine passes its own deadline.
-    A model whose structure declines for a genuine structural reason — e.g. an odd
-    power over a root box straddling zero, whose envelope changes facet count across
-    the sign change — makes the fallback refuse to run at all
-    (``require_incremental``) rather than spend a whole reserve on a single root LP
-    for nothing; measured at 61 s against a 21 s reserve on ball_mk2_30 back when its
-    ``x_0**2`` monomial also declined. #861 has since admitted the even powers, so
-    ball_mk2_30 now runs this path and produces a sound bound but still no incumbent —
-    the remaining gap there is primal, not relaxation coverage.
-
-    **Known cost.** The incumbents are *worse* than the ones the degraded cold path
-    happened to report (tln4 19.6 vs 8.7, tln5 32.8 vs 15.1) — its slower, full-
-    fidelity per-node relaxation gave its root dive better points. Those numbers came
-    from runs that overran the budget by 1.38-1.67x, so they were never a legitimate
-    baseline; against the actual default path all three are gains from *no incumbent*.
-    Closing the remaining gap to the reference optima is primal-quality work, not a
-    budget bug.
-
-    **Incumbent quality is now measured (#862).** The panel above scored whether an
-    incumbent *exists*, is sound and stays in budget — never how good it is, so
-    nothing would have caught a change that halved incumbent quality. It does now:
-    ``discopt_benchmarks/scripts/issue844_primal_quality_panel.py`` re-runs this exact
-    OFF/ON differential and adds the primal gap to the reference optimum per instance,
-    the corpus aggregate, and quality regressions ON vs OFF. The quality gap itself is
-    still open: see ``docs/dev/lp-node-primal-quality.md`` for the measurement and for
-    the two primal levers it falsified (a rounding flip, and a narrowing dive), whose
-    common root cause is that the McCormick relaxation on this family is ~250x loose
-    at the root, so no rounding-based heuristic reading it can do better.
-    """
-    import os as _os
-
-    return _os.environ.get("DISCOPT_LP_SPATIAL_FALLBACK", "1") not in (
-        "0",
-        "",
-        "false",
-        "False",
-        "off",
-    )
-
-
-def _lp_spatial_reserve_extension_enabled() -> bool:
-    """#917: let the primary reclaim the #844 reserve once it holds an incumbent.
-
-    The reserve above is deducted from the caller's ``time_limit`` for *every* model
-    the fallback could serve, and spent only when the primary returns nothing. A
-    primary that finds an incumbent and then hits its reduced deadline forfeits the
-    slice outright — nobody spends it, and the caller is told ``time_limit`` at 65%
-    of the limit they stated.
-
-    **Entry measurement** (in-repo corpus, 19 in-scope instances, 60 s budget, each
-    in an isolated subprocess; ``scratchpad/issue917_entry_panel_T60.json``):
-
-    ===============  ===  =======================================================
-    class            n    what happens
-    ===============  ===  =======================================================
-    certified        15   primary certifies inside 39 s; reserve never taken
-    reserve-spent     1   nvs24: no incumbent — the #844 case, reserve is spent
-    **forfeited**     3   nvs17/nvs19/nvs23: incumbent at ~39 s, 21 s discarded
-    ===============  ===  =======================================================
-
-    ``nvs18`` certifies at **38.9 s** of the 39 s primary budget — 0.1 s of margin —
-    so the reserve is a latent certification regression on this whole family, not
-    only a wall-clock waste.
-
-    **Why the extension and not a bound merge.** The issue's other candidate was to
-    spend the residual on the fallback anyway and keep the tighter of the two dual
-    bounds. Its stated kill criterion — "if the merged bound is no tighter on a
-    corpus panel, this buys nothing" — is met, on every instance of the class:
-
-    ==========  =================  ================  =========
-    instance    primary bound      reserve bound     tighter?
-    ==========  =================  ================  =========
-    nvs17       -1105.89           -5838.02          no
-    nvs19       -1104.24           -16377.19         no
-    nvs23       -1130.70           -57328.53         no
-    ==========  =================  ================  =========
-
-    The reserve's primal is worse too on every one (-1068.8 vs -1100.4, -931.2 vs
-    -1097.6, none vs -1124.8). That is the documented ~250x root looseness of the
-    McCormick relaxation on this family (see ``_lp_spatial_fallback_enabled`` and
-    ``docs/dev/lp-node-primal-quality.md``), so the merge is dead on arrival and the
-    budget belongs to the primary. Candidate 1 is recorded as falsified, not shipped.
-
-    **Graduation panel** — every in-scope instance in both in-repo corpora across a
-    uniform budget grid (6/9/13/20/30/45/60 s), OFF and ON run back-to-back per cell
-    in isolated subprocesses. 133 cells; the extension fired in 15.
-    ``discopt_benchmarks/scripts/issue917_reserve_extension_panel.py``, results in
-    ``discopt_benchmarks/results/issue917_reserve_extension_panel.json``.
-
-    *Cert-clean*: ``cert_regressions=0  lost_incumbents=0  unsound=0
-    false_primals=0``. *Net-positive* (3-rep re-run of the cells where it fires):
-    nvs18@45 s uncertified 0/3 -> **certified 3/3**; nvs18@30 s closed 92% of its dual
-    gap (-783.8528 -> -778.8359 against an incumbent of -778.4), zero spread; nvs13@9 s
-    certified 1/3. That panel graduated the flag default-ON.
-
-    **RETRACTED 2026-08-01 — back to default OFF.** That graduation is void on the
-    current tree, and the reason is not a flaw in the measurement but a change beneath
-    it: #919 re-graduated the **#764 native spatial kernel to default-ON**, and the
-    kernel now certifies exactly the instances the case rested on, long before the
-    reduced budget can bind:
-
-    ==========  =========================  =============================
-    cell        pre-#919 (the case)        post-#919 (both arms)
-    ==========  =========================  =============================
-    nvs18@45 s  uncertified 0/3 -> 3/3     certifies in **5.4 s**
-    nvs18@30 s  bound -783.85 -> -778.84   certifies in **5.2 s**
-    nvs13@9 s   certified 1/3              certifies in **2.4 s**
-    ==========  =========================  =============================
-
-    Re-running the identical panel on the new base: **133 cells, the extension fired
-    0 times** (``…_panel_postkernel.json``). It is inert, so ON vs OFF is a no-op — and
-    a bound-changing flag with no measurable benefit defaults OFF (CLAUDE.md §5 bar 2).
-
-    **Then the kernel was given its own reclaim point, and it re-graduated.** The gap
-    above was that the kernel is one uninterruptible Rust call that never enters the
-    Python node loops where ``_extend_budget_for_incumbent`` lives, so a kernel-routed
-    solve forfeited the reserve outright — nvs17 at a 60 s budget spent 39.4 s in both
-    arms, the 0.65xT signature exactly. ``SpatialTreeConfig.incumbent_time_extension``
-    now mirrors that guard inside ``discopt-core``: the spatial tree pushes its own
-    deadline out ONCE, and only while it already holds an incumbent.
-
-    **Graduation panel, post-#919** (the same 133 cells — 19 in-scope instances across
-    a 6/9/13/20/30/45/60 s grid, OFF/ON interleaved per cell in isolated subprocesses;
-    ``…_panel_kernel.json``). The extension fired in **27** cells, and this time the
-    probe could see it: the kernel now reports the reclaimed seconds through
-    ``solver_stats``, without which the panel scored 0 firings on a run where the
-    mechanism was demonstrably working.
-
-    *Cert-clean*: ``cert_regressions=0  lost_incumbents=0  lost_bound=0  looser_bound=0
-    worse_objective=0  unsound=0  false_primals=0``; no ON-arm bound above a reference
-    optimum.
-
-    *Net-positive*: **every one of the 27 firing cells improves the bound**, and six
-    produce a bound where OFF had none at all (nvs19@6 s, nvs23@9/13 s, nvs24@9/13/20 s
-    — scored as certification gains). Representative magnitudes:
-
-    ==========  =====================  =====================
-    cell        bound OFF              bound ON
-    ==========  =====================  =====================
-    nvs17@60 s  -1136.00               **-1100.40** (onto its incumbent)
-    nvs19@60 s  -3838.44               **-2289.47** (40% tighter)
-    nvs23@60 s  -23757.40              **-19262.40** (19% tighter)
-    nvs24@60 s  -138238.27             **-111833.39** (19% tighter)
-    nvs24@20 s  none                   **-174436.22**
-    ==========  =====================  =====================
-
-    Budget utilisation across the panel rises 0.176 -> 0.241: the caller's stated limit
-    is actually spent rather than abandoned at 65%.
-
-    **Honest cost.** Six cells overshoot where OFF did not, all at the two smallest
-    budgets and all small (6.4 s of 6 s, 9.5 s of 9 s — 6-8%). That is the post-loop
-    tail that always existed, now measured against the full limit instead of 0.65xT.
-
-    **Default ON** after that panel; opt out with
-    ``DISCOPT_LP_SPATIAL_RESERVE_EXTENSION=0``.
-    """
-    import os as _os
-
-    return _os.environ.get("DISCOPT_LP_SPATIAL_RESERVE_EXTENSION", "1") not in (
-        "0",
-        "",
-        "false",
-        "False",
-        "off",
-    )
-
-
 if TYPE_CHECKING:
     from discopt.modeling.indexed import IndexedParam, IndexedVar
     from discopt.modeling.sets import _SetBase
@@ -6223,8 +6021,7 @@ class SolveResult:
     # ``None`` means no automatic routing took place — either the caller named a
     # solver explicitly, or the router declined and the default path ran. When
     # populated it is a human-readable reason, e.g.
-    # ``"mip-nlp/lp_nlp_bb: minlp certified convex at the root (DISCOPT_CONVEX_MINLP_ROUTE;
-    # master=highs)"``.
+    # ``"rust-spatial"``.
     algorithm_route: Optional[str] = None
 
     # Why the search stopped (#1585) -- orthogonal to ``status``, which says what
@@ -6980,9 +6777,8 @@ _PREWORK = _PreworkClock()
 
 def last_solve_prework_seconds() -> float:
     """Wall ``Model.solve`` spent on this thread before handing over to
-    ``solve_model`` -- the amount deducted from ``time_limit`` (the convex-kernel
-    attempt, :func:`discopt.solvers._convex_kernel.last_attempt_seconds`, is part
-    of it). Read it after a solve to compute exactly what the default path was
+    ``solve_model`` -- the amount deducted from ``time_limit`` (the Rust crate's
+    attempt is part of it). Read it after a solve to compute exactly what the default path was
     given, less :func:`last_solve_kept_back_seconds`; 0.0 on a thread that has not
     solved."""
     return _PREWORK.seconds
@@ -6992,7 +6788,7 @@ def last_solve_kept_back_seconds() -> float:
     """The rest of what ``Model.solve`` deducted from the primary's budget on this
     thread (#2723): its work between reading the pre-work clock and calling
     ``solve_model``, plus the time kept back for the work after the search. The
-    primary was given ``(time_limit - prework - fallback reserve) - kept_back``,
+    primary was given ``(time_limit - prework) - kept_back``,
     floored at 0."""
     return _PREWORK.kept_back
 
@@ -11902,21 +11698,16 @@ class Model:
             B-02a). Leave it False (default) for a global solve: a model proved
             convex is then solved with a single certified NLP call, and any
             other model gets spatial branch-and-bound. On a model with integer
-            variables the solve is still branch-and-bound; the flag disables the
-            convexity-gated routes (the convex MINLP and GP auto-routes) and the
-            "nonconvex model under NLP-BB" warning.
+            variables the solve is still branch-and-bound (the Python spatial
+            tree), and the "nonconvex model under NLP-BB" warning is off.
         nlp_bb : bool or None, default None
             Nonlinear Branch & Bound mode. When ``None`` (default), the Rust
-            solver takes the model first (see the top). Where it steps aside, a
-            MINLP certified convex at the root is auto-routed to LP/NLP branch and
-            bound (``solver="mip-nlp"``, ``mip_nlp_method="lp_nlp_bb"`` on the
-            in-house simplex master; ``DISCOPT_CONVEX_ROUTE_METHOD=oa`` selects
-            outer approximation, ``DISCOPT_CONVEX_MINLP_ROUTE=0`` opts out); a
-            convex MINLP the route refuses (e.g. the caller set an option the
-            MIP-NLP family ignores) falls back to NLP-BB, and
-            everything else runs spatial B&B. When ``True``, forces NLP-BB
-            (heuristic mode if nonconvex) and suppresses the OA auto-route.
-            When ``False``, forces spatial B&B. Both leave the Rust solver.
+            solver takes the model (see the top), and its answer is final. Where
+            it steps aside (an option only the Python routes have), the Python
+            spatial branch and bound runs. When ``True``, forces NLP-BB
+            (heuristic mode if nonconvex); the convex MINLP route is
+            ``solver="mip-nlp"``. When ``False``, forces spatial B&B. Both leave
+            the Rust solver.
         lazy_constraints : callable, optional
             Lazy constraint callback. Called with integer-feasible points.
             Should accept ``(ctx, model)`` and return a list of
@@ -12775,26 +12566,6 @@ class Model:
                 **kwargs,
             )
 
-        # Convex LP-OA branch-and-cut kernel fast path (#798, gated by
-        # DISCOPT_CONVEX_KERNEL, default-OFF). ``try_convex_solve`` routes ONLY
-        # provably-convex composite-of-affine MINLPs and returns a fully-certified
-        # SolveResult whose incumbent is verified feasible against this pristine
-        # model (#779); it returns None — falling through to the default path
-        # below, untouched — for the flag-off case, any non-convex model, or an
-        # unverifiable incumbent. Wrapped so a kernel error can never break solve.
-        #
-        # #911: a DECLINED attempt is no longer free. ``_ck_elapsed`` is the wall the
-        # attempt actually spent (spec build and the #779 feasibility verification
-        # included) and it is deducted from the budget handed to the default path
-        # below, so ``solve(time_limit=T)`` can no longer run for ~2T because a
-        # convex-eligible model failed to certify. Measured before the fix (medians,
-        # interleaved arms, 2 replicates): ``clay0304hfsg`` at a 10 s budget ran
-        # 22.01 s against an OFF arm of 10.55 s, and at a 30 s budget 269.17 s
-        # against 31.13 s. After: 12.94 s and 37.06 s.
-        #
-        # ``last_attempt_seconds()`` is EXACTLY 0.0 whenever DISCOPT_CONVEX_KERNEL is
-        # off (it is reset on entry and the clock starts after the flag check), so the
-        # default path subtracts a literal zero and every deadline below is unchanged.
         # #1561: the declared model, captured before any route can extend it.
         # Structure cuts (``cut_recognizer``) append auxiliary columns and rows to
         # ``self._variables``/``self._constraints`` during the solve, and presolve
@@ -13491,71 +13262,46 @@ class Model:
                 res.gap_certified = False
                 stats["certificate/requested_feasibility_unmet"] = 1.0
 
-        _ck_elapsed = 0.0
-        # #1422: the native-tree share of ``_ck_elapsed``, so the attempt can be
-        # billed to ``wall_time`` without breaking its rust/python partition.
+        # The time the Rust crate took, billed below with the rest before ``solve_model``.
         _ck_rust_elapsed = 0.0
-        # #1422: the rigorous dual bound a DECLINED attempt proved and used to throw
-        # away, adopted below only if it beats what the default path manages. None
-        # whenever the flag is off, the attempt certified, or no tree ran.
-        _ck_declined_bound: Optional[float] = None
-        _ck_declined_incumbent: Optional[tuple] = None
         #: Seconds kept back from the search for the incumbent repair (#2921).
         _repair_reserve = 0.0
-        _ck_deferred = False  # the attempt proved the model convex and left it to the route
-        # --- #2610: the classes the Rust crate solves (``solver._CRATE_CLASSES``) ---------- #
-        # Ahead of the kernel and every pre-solve phase, which it replaces for these
-        # models. Its result goes through the rest of this method like a route's. Only
-        # the caller's own solve, seen through the wrappers that solve a twin of it: the
-        # sub-solves of another route's search are part of that route.
+        # --- #2610: the Rust crate takes the model first ------------------------------- #
+        # Ahead of every pre-solve phase, which it replaces for the models it takes. Its
+        # answer, proved or not, is the solve's and goes through the rest of this method like
+        # a route's. ``None`` (a model in no class of the crate, or one it refuses) and an
+        # option it does not honour leave the model to the Python routes of ``solve_model``.
         _crate_res: Optional[SolveResult] = None
+        #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
+        #: routes it does not replace yet go on, and its checked point and bound are merged
+        #: into their result below.
         _crate_open: Optional[SolveResult] = None
-        _crate_s = 0.0
-        from discopt.solver import (
-            _crate_classes_on,
-            _crate_declines,
-            _crate_left_open,
-            _solve_by_crate,
-        )
+        from discopt.solver import _crate_declines, _crate_left_open, _solve_by_crate
 
-        _crate_takes = _crate_classes_on()
-        if (
-            _crate_takes
-            and _relaxation_res is None
-            and (
-                _SOLVE_DEPTH.get() in (1, _UNRECENTRED_DEPTH.get())
-                or getattr(self, "_recentre_inner", False)
-                or getattr(self, "_presolve_reduced", False)
-            )
-        ):
-            _crate_asked = {
-                **kwargs,
-                "solver": solver,
-                "threads": threads,
-                "deterministic": deterministic,
-                "partitions": partitions,
-                "skip_convex_check": skip_convex_check,
-                "nlp_bb": nlp_bb,
-                "lazy_constraints": lazy_constraints,
-                "incumbent_callback": incumbent_callback,
-                "node_callback": node_callback,
-                "cut_callback": cut_callback,
-                "tuning": tuning,
-                "debug": debug,
-                "gauss_newton": gauss_newton,
-                "sensitivity": sensitivity,
-            }
-            _crate_takes = [c for c in _crate_takes if _crate_declines(c, _crate_asked) is None]
-        else:
-            _crate_takes = []
-        if _crate_takes:
+        _crate_asked = {
+            **kwargs,
+            "solver": solver,
+            "threads": threads,
+            "deterministic": deterministic,
+            "partitions": partitions,
+            "skip_convex_check": skip_convex_check,
+            "nlp_bb": nlp_bb,
+            "lazy_constraints": lazy_constraints,
+            "incumbent_callback": incumbent_callback,
+            "node_callback": node_callback,
+            "cut_callback": cut_callback,
+            "tuning": tuning,
+            "debug": debug,
+            "gauss_newton": gauss_newton,
+            "sensitivity": sensitivity,
+        }
+        if _relaxation_res is None and _crate_declines(_crate_asked) is None:
             _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
             _held, _seen = (0.0, 0) if debug is None else (debug.held, debug.checkpoints_seen)
             _crate_res = _solve_by_crate(
                 self,
-                _crate_takes,
                 time_limit=max(0.0, float(time_limit) - _spent - _kept),
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
@@ -13564,16 +13310,15 @@ class Model:
                 warm_start=_warm_start_state,
                 debug=debug,
                 threads=threads,
+                deterministic=bool(deterministic),
                 gdp_method=kwargs.get("gdp_method"),
                 node_callback=node_callback,
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
                 cut_callback=cut_callback,
-                deterministic=bool(deterministic),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve
-            _crate_s = _time.perf_counter() - _t_solve0 - _spent
             if _crate_res is not None:
                 # Billed below with the rest of the time before ``solve_model``.
                 _ck_rust_elapsed = _crate_res.rust_time
@@ -13588,155 +13333,35 @@ class Model:
                 stand_back(debug, "no answer" if _crate_open is None else _crate_open.status)
                 debug = None
 
-        # #1346: an EXPLICIT ``solver=`` is a decision, not a hint. Consulting the
-        # convex kernel for a route the caller has already ruled out costs them a
-        # convexity classification they can never benefit from -- and #911 charges
-        # that wall to their budget, so ``solve(solver="gurobi", time_limit=12)``
-        # handed Gurobi 11.99996 s instead of 12. Harmless while the kernel was
-        # opt-in; visible the moment it became the default, as 7 CI failures across
-        # the Gurobi dispatch tests and the two "the caller chose the algorithm"
-        # route tests.
-        #
-        # The classification is only worth paying for when the router is actually
-        # free to choose. It is NOT free here, so it does not run -- which is also
-        # why ``test_explicit_mip_nlp_keeps_the_whole_limit`` means what its name says
-        # again.
-        # #1500: the kernel neither receives nor consults ``lazy_constraints`` /
-        # ``incumbent_callback``, and it runs OUTSIDE ``solve_model``, so neither the
-        # dispatch refusal nor the unscreened-point backstop there could see a
-        # certified result it returned. Leave callback solves to the default path.
-        # #1615 C-10b: the kernel lowers every disjunction by big-M
-        # (``_convex_kernel._build``), so a caller who asked for another GDP
-        # reformulation would get big-M with the option silently ignored. Leave
-        # such solves to the default path, which honours ``gdp_method``.
-        # #1775 G3.1: likewise any ``gdp_options``: ``solve_model`` validates them
-        # (unknown or unread keys raise) and the kernel would drop them unread.
-        if (
-            _crate_res is None
-            and not skip_convex_check
-            and solver is None
-            and lazy_constraints is None
-            and incumbent_callback is None
-            and kwargs.get("gdp_method", "big-m") == "big-m"
-            and kwargs.get("gdp_options") is None
-        ):
-            _ck_res = None
+        # The certificate of the relaxation (``solve_by_relaxation`` above) skips
+        # ``solve_model`` and everything below, so the guards of the published pair run here.
+        if _relaxation_res is not None:
+            _ck_res = _relaxation_res
+            _setup_clock.disarm()
+            # #1551: the evaluation-error guard. #1561 judges the route's own point; the
+            # #1537 E repair then improves what is published (downgrade-only), and #1551
+            # judges that.
+            _withhold_unverified_certificate(_ck_res)
+            _repair_published_incumbent(_ck_res)
+            # #2693: this early return bypasses ``solve_model``'s #1536 choke point, so
+            # judge the published (repaired) pair here.
+            from discopt.solver import (
+                _refuse_unclosed_published_pair,
+                _resolve_abs_gap_tolerance,
+            )
 
-            # #1624: a model the convex-MINLP router would divert goes to the
-            # route, not to the kernel. The kernel's attempt takes the whole of any
-            # ``time_limit <= 120``, so when it cannot certify, ``solve_model`` gets
-            # ~0 s, the router's convexity proof hits the expired deadline, and the
-            # route never fires: on MINLPLib ``syn``/``rsyn`` 30 of 51 instances
-            # returned no incumbent, against 51/51 with the kernel off. The option
-            # snapshot mirrors what ``solve_model`` consults before routing, so the
-            # kernel defers exactly when the route would be taken.
-            # #2732: ``pounce_options`` and ``ipopt_options`` are one option
-            # (#1533). The router judges the RESOLVED dict, as ``solve_model``
-            # does, so both spellings take the same decision; resolving here
-            # also refuses two conflicting dicts before the kernel could return.
-            from discopt.solver import _resolve_pounce_options as _rpo
-
-            _nlp_opts_resolved = _rpo(kwargs.get("ipopt_options"), kwargs.get("pounce_options"))
-            _route_kwargs = {
-                k: v for k, v in kwargs.items() if k not in ("ipopt_options", "pounce_options")
-            }
-
-            def _route_preempts_convex_kernel(model: "Model") -> Optional[str]:
-                from discopt.solver import _convex_route_preempts_kernel
-
-                return _convex_route_preempts_kernel(
-                    model,
-                    {
-                        **_route_kwargs,
-                        "ipopt_options": _nlp_opts_resolved,
-                        "threads": threads,
-                        "deterministic": deterministic,
-                        "partitions": partitions,
-                        "skip_convex_check": skip_convex_check,
-                        "nlp_bb": nlp_bb,
-                        "lazy_constraints": lazy_constraints,
-                        "incumbent_callback": incumbent_callback,
-                        "node_callback": node_callback,
-                        "abs_gap_tolerance": abs_gap_tolerance,
-                    },
-                    time_limit=time_limit,
-                )
-
-            try:
-                from discopt.solvers._convex_kernel import (
-                    convex_kernel_reserve_seconds,
-                    keep_declined_bound_enabled,
-                    keep_declined_incumbent_enabled,
-                    last_attempt_rust_seconds,
-                    last_attempt_seconds,
-                    last_declined_bound,
-                    last_declined_incumbent,
-                    last_deferred_reason,
-                    try_convex_solve,
-                )
-
-                try:
-                    # #1440: withhold a bounded slice so a DECLINED attempt cannot
-                    # leave the default path with ~0 s. Default 0.0 -- the attempt
-                    # is byte-identical until the knob is set, because a reserve is
-                    # the fractional cap under another name and #1422 measured a
-                    # 50 % cutoff destroying 3 of 16 certifications at a 4 s budget.
-                    # See ``convex_kernel_reserve_seconds`` for the measured closure
-                    # of every other candidate (predictor, free seed, pump seed, and
-                    # the ORACLE-seed ceiling that kills the #764 port outright).
-                    _ck_reserve = convex_kernel_reserve_seconds(float(time_limit))
-                    _setup_clock.checkpoint("the convex kernel")
-                    # A solver with its own deadline, which can end holding a bound or a
-                    # point: the set-up's clock must not interrupt it.
-                    with _setup_clock.setup_clock(None):
-                        _ck_res = _relaxation_res or try_convex_solve(
-                            self,
-                            time_limit=max(0.0, float(time_limit) - _ck_reserve - _crate_s),
-                            gap_tolerance=gap_tolerance,
-                            abs_gap_tolerance=abs_gap_tolerance,
-                            defer_to=_route_preempts_convex_kernel,
-                        )
-                finally:
-                    # In the ``finally`` so an attempt that raised part-way through
-                    # still has its consumed wall deducted -- the caller paid for it
-                    # either way.
-                    _ck_elapsed = last_attempt_seconds()
-                    _ck_rust_elapsed += min(_ck_elapsed, last_attempt_rust_seconds())
-                    if keep_declined_bound_enabled():
-                        _ck_declined_bound = last_declined_bound()
-                    if keep_declined_incumbent_enabled():
-                        _ck_declined_incumbent = last_declined_incumbent()
-                    _ck_deferred = last_deferred_reason() is not None
-            except Exception:
-                _ck_res = None
-            if _ck_res is not None:
-                _setup_clock.disarm()
-                # #1551: this return skips ``solve_model`` and everything below,
-                # so the evaluation-error guard has to run here too.
-                # #1561 judges the route's own point; the #1537 E repair then
-                # improves what is published (downgrade-only), and #1551 judges that.
-                _withhold_unverified_certificate(_ck_res)
-                _repair_published_incumbent(_ck_res)
-                _refuse_undecided_point(_ck_res)
-                # #2693: this early return bypasses ``solve_model``'s #1536
-                # choke point, so judge the published (repaired) pair here.
-                from discopt.solver import (
-                    _refuse_unclosed_published_pair,
-                    _resolve_abs_gap_tolerance,
-                )
-
-                _refuse_unclosed_published_pair(
-                    _ck_res,
-                    float(gap_tolerance),
-                    _resolve_abs_gap_tolerance(abs_gap_tolerance),
-                )
-                _withhold_requested_feasibility_certificate(_ck_res)
-                _guard_unresolved_objective(_ck_res)
-                self._withhold_default_box_certificate(_ck_res)
-                self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
-                self._withhold_conservative_ro_certificate(_ck_res)
-                _withdraw_refused_incumbent(_ck_res, time_limit, kwargs.get("max_nodes"))
-                return _ck_res
+            _refuse_unclosed_published_pair(
+                _ck_res,
+                float(gap_tolerance),
+                _resolve_abs_gap_tolerance(abs_gap_tolerance),
+            )
+            _withhold_requested_feasibility_certificate(_ck_res)
+            _guard_unresolved_objective(_ck_res)
+            self._withhold_default_box_certificate(_ck_res)
+            self._withhold_user_big_m_certificate(_ck_res, _ubm_snapshot)
+            self._withhold_conservative_ro_certificate(_ck_res)
+            _withdraw_refused_incumbent(_ck_res, time_limit, kwargs.get("max_nodes"))
+            return _ck_res
 
         from discopt._relax.deadline import deadline_scope
         from discopt.solver import solve_model
@@ -13747,15 +13372,10 @@ class Model:
         # ``debug`` the session, whichever way the caller attached it.
         _debug_guard = None
         # From here on the set-up may stop at the deadline only while there is nothing
-        # to lose: no bound or point from the kernel, no start that can answer a
+        # to lose: no start that can answer a
         # constant objective, and no debugger, whose user may be holding the solve at a
         # breakpoint.
-        if (
-            _ck_declined_bound is not None
-            or _ck_declined_incumbent is not None
-            or (_x0_flat is not None and _constant_objective_entry is not None)
-            or debug is not None
-        ):
+        if (_x0_flat is not None and _constant_objective_entry is not None) or debug is not None:
             _setup_clock.disarm()
         if debug is not None:
             from discopt import debug as _dbg
@@ -13859,28 +13479,16 @@ class Model:
         # while_loops (LP/QP/NLP IPM) can poll via host callback so they
         # self-terminate within ``time_limit + ε`` instead of running to
         # XLA convergence after Python's budget is gone (issue #80).
-        # #844: reserve a slice of the budget for the LP-per-node fallback below, but
-        # ONLY for models that engine can serve (pure-integer, minimize; plus mixed /
-        # maximize when the #860 flag is on). Safe because
-        # the instances at risk certify almost instantly -- nvs04 in 0.2 s, nvs06 in
-        # 0.3 s of a 40 s budget -- so they finish long before the reduced primary
-        # budget binds, while the instances this targets (tln4/tln5) burn 100% of the
-        # budget and still return nothing. Out-of-scope models keep the full budget.
         #
         # #911: everything from here on splits what is LEFT of the caller's budget,
-        # not the budget as stated. The reserve is a fraction of the remainder for the
-        # same reason the primary is: 35% of a budget that has already been spent is
-        # not available to reserve. ``_remaining_tl`` is ``time_limit`` less
-        # ``_prework_s`` -- never ``time_limit`` itself, even with the convex kernel
-        # off -- and ``last_solve_prework_seconds()`` reports the deduction exactly.
-        #
-        # What is left is measured from this method's entry clock, not as
-        # ``time_limit - _ck_elapsed``: the convex-kernel attempt is not the only
-        # work above. The evaluator build and the incumbent-verification snapshot
-        # run here too, and on a large model they are seconds each --
-        # ``parabol5_2_4`` spent ~20 s of a 60 s limit above this line, none of it
-        # charged, so ``solve_model`` started with a full minute. The kernel's wall
-        # is inside the same elapsed time, so it is still deducted exactly once.
+        # not the budget as stated. ``_remaining_tl`` is ``time_limit`` less
+        # ``_prework_s`` -- never ``time_limit`` itself -- and
+        # ``last_solve_prework_seconds()`` reports the deduction exactly. What is left
+        # is measured from this method's entry clock: the Rust crate's attempt is not
+        # the only work above. The evaluator build and the incumbent-verification
+        # snapshot run here too, and on a large model they are seconds each
+        # (``parabol5_2_4`` spent ~20 s of a 60 s limit above this line, none of it
+        # charged, so ``solve_model`` started with a full minute).
         #
         # ``solve_model``'s recursion gate sizes every body before it starts its
         # own clock (``telecomsp_nor_sun``: ~9 s). The count is memoised by body
@@ -13926,8 +13534,7 @@ class Model:
                 open_factor_bounds_enabled,
             )
 
-            # Deferred to the convex route: proven convex, nothing to relax by envelopes.
-            if open_factor_bounds_enabled() and not _ck_deferred:
+            if open_factor_bounds_enabled():
                 _n_closed = close_open_factors(
                     self,
                     _verify_snap[0],
@@ -14124,9 +13731,7 @@ class Model:
                         # above has already proven it, whatever the proof cost: ibs2's
                         # takes 0.37 s against a 0.25 s cap, and the phase then spent
                         # the 27 s its route needs 4 of.
-                        _hf_convex = _heur_first_convex_skips_dive(
-                            self, time_limit, _t_solve0, proven=_ck_deferred
-                        )
+                        _hf_convex = _heur_first_convex_skips_dive(self, time_limit, _t_solve0)
                         if not _hf_convex:
                             # #2595: the LP-guided dive (``DISCOPT_HEUR_LP_DIVE``,
                             # default ON) starts beside the phase, on a clone, when
@@ -14191,94 +13796,7 @@ class Model:
         _PREWORK.seconds = _prework_s
         _PREWORK.kept_back = 0.0
         _remaining_tl = max(0.0, time_limit - _prework_s)
-        _fb_reserve = 0.0
-        if (
-            _crate_res is None
-            and _lp_spatial_fallback_enabled()
-            and not kwargs.get("lp_spatial", False)
-            # An explicitly chosen backend keeps the caller's FULL budget. Reserving
-            # from ``solve(solver="gurobi", time_limit=8)`` forwarded only 5.2 s,
-            # silently shrinking a limit the user stated outright — and an external
-            # MILP/QP backend has no use for this fallback anyway.
-            and solver is None
-            # #1611 D-25: an explicitly requested decomposition (Lagrangian, Benders,
-            # ...) is the caller's chosen algorithm. When it returned no incumbent the
-            # fallback used to re-solve with the LP-per-node B&B and report THAT as
-            # ``optimal`` -- ignoring ``max_nodes`` and hiding that the requested
-            # method never produced the answer. The decomposition's own result stands.
-            and not kwargs.get("decomposition")
-            # The engine branches on integer PRODUCTS in constraint rows; a box-only
-            # model gives it nothing to work with, and the primary solves such a
-            # model directly.
-            and self._constraints
-        ):
-            try:
-                from discopt._relax.lp_spatial_bb import _is_in_scope
-
-                # #860 widened the engine to mixed-integer and MAXIMIZE models behind
-                # ``DISCOPT_LP_SPATIAL_MIXED``; #1357 RETIRED that flag under CLAUDE.md
-                # §5's retirement rule after its panel failed bar (2) — the reserve was
-                # where the loss came from. Two of the four decisive instances lost
-                # their incumbent entirely (``tls2``, ``st_e31``): the reserve handed
-                # 35% of the budget to a fallback that then DECLINED the model anyway
-                # (``require_incremental=True`` + an infinite root box), so the primary
-                # ran out of time at 65% and returned nothing. Budget taken from a path
-                # that was going to succeed, given to one that never ran.
-                #
-                # The default path therefore uses the pre-#860 gate. The widening is
-                # still callable explicitly via ``_is_in_scope(..., mixed=True)``.
-                from discopt._relax.problem_classifier import ProblemClass, classify_problem
-
-                # A LINEAR integer model is not this fallback's class: the engine
-                # branches on integer PRODUCTS, and with none it is a plain LP-per-node
-                # integer B&B, weaker than the MILP engine the primary already is. On
-                # the 2026-11-13 MIPLIB population (`docs/dev/highs-mip-replacement-
-                # plan.md` §8.3) 22 linear in-scope solves ended with no incumbent: the
-                # fallback supplied none of them (on reblock420 it raised RecursionError
-                # on the model's 420-term rows) and its reserve cut the engine to 65 % of
-                # the budget -- solves stopping at 8.6-17.7 s of a 20 s limit.
-                if _is_in_scope(self) and classify_problem(self) != ProblemClass.MILP:
-                    # #2795: a binary-product model that linearizes exactly IS solved
-                    # by the MILP engine, so it is the linear case above.
-                    from discopt.solver import _exact_milp_full_budget
-
-                    _exact_milp = _exact_milp_full_budget(
-                        self, None if time_limit is None else _t_solve0 + float(time_limit)
-                    )
-                    # The probe's walk ran after ``_prework_s`` was read: charge it.
-                    _prework_s = _time.perf_counter() - _t_solve0
-                    _PREWORK.seconds = _prework_s
-                    _remaining_tl = max(0.0, time_limit - _prework_s)
-                    if not _exact_milp:
-                        _fb_reserve = 0.35 * _remaining_tl
-                    # NOTE: scope is checked here, but whether the engine can actually
-                    # build its incremental structure is only known once it runs (see
-                    # ``require_incremental`` below). A model that is in scope yet
-                    # unbuildable therefore hands back its reserve unused — the primary
-                    # keeps 65% of the budget and the fallback returns immediately.
-                    # Probing buildability here instead would mean building the
-                    # structure twice, and that build is itself the #654 overrun on
-                    # large factorable models, so the cheaper mistake is this one.
-            except Exception:
-                _fb_reserve = 0.0
-        # ``max(0.0, ...)``: an attempt that consumed the whole budget leaves nothing,
-        # and ``solve_model`` handles a spent budget through its existing deadline
-        # short-circuit (a rigorous root-relaxation bound, never a certified claim)
-        # rather than by running an unbounded search.
-        _primary_tl = max(0.0, _remaining_tl - _fb_reserve)
-
-        # #917: the reserve above is deducted from every in-scope solve and spent by
-        # only the no-incumbent minority, so a primary that finds an incumbent and
-        # then hits its reduced deadline forfeits 35% of the caller's budget — nobody
-        # spends it. Hand that slice to the primary as an *extension it may take only
-        # while holding an incumbent*: the fallback serves exclusively the
-        # no-incumbent case, so the state that triggers the extension is precisely the
-        # state in which the fallback has nothing to contribute, and the #844 path is
-        # preserved unchanged (same 65% primary budget, same 35% fallback budget, same
-        # order). See ``_lp_spatial_reserve_extension_enabled`` for the measurement.
-        _fb_extension = (
-            _fb_reserve if (_fb_reserve > 0.0 and _lp_spatial_reserve_extension_enabled()) else 0.0
-        )
+        _primary_tl = _remaining_tl
 
         from discopt._relax.factorable_reform import collect_lift_aux_names
         from discopt._relax.soc_rewrite import collect_squared_soc_rows
@@ -14386,7 +13904,7 @@ class Model:
         # after which the declared model cannot be rebuilt to judge it against.
         _verified_caller_seed()
         _hf_token = _HEUR_FIRST_SEED.set(None if _heur_first is None else (self, _heur_first[0]))
-        from discopt.solver import _GP_FALLBACK_POINT
+        from discopt.solver import _CRATE_ASKED
         from discopt.validation.feasibility import incumbent_repair_enabled
 
         # #2723: ``_primary_tl`` was sized when ``_prework_s`` was read, and the
@@ -14425,8 +13943,8 @@ class Model:
             _PREWORK.kept_back = max(_PREWORK.kept_back, _primary_base - left)
             return max(0.0, _primary_base - _PREWORK.kept_back)
 
-        _gp_fallback: list = []
-        _gp_token = _GP_FALLBACK_POINT.set(_gp_fallback)
+        # The crate was asked above (or declined by option); ``solve_model`` does not ask again.
+        _crate_token = _CRATE_ASKED.set(self)
         try:
             with (
                 deadline_scope(_primary_tl),
@@ -14448,7 +13966,6 @@ class Model:
                     else solve_model(
                         self,
                         time_limit=_primary_time_limit(),
-                        incumbent_time_extension=_fb_extension,
                         gap_tolerance=gap_tolerance,
                         abs_gap_tolerance=abs_gap_tolerance,
                         threads=threads,
@@ -14469,7 +13986,7 @@ class Model:
                 )
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
-            _GP_FALLBACK_POINT.reset(_gp_token)
+            _CRATE_ASKED.reset(_crate_token)
             if _debug_guard is not None:
                 _debug_guard.__exit__(None, None, None)
             # Drop the wall-clock deadline ``solve_model`` stashes on the model
@@ -14513,364 +14030,45 @@ class Model:
             strip_duals(result)
             strip_service_duals(result)
 
-        # --- Bill the convex-kernel attempt to the reported wall (#1422) ------ #
-        # #911 made the DECLINED attempt's wall count against the budget handed to
-        # ``solve_model``; it never made it count in what the solve REPORTS. The two
-        # halves have to move together, because subtracting the attempt from the
-        # budget is precisely what makes ``solve_model``'s own clock start after the
-        # attempt is over: on an eligible-but-uncertifiable model the attempt takes
-        # ``min(time_limit, DISCOPT_CONVEX_KERNEL_BUDGET)`` -- the whole budget for
-        # any ``time_limit <= 120`` -- so ``solve_model`` gets ~0 s, takes its #654
-        # deadline short-circuit, and reports a wall measured from an anchor set
-        # after the budget was already gone.
-        #
-        # Measured on ``clay0303hfsg`` (in-repo corpus) at ``time_limit=8``:
-        #
-        #     status=time_limit  nodes=0  reported_wall=0.061 s  TRUE wall=8.528 s
-        #     convex-kernel attempt=8.051 s   unaccounted=8.466 s
-        #
-        # i.e. an 8.5-second solve reported as 61 milliseconds, a 140x under-report.
-        # That is the defect behind #1422, whose ``ball_mk2_30`` reading
-        # (``status='time_limit' nodes=0 t=0.010s`` against an 8 s budget) is the same
-        # signature: the status was honest -- the budget really was spent -- and the
-        # WALL was the lie. Every consumer that buckets by time reads this field;
-        # this repo's own benchmark runner reports median time over solved instances
-        # and total wall over all of them from it.
-        #
-        # Charged the same way the #844 fallback below charges its own wall, and split
-        # so the documented ``rust_time + python_time == wall_time`` partition
-        # survives: the native tree is Rust, the spec build / convexity classification
-        # and the #779 incumbent verification are Python.
-        #
-        # The rest of the pre-work is billed with it: everything from this method's
-        # entry to ``solve_model`` (validation, the verification snapshot, the #2471
-        # early primals, body sizing, the affine evaluator build) is already charged
-        # to the budget as ``_prework_s``, which contains the attempt, but only the
-        # attempt was reported. 0.9 s of a 56 s solve went unreported on a 130k-row
-        # MILP. Everything but the attempt's native tree is Python.
+        # --- Bill the work before ``solve_model`` to the reported wall (#1422) --- #
+        # Everything from this method's entry to ``solve_model`` (validation, the
+        # verification snapshot, the #2471 early primals, the Rust crate's attempt, the
+        # affine evaluator build) is charged to the budget as ``_prework_s``; it is
+        # reported too, or a solve whose budget went there reads as milliseconds (an
+        # 8.5 s solve once reported 61 ms, #1422). Split so ``rust_time + python_time
+        # == wall_time`` holds: the crate's time is Rust, the rest Python.
         if isinstance(result, SolveResult) and _prework_s > 0.0:
             _pre_rust = min(_ck_rust_elapsed, _prework_s)
             result.wall_time += _prework_s
             result.rust_time += _pre_rust
             result.python_time += _prework_s - _pre_rust
 
-        # --- No-incumbent fallback to the LP-per-node spatial engine (#844) ---
-        # A class of pure-integer MINLPs (tln4/tln5/tln6, ball_mk2_30) returns NO
-        # incumbent from the default NLP-per-node path while this engine finds one:
-        # it solves a McCormick LP per node with LP-based dive/pump primals, where the
-        # NLP-based heuristics cannot round the loose bilinear envelope into
-        # feasibility (#826 falsified those; the LP variants were never tried because
-        # they sat behind an opt-in flag).
-        #
-        # It is a FALLBACK, not a route, and that ordering is what makes it safe --
-        # measured, not assumed. Routing in-scope models *instead of* the default path
-        # was built and panelled first (72 instances) and FAILED: 3 gains but 4
-        # certification regressions (nvs04 0.72 -> 6.3e8, nvs06, nvs09, nvs15). The
-        # panel split exactly along one line: every gain was an instance the default
-        # path leaves with no incumbent, every regression one it already certifies. As
-        # a fallback the gains are kept and the regressions cannot occur -- those four
-        # never reach this branch.
-        #
-        # Soundness: only ever fills in a MISSING incumbent, and the engine verifies
-        # every point it accepts against a ground-truth evaluator, so it cannot weaken
-        # or replace an existing certificate.
-        #
-        # #917 leaves this branch's budget at the full reserve rather than clamping it
-        # to the time actually left. The extension can only fire while the primary
-        # holds an incumbent, so a solve that took it never reaches here — the clamp
-        # would guard nothing, and it measurably HARMED the default path: sizing the
-        # fallback from elapsed wall makes it depend on the primary's run-to-run
-        # overshoot, and on nvs13 at a 6 s budget that flipped the reserve across the
-        # 1.0 s floor between two runs of the same configuration (incumbent -580.4 in
-        # one, none in the other). The #844 fallback keeps the budget it was
-        # panelled at.
-        # A certified infeasible and an unbounded result also carry no objective, but
-        # they are answers, not missing incumbents: the fallback filling one in
-        # overwrote a proved ``infeasible`` with ``optimal`` (integer column boxed in
-        # [-1.6, -1.07], found by adversarial testing of #1229).
-        _primary_decided = result.status == "unbounded" or (
-            result.status == "infeasible" and bool(result.gap_certified)
-        )
-        if _fb_reserve > 1.0 and result.objective is None and not _primary_decided:
-            # The reserve is a floor, not a cap. A primary that gave up early (NLP-BB
-            # returned on nvs17 in 0.3 s of a 20 s budget) leaves more than the
-            # reserve unspent, and holding the fallback to 35% then surfaced ITS
-            # limit as the solve's ``time_limit`` at 7.4 s. A primary that spent its
-            # budget leaves at most the reserve, so the #917 sizing above is
-            # unchanged for it, and the ``> 1.0`` floor still reads the reserve.
-            #
-            # And the caller's remaining time is the CAP: the reserve used to be a
-            # floor here too (``max(reserve, remaining)``), which differs from the
-            # remaining time only when the primary overran its own share -- and then
-            # it granted the fallback a full reserve past the caller's ``time_limit``
-            # (QPLIB_3361/3709: primary out at T+44 of 60 s, fallback deadline T+64).
-            # Measured from solve entry, not ``_t_primary0``: the setup before the
-            # primary (1.6 s on QPLIB_3709 at load ~40, more under contention) is
-            # spent too. A shorter fallback can only weaken its bound, never falsify one.
-            # The repair's share stays kept back from it as from the primary (#2921).
-            _fb_budget = max(0.0, time_limit - (_time.perf_counter() - _t_solve0) - _repair_reserve)
-            _t_fb0 = _time.perf_counter()
-            try:
-                from discopt._relax.lp_spatial_bb import solve_lp_spatial_bb
-
-                # Fresh process-global deadline: the primary's scope has expired, and
-                # the JAX-compiled LP loops poll it.
-                with deadline_scope(_fb_budget):
-                    # use_obbt=False: the root OBBT pass is the dominant source of
-                    # wall-clock overshoot here (measured on tln6: 77.4 s with it
-                    # versus 17.4 s without, against the same budget), and this pass
-                    # exists to find a PRIMAL quickly, not to tighten the root box —
-                    # the dual bound is the primary path's job. Dropping it keeps the
-                    # fallback inside its reserve.
-                    #
-                    # require_incremental=True: without the incremental McCormick
-                    # structure the engine has no cuts, no feasibility pump, and
-                    # rebuilds the relaxation per node. Measured on ball_mk2_30 while
-                    # its monomial still declined, that cold path spent 61 s on the
-                    # ROOT LP alone against a 21 s reserve: 0 nodes, no incumbent,
-                    # 2.91x over budget. It cannot produce a primal inside a
-                    # fallback-sized budget, so declining costs no gain and removes
-                    # the overrun. ball_mk2_30 itself now MAPS (#861 narrowed the
-                    # monomial gate to odd powers on a straddling root) and so takes
-                    # the incremental path here — but measured, it still returns no
-                    # incumbent, just a sound bound, having spent the reserve.
-                    #
-                    # The guard is deliberately NOT tightened to re-exclude it. Its
-                    # premise ("the structure builds" ⇒ "this path can find a primal")
-                    # is a proxy, and #861 widened the gap between the two — but no
-                    # predicate can decide in advance whether a primal is coming, and
-                    # a "give up if no incumbent by X% of the reserve" rule would
-                    # forfeit precisely the late incumbents this fallback exists to
-                    # catch (tln4/tln5 are found deep in the reserve, not early).
-                    # Tuning such a rule until ball_mk2_30 exits early would be a
-                    # single-instance fix, which this repo rejects. Instead the
-                    # reserve's OUTPUT is no longer discarded: the bound merge below
-                    # runs whether or not a primal was found, so a spent reserve now
-                    # buys a tighter dual bound rather than nothing. Closing the primal
-                    # half remains #844 work.
-                    _fb = solve_lp_spatial_bb(
-                        self,
-                        time_limit=_fb_budget,
-                        gap_tolerance=gap_tolerance,
-                        use_obbt=False,
-                        require_incremental=True,
-                    )
-                if _fb is not None:
-                    # Keep the TIGHTER of the two dual bounds, and do it whether or not
-                    # the fallback found a primal.
-                    #
-                    # Which one is tighter depends on the SENSE: for a minimize the dual
-                    # bound is a LOWER bound (larger is tighter); for a maximize it is an
-                    # UPPER bound (smaller is tighter). ``_is_in_scope`` used to admit
-                    # minimize only, so an unconditional ``max`` was correct; #860 widens
-                    # the engine to maximize models, where ``max`` would still be SOUND
-                    # (both are valid upper bounds) but would keep the LOOSER one.
-                    # Merge conflict note: main moved this merge out of the
-                    # ``_fb.objective is not None`` block (#861 review, below) while #860
-                    # made it sense-aware; both are needed and they compose — placement
-                    # from main, sense from #860.
-                    #
-                    # Why it moved (#861 review): once a model is admitted but hard, the
-                    # fallback spends its whole reserve, computes a sound bound, finds no
-                    # primal, and everything was thrown away — the reserve produced
-                    # nothing *even though it produced something valid*. Measured on
-                    # ball_mk2_30 at a 30 s budget: the fallback returned bound -27.88
-                    # (<= the 0.0 oracle) and the solve reported ``bound=None``. That is
-                    # the real cost the review flagged as "spends the budget for
-                    # nothing", and it is a reporting gap, not a reason to re-tighten
-                    # ``require_incremental``: no predicate can decide in advance whether
-                    # a primal is coming, and a budget-fraction early exit would forfeit
-                    # exactly the late incumbents this fallback exists to catch.
-                    if _fb.bound is not None:
-                        # #1244: this merge MUTATES an already-constructed
-                        # result, so it runs after ``__post_init__`` and must
-                        # maintain the (bound, bound_valid, bound_source) triple
-                        # itself -- a bound installed here with a stale
-                        # ``bound_valid=False`` beside it would be discarded by
-                        # every consumer that checks the flag, which is the whole
-                        # point of the fallback's work.
-                        _maximize = (
-                            self._objective is not None
-                            and self._objective.sense == ObjectiveSense.MAXIMIZE
-                        )
-                        if result.bound is None:
-                            _fb_wins, _merged_bound = True, _fb.bound
-                        elif _maximize:
-                            _fb_wins = _fb.bound < result.bound
-                            _merged_bound = min(result.bound, _fb.bound)
-                        else:
-                            _fb_wins = _fb.bound > result.bound
-                            _merged_bound = max(result.bound, _fb.bound)
-                        if _fb_wins:
-                            # #1244. ``_fb`` is an ``LpSpatialResult`` -- a
-                            # 6-field NamedTuple with NO ``bound_valid`` /
-                            # ``bound_source``, so reading them off it raised
-                            # ``AttributeError``, which the ``except`` below
-                            # turned into a warning after ``result.bound`` had
-                            # already been mutated. The claim is derived here
-                            # instead, from what that engine documents: it is a
-                            # spatial branch-and-bound whose module invariant is
-                            # "every LP bound is a valid LOWER bound on sgn*f",
-                            # gated on ``_objective_bound_valid`` -- the same
-                            # frontier-bound standard the other B&B routes
-                            # report, hence ``bnb_tree``.
-                            result._set_bound(_merged_bound, valid=True, source="bnb_tree")
-                        else:
-                            # The primary's bound survives; its existing claim
-                            # still describes it, so re-assert it unchanged
-                            # rather than leaving the triple to drift.
-                            result._set_bound(
-                                _merged_bound,
-                                valid=result.bound_valid,
-                                source=result.bound_source,
-                            )
-                    result.node_count = (result.node_count or 0) + _fb.node_count
-                # #1038: ``solve_lp_spatial_bb`` neither receives nor consults
-                # ``lazy_constraints``/``incumbent_callback``, so its primal is
-                # unscreened by the user's gate. "Only ever fills in a MISSING
-                # incumbent" is exactly the hole when a callback is in play: the
-                # incumbent may be missing *because the user vetoed every point
-                # the primary found*, and this branch then reinstated the vetoed
-                # point as ``optimal`` — the #748 defect, one layer above the
-                # tree (measured on the #748 reproduction: the primary correctly
-                # returned ``unknown``/no incumbent and this branch overwrote it
-                # with the rejected x=1). Take the fallback's BOUND (merged
-                # above — a dual bound over the un-cut relaxation is still valid
-                # for the more constrained problem) but never its primal.
-                if (
-                    _fb is not None
-                    and _fb.objective is not None
-                    and (lazy_constraints is not None or incumbent_callback is not None)
-                ):
-                    import logging as _logging
-
-                    _logging.getLogger(__name__).info(
-                        "#844 LP-spatial fallback found a primal, but a "
-                        "lazy_constraints/incumbent_callback is active and that engine "
-                        "cannot consult it — discarding the unscreened primal (#1038); "
-                        "its dual bound is kept."
-                    )
-                elif _fb is not None and _fb.objective is not None:
-                    from discopt.solver import _unpack_solution
-
-                    result.status = _fb.status
-                    result.objective = _fb.objective
-                    result.x = _unpack_solution(self, np.asarray(_fb.x))
-                    result.gap = _fb.gap
-                    # Never claim a certificate the fallback did not actually prove.
-                    result.gap_certified = _fb.status == "optimal"
-                    # Say which engine answered. The route used to keep naming the
-                    # primary alone, so a result the LP-per-node engine proved read
-                    # as the primary's (measured: nvs15 under ``nlp_bb=True,
-                    # deterministic=True`` -- NLP-BB returned ``time_limit`` with one
-                    # node, this branch certified in 38, and the route said
-                    # ``nlp-bb``).
-                    # ``_fb`` is an ``LpSpatialResult`` (status, objective, bound,
-                    # gap, x, node_count) with no route of its own, so the engine is
-                    # named here; reading ``_fb.algorithm_route`` raised and the
-                    # ``except`` below reported a "failed" fallback after the primal
-                    # had already been adopted.
-                    result.algorithm_route = (
-                        f"{result.algorithm_route or 'unknown'} [#844 no-incumbent "
-                        "fallback: lp-spatial-bb]"
-                    )
-                    result.solver_stats = {
-                        **(result.solver_stats or {}),
-                        "fallback/lp_spatial_primal": 1.0,
-                    }
-            except Exception as _fb_exc:
-                # Never break a solve -- but never swallow silently either. A bare
-                # ``except`` here previously turned a hard TypeError into an invisible
-                # no-op and cost several wrong conclusions.
-                _warnings.warn(
-                    f"#844 LP-spatial fallback failed, keeping the default-path "
-                    f"result: {type(_fb_exc).__name__}: {_fb_exc}",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            finally:
-                # The fallback's time is part of this solve. ``wall_time`` was the
-                # primary's alone, so a solve that ran 7.4 s reported 0.3 s.
-                # Python-driven engine, so its time goes to ``python_time`` and the
-                # rust/python partition of ``wall_time`` still holds.
-                _fb_elapsed = _time.perf_counter() - _t_fb0
-                result.wall_time += _fb_elapsed
-                result.python_time += _fb_elapsed
-
-        # --- Adopt a DECLINED convex-kernel attempt's INCUMBENT (#1440) ------- #
-        # Same waste, the other half of it. #1422 bought back the dual bound a
-        # declined attempt proved and dropped; a declined attempt also discards any
-        # FEASIBLE POINT it found. Both come out of the budget the attempt already
-        # spent, so neither changes the allocation #1440 is about -- and the
-        # allocation is not fixable directly: the two obvious repairs (a fractional
-        # cap, abandon-on-no-incumbent) were built and falsified under #911 and
-        # #1422 respectively. Recovering what the spend already produced is what is
-        # left, and it is free.
-        #
-        # Measured on ``clay0303hfsg`` (kernel-eligible, declines at any budget below
-        # ~16 s): at a 12 s limit the attempt holds a point with objective 47287.5613
-        # against a reference optimum of 26669.10957 -- valid, not a false primal
-        # -- while proving a bound of 23239.60-25496.44. Today that solve returns an
-        # incumbent of NONE with the kernel on; with the kernel off it returns an
-        # incumbent but a bound of -0.0, a 100% gap. Adopting both halves reports a
-        # ~50% gap where neither configuration reported anything usable.
-        #
-        # Soundness -- this is a STRONGER argument than the bound's, not a weaker
-        # one. A dual bound can only be inferred; an incumbent is CHECKABLE, and this
-        # one is checked twice against the PRISTINE model before it can be reported:
-        # once by #779's ``_incumbent_is_feasible`` (the full row-map verifier) at the
-        # publication site in ``_convex_kernel``, and again by the #772 false-primal
-        # screen below, which runs on whatever ``result.x`` holds by then and so
-        # covers the adopted point with no change of its own. A point alone is
-        # never a certificate: ``gap_certified`` is not set here, and the status is not
-        # upgraded (only ``_certify_adopted_point`` does that, against a proved bound
-        # the point meets, #2896) -- a recovered incumbent turns "time limit, nothing found"
-        # into "time limit, here is a feasible point", which is exactly what it is.
         _declared_snap = (
             None
             if _verify_snap is None or _verify_snap_vars is None
             else (_verify_snap[0], _verify_snap_vars, _verify_snap_logic)
         )
-        if _ck_declined_incumbent is not None:
-            _ci_obj, _ci_x = _ck_declined_incumbent
+        # What the crate held when it left the model open: its checked point here, its
+        # bound after the early seed below.
+        if _crate_open is not None and _crate_open.objective is not None and _crate_open.x:
             _adopt_verified_incumbent(
                 self,
                 result,
-                float(_ci_obj),
-                dict(_ci_x),
+                float(_crate_open.objective),
+                dict(_crate_open.x),
                 abs_gap_tolerance,
-                what="convex kernel: DISCARDING the declined attempt's verified incumbent",
-                issue="#1440",
-                adopted_log="convex kernel: adopted the declined attempt's verified incumbent",
+                what="Rust crate: DISCARDING its verified point",
+                issue="#2610",
+                adopted_log="Rust crate: adopted its verified point",
                 declared=_declared_snap,
             )
-
-        # What the crate held when it stopped without an answer: its checked point here,
-        # its bound with the declined kernel's below.
-        if _crate_open is not None:
-            if _crate_open.objective is not None and _crate_open.x:
-                _adopt_verified_incumbent(
-                    self,
-                    result,
-                    float(_crate_open.objective),
-                    dict(_crate_open.x),
-                    abs_gap_tolerance,
-                    what="Rust crate: DISCARDING its verified point",
-                    issue="#2610",
-                    adopted_log="Rust crate: adopted its verified point",
-                    declared=_declared_snap,
-                )
-            if _crate_open.bound is not None:
-                _cs = objective_sense_sign(self)
-                if _ck_declined_bound is None or _cs * _crate_open.bound > _cs * _ck_declined_bound:
-                    _ck_declined_bound = float(_crate_open.bound)
 
         # --- Adopt the early primal seed over no incumbent or a worse one (#2471) #
         # The cheap pre-setup pass (``discopt._early_primal``) found a point that
         # ``verify_point`` accepted on the declared model, and the route reported no
         # incumbent, a worse one, or a certified one the seed improves within its
         # gap: typically it spent the limit in setup before any search ran (#2469).
-        # Same adoption rules as the #1440 point above: never over an ``infeasible``
+        # #1440's adoption rules: never over an ``infeasible``
         # proof or a proved bound it crosses (a certified result only within its
         # gap, #2490); the status is not upgraded; the #772 screen and the #1561 withhold below then
         # run on it like on any incumbent. Also when the route's incumbent is WORSE
@@ -14908,121 +14106,53 @@ class Model:
                         _ep_mod.KEY, accepted=True, improved=True, obj=_ep_internal
                     )
 
-        # --- The automatic GP route's uncertified point (section 173) --------- #
-        # The GP fast path found it, could not certify it, and left the budget to
-        # the other routes; it is judged here on the declared model, like the early
-        # seed above, and installed only if it improves on the route's result.
-        if _gp_fallback and isinstance(result, SolveResult):
-            _gp_obj, _gp_x = _gp_fallback[0]
-            _gp_by_name = {getattr(k, "name", k): v for k, v in _gp_x.items()}
-            if all(v.name in _gp_by_name for v in self._variables):
-                from discopt.validation.feasibility import verify_point as _gp_verify
-
-                _gp_flat = np.concatenate(
-                    [
-                        np.ravel(np.asarray(_gp_by_name[v.name], dtype=np.float64))
-                        for v in self._variables
-                    ]
-                )
-                if _gp_verify(self, _gp_flat).ok:
-                    _adopt_verified_incumbent(
-                        self,
-                        result,
-                        _gp_obj,
-                        {v.name: np.asarray(_gp_by_name[v.name]) for v in self._variables},
-                        abs_gap_tolerance,
-                        what="GP fast path: DISCARDING its verified point",
-                        issue="#2589",
-                        adopted_log="GP fast path: adopted its verified point",
-                        declared=_declared_snap,
-                    )
-
-        # --- Adopt a DECLINED convex-kernel attempt's dual bound (#1422) ------ #
-        # The attempt above took ``min(time_limit, DISCOPT_CONVEX_KERNEL_BUDGET)`` --
-        # the caller's WHOLE budget for any ``time_limit <= 120`` -- so on a model it
-        # declines, everything below it ran with ~0 s left and typically reports no
-        # bound at all. The kernel had nonetheless PROVED one and dropped it on the
-        # floor: on ``ball_mk2_30`` (this issue's instance) its tree proves -28.8789
-        # while the solve returns ``bound=None``. Measured over the 39 kernel-eligible
-        # instances of the MINLPLib snapshot at an 8 s budget, 82% of all kernel wall
-        # (152.0 s of 185.4 s) goes to models it declines, and 15 of those 20 carry a
-        # finite discarded bound.
-        #
-        # This buys the bound back at zero cost to the attempt, which is why it is
-        # viable where the two ALLOCATION fixes are not: a fractional cap was built
-        # and rejected under #911, and abandon-on-no-incumbent was falsified for this
-        # issue -- the kernel finds its first incumbent essentially AT convergence
-        # (16 of 19 certifiers past 50% of their own wall, 10 past 97%), so
-        # "no incumbent yet" predicts nothing and cutting on it costs certifications
-        # at exactly the tight budgets where the waste hurts. This does not fix the
-        # allocation; it stops the allocation being paid for nothing.
-        #
-        # Runs after the #844 merge so the two bound merges compose -- whichever of
-        # the three routes proved the tightest bound is the one reported.
-        #
-        # Soundness: a declined attempt has no verified incumbent, so #779's
-        # cross-check is unavailable here. The evidence that stands in for it is in
-        # ``keep_declined_bound_enabled`` (12 oracle-backed comparisons against
-        # ``minlplib.solu``, 0 bounds above their reference optimum), and only the two
-        # outcomes whose ``bound`` is a genuine minimum over OPEN nodes are published
-        # at all. Two guards ship regardless. Above all, this bound is NEVER used to
-        # prune: it lands on an already-finished result, so even if it were wrong it
-        # could not cut an optimum out of any search.
-        if _ck_declined_bound is not None:
-            # ``_s * bound`` is a LOWER bound in minimization space for either sense,
-            # so one comparison covers both (``objective_sense_sign`` is -1.0 for a
-            # MAXIMIZE model, whose ``bound`` is an upper bound). This is the #860
-            # lesson from the merge above: an unconditional ``max`` stays SOUND on a
-            # maximize model but keeps the LOOSER of the two bounds.
+        # --- The open crate answer's dual bound ------------------------------------ #
+        # The crate proved it over its own search; the routes after it ran on the rest of
+        # the budget. Never used to prune: it lands on a finished result. Guard 1: if it
+        # crosses an incumbent this solve found, one of the two is unsound and nothing
+        # here can tell which, so the result is left as it is and the conflict reported.
+        # Guard 2: adopted only when strictly tighter than what the routes proved.
+        if (
+            _crate_open is not None
+            and _crate_open.bound is not None
+            and isinstance(result, SolveResult)
+            and result.status != "error"
+        ):
             from discopt.solvers._gap import (
                 bound_inversion_tolerance as _bound_inversion_tolerance,
             )
             from discopt.solvers._gap import reported_gap as _reported_gap
 
+            _cb = float(_crate_open.bound)
             _s = objective_sense_sign(self)
-            _cand = _s * float(_ck_declined_bound)
+            _cand = _s * _cb
             _obj = result.objective
             _cur = result.bound
             _inv_tol = _bound_inversion_tolerance(
                 _cand, _s * float(_obj) if _obj is not None else _cand
             )
             if _obj is not None and _cand - _s * float(_obj) > _inv_tol:
-                # Guard 1 -- the bound crosses an incumbent this solve actually
-                # found. One of the two is unsound and nothing here can tell which,
-                # so report neither: leave the default path's result untouched and
-                # say so loudly rather than ship a broken certificate (§3).
-                _logging.getLogger("discopt.solver").error(
-                    "convex kernel or Rust crate: DISCARDING its dual bound %.12g — it "
-                    "crosses the incumbent %.12g this solve found, so one of the two is "
-                    "unsound. Keeping the default path's result unchanged (#1422). Please "
-                    "open a new issue with the model at " + _REPORT_ISSUES_AT + ".",
-                    float(_ck_declined_bound),
+                import logging as _crate_log
+
+                _crate_log.getLogger("discopt.solver").error(
+                    "Rust crate: DISCARDING its dual bound %.12g — it crosses the "
+                    "incumbent %.12g this solve found, so one of the two is unsound. "
+                    "Keeping the other routes' result unchanged. Please open a new issue "
+                    "with the model at " + _REPORT_ISSUES_AT + ".",
+                    _cb,
                     float(_obj),
                 )
             elif _cur is None or _cand > _s * float(_cur):
-                # Guard 2 -- adopt only when it is strictly TIGHTER than whatever the
-                # routes above proved (and whenever they proved nothing).
-                #
-                # ``_set_bound``, not ``result.bound = ...``: the (bound, bound_valid,
-                # bound_source) triple moves together (#1244), and a bound installed
-                # beside a stale ``bound_valid=False`` is discarded by every consumer
-                # that checks the flag -- i.e. silently buys back nothing.
-                # ``bnb_tree``: the convex kernel is a native branch-and-bound tree
-                # and this is its frontier bound, the same standard the other B&B
-                # routes report under that provenance.
-                result._set_bound(float(_ck_declined_bound), valid=True, source="bnb_tree")
+                result._set_bound(_cb, valid=True, source="bnb_tree")
                 if _obj is not None:
-                    # #1585: the one SolveResult.gap formula (symmetric in the
-                    # pair, so the reported-sense values go in directly).
                     result.gap = _reported_gap(
                         float(_obj),
-                        float(_ck_declined_bound),
+                        _cb,
                         abs_tol=_post_solve_abs_gap_tol(result, abs_gap_tolerance),
                     )
 
         # --- #2469: the heuristics-first point and the early trivial point --------
-        # After the #844 fallback and the #1440 adoption, so neither is skipped
-        # because of them, and before the #772 screen and the #1561 backstop, which
+        # Before the #772 screen and the #1561 backstop, which
         # judge them like any other incumbent. An error result is left alone.
         # Both go through #1440's ``_adopt_verified_incumbent``, as #2471's seed does:
         # a point is installed only when it improves on the route's incumbent, and is
@@ -15231,7 +14361,7 @@ class Model:
                 for _aux_name in _lift_aux_names - _declared_names:
                     result.x.pop(_aux_name, None)
             # These guards are part of the solve, so their time is billed to it the
-            # way the #1422 and #844 phases above are. On a linear model they build
+            # way the #1422 phase above is. On a linear model they build
             # the affine evaluator for the first time (the route did not need it):
             # 2.0 s, unreported, on a 125k-column stochastic facility-location MILP
             # on the Rust MILP engine. Python-driven, so it is ``python_time``.

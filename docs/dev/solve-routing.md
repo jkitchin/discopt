@@ -8,7 +8,7 @@ default engine is chosen" in `docs/global_optimization.md`.
 Four layers:
 1. **The Rust solver**: asked first, and for most models the whole story.
 2. **Trunk**: entry → selectors → reformulations → classification → per-class dispatch.
-3. **Subtree A**: the spatial Branch-and-Bound engines: the native kernel, then the tree in Python.
+3. **Subtree A**: the spatial Branch-and-Bound tree in Python.
 4. **Subtree B**: `_solve_nlp_bb` (nonlinear Branch-and-Bound).
 
 A recurring **soundness invariant** runs through all of it: every *fast* path
@@ -23,43 +23,53 @@ result degrades to `feasible`/`time_limit` with `gap_certified=False`.
 ## 0. The Rust solver, class by class (`Model.solve` in `modeling/core.py`)
 
 `Model.solve` offers the model to `crates/discopt-solver` (`_solve_by_crate` in
-`solver.py`) before the convex kernel, before every pre-solve phase and before
-`solve_model`. `_CRATE_CLASSES` lists the classes in the order they are asked:
+`solver.py`) before every pre-solve phase and before `solve_model`. `solve_model` asks it
+too, for its direct callers, unless `Model.solve` already did for the same model
+(`_CRATE_ASKED`). A model it leaves open goes on to the
+Python routes it does not replace yet (`_crate_left_open`, below). There are no per-class
+switches. `_crate_class_of` picks the classes to ask, in this order:
 
-| Class | Models | Switch (`=0` turns it off) | `algorithm_route` |
-|---|---|---|---|
-| `lp` | LP | `DISCOPT_LP_CRATE` | `rust-lp: discopt-solver, simplex to a vertex` |
-| `linear` | MILP | `DISCOPT_LINEAR_CRATE` | `rust-linear: discopt-solver MILP engine` |
-| `convex` | with integers, proved convex | `DISCOPT_CONVEX_CRATE` | `rust-convex: discopt-solver LP/NLP branch and bound` |
-| `continuous` | continuous, proved convex | `DISCOPT_CONTINUOUS_CRATE` | `rust-convex: discopt-solver, one local solve proved by its multipliers` |
-| `geometric` | continuous geometric programs | `DISCOPT_GEOMETRIC_CRATE` | `rust-geometric: discopt-solver, in the logarithms of the variables` |
-| `logic` | indicators, either-or, SOS, formulas, complementarity | `DISCOPT_LOGIC_CRATE` | `rust-logic: discopt-solver, on the rows the logic stands for` |
-| `spatial` | any other nonlinear model | `DISCOPT_SPATIAL_CRATE` | `rust-spatial: discopt-solver` |
+- `lp` (LP): `rust-lp: discopt-solver, simplex to a vertex`
+- `linear` (MILP): `rust-linear: discopt-solver MILP engine`
+- `convex` (with integers, proved convex): `rust-convex: discopt-solver LP/NLP branch and bound`
+- `continuous` (continuous, proved convex): `rust-convex: discopt-solver, one local solve proved by its multipliers`
+- `geometric` (continuous geometric programs): `rust-geometric: discopt-solver, in the logarithms of the variables`
+- `logic` (indicators, either-or, SOS, formulas, complementarity): `rust-logic: discopt-solver, on the rows the logic stands for`
+- `spatial` (any other nonlinear model): `rust-spatial: discopt-solver`
 
 One step goes before all of them: the Shor relaxation of an all-quadratic nonconvex continuous model
 (`solve_by_relaxation` in `_lagrangian_certificate.py`, `DISCOPT_SHOR_CERTIFICATE`, default on), with the
 route `lagrangian-convex: ...` where it settles the model.
 
-A class steps aside (`_crate_declines`) when
+The crate steps aside (`_crate_declines`, `_crate_class_of`) when
 
-- an option outside `_CRATE_HONOURS` (`time_limit`, `gap_tolerance`, `abs_gap_tolerance`,
-  `max_nodes`, `initial_point`, `warm_start`, `debug`, `threads`) differs from its default: it belongs to
-  one of the engines below. That includes `solver=`, `deterministic` and a tuning. The
-  classes with a tree (`_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`) take the four
-  callbacks, but two of them go to a route of their own on a MILP, on the same engine:
-  `lazy_constraints` alone to `_solve_milp_lazy_native`, which repairs the points it breaks, and a
-  `cut_callback` alone that has a `native_milp_spec` (the ReLU separator, #2157) to
-  `_solve_milp_simplex(relu_cuts=...)`, which needs no Python at a node. A
-  `gdp_method` of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
-  `logic` class and changes nothing for a model without declared logic; any other names an engine below;
-- a `DISCOPT_*` variable of the engine that it stands in for is set, whatever its value (the
-  `yields_to` prefixes of the class);
-- the model has something with no Rust form: a `dm.custom` or `dm.external` body, a
-  complementarity pair lowered natively (`solve_mpec(method="native")`, for the tree in Python), a
-  model lowered with `gdp_method="simplex"`; or it is continuous and has declared blocks (`set_block`).
+- an option outside `_CRATE_HONOURS` differs from its default. The crate honours
+  `time_limit`, `gap_tolerance`, `abs_gap_tolerance`, `max_nodes`, `initial_point`,
+  `warm_start`, `debug`, `threads`, `deterministic` (the crate's own option of that name:
+  every share of the time becomes a count, and every tree is serial), `sensitivity`, and the
+  four callbacks `node_callback`, `incumbent_callback`, `lazy_constraints` and `cut_callback`
+  (for the classes with a tree, `_CRATE_TREES`: `linear`, `convex`, `logic`, `spatial`). Two of
+  them go to a route of their own on a MILP, on the same engine: `lazy_constraints` alone
+  (without `incumbent_callback` or `cut_callback`) to `_solve_milp_lazy_native`, which repairs
+  the points it breaks, and a `cut_callback` alone that has a `native_milp_spec` (the ReLU
+  separator, #2157) to `_solve_milp_simplex(relu_cuts=...)`, which needs no Python at a node.
+  `trust_cuts` judges the finished result, whichever route ran (`_cut_trust`). A `gdp_method`
+  of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
+  `logic` class and changes nothing for a model without declared logic. Any other option
+  (`solver=`, `nlp_bb`, `decomposition`, any other `gdp_method`, `highs_options`,
+  `milp_backend`, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route;
+- a `SolverTuning` of the caller is in scope;
+- the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity
+  pair kept native, or a node with no Rust form (`dm.custom`, `dm.external`). A model with a
+  constant objective is not offered to `spatial`, and a continuous model with declared
+  blocks is not offered to `continuous`.
 
-`threads` above 1 is the number of the crate's MILP engine. 1 is the default of `Model.solve` and asks for
-nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU up to four. A spatial search is serial.
+`threads` above 1 is the number of the crate's MILP engine. 1 is the default of
+`Model.solve` and asks for nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU
+up to four. A spatial search is serial.
+
+A test of the Python spatial tree forces it with the `python_routes` fixture
+(`python/tests/conftest.py`), which makes `_crate_declines` refuse every call.
 
 `node_callback` is a listener of the search, like the debugger (`discopt_core::debug`, `src/nodes.rs` of the
 crate), so the crate does the same with it as without. The crate often searches another form of the
@@ -139,6 +149,11 @@ A spatial search that has both is not followed by a second one of the same kind.
 `solver="rust"` (`_solve_rust`, called from `solve_model`) runs the same crate on the whole model with no engine
 behind it; its route begins with `rust: discopt-solver`.
 
+The automatic Python routes that duplicated the crate were deleted on 2026-12-27: the
+search after a crate's open result, the convex kernel in `Model.solve`, the LP-spatial
+fallback, the convex-MINLP auto-route, the automatic NLP-BB pick for a convex MINLP, the
+convex-NLP fast path and the Python entry to the native spatial kernel.
+
 What follows is for the models and options that the crate does not take.
 
 ---
@@ -151,10 +166,6 @@ Model.solve(...)                                          [modeling/core.py]
   ├─ stream=True ──► NotImplementedError: no backend yields SolveUpdate
   │
   ├─ §0: the Rust solver ──► answer, or go on
-  │
-  ├─ CONVEX KERNEL (solver=None, no lazy/incumbent callback, big-M): try_convex_solve
-  │     defers to the convex-MINLP auto-route below when that one would take the model
-  │     (_convex_route_preempts_kernel)
   │
   ├─ cheap root point pass, declared-box FBBT
   ▼
@@ -178,14 +189,7 @@ solve_model(...)                                          [solver.py]
   │     solver="gp-minlp"  ──► GP-MINLP detect → y-space node relaxations + integer B&B
   │     solver="sgo"       ──► signomial global optimizer
   │     solver="direct" / "surrogate" ──► derivative-free search, no certificate
-  │     solver="bb"        ──► force B&B (skip the crate and the GP / convex auto-routes)
-  │     solver=None        ──► CONVEX-MINLP AUTO-ROUTE (#1059; DISCOPT_CONVEX_MINLP_ROUTE, default ON,
-  │                             opt-out =0): class ∈ {MIQP, MIQCP, MIQCQP, MINLP} AND certified
-  │                             convex at the root AND no option the MIP-NLP family ignores
-  │                             (nlp_bb, node_callback, ...) ──► solver="mip-nlp",
-  │                             mip_nlp_method="lp_nlp_bb" (in-house simplex master;
-  │                             DISCOPT_CONVEX_ROUTE_OA_MASTER=highs and
-  │                             DISCOPT_CONVEX_ROUTE_METHOD=oa are opt-ins); else fall through
+  │     solver="bb"        ──► force B&B (skip the crate)
   │
   ├─ GDP INTERCEPT (model has disjunctions / logic)          [two-axis contract → §4]
   │     gdp_method="oa"    ──► deprecated: warns, and reformulates as big-m
@@ -230,38 +234,28 @@ classify_problem(model)                                   [_relax/problem_classi
   │                                   nlp_bb=True + cut_callback raises.
   │
   ├─ MIQP  convexity check (eigenvalue):
-  │          convex    ──► normally never reached: the convex-MINLP auto-route above already
-  │                         sent it to mip-nlp/lp_nlp_bb. Reached only when that route refused
-  │                         (opt-out =0, or a caller option it ignores) ──► _solve_miqp_bb
+  │          convex, no callback ──► _solve_miqp_bb
   │                         (self-hosted B&B, POUNCE node QPs; #359)
   │          nonconvex ──► fall through (→ Subtree A)   (a convex MIQP solver would false-certify)
   │
   └─ NLP / MINLP cascade:                          (ipm/sparse_ipm nlp_solver → POUNCE here)
-        ├─ CONVEX NLP fast path (pure_continuous & convex): _solve_continuous
-        │     optimal ──► return
-        │     not-certified → nonsmooth(abs/min/max) ──► Subtree A (exact piecewise)
-        │                     clearable denominator   ──► clear + Subtree A
-        │                     else                    ──► return unconverged
         ├─ skip_convex_check on a continuous model ──► _solve_continuous: one LOCAL solve
         │     (route "local-nlp", no bound)
-        ├─ CONVEX MINLP (nlp_bb=None & convex & no lazy/incumbent/cut callback) ──► Subtree B
-        │     (_solve_nlp_bb). As for convex MIQP, only reached when the auto-route above refused.
         ├─ nlp_bb=True with integers ──► Subtree B (heuristic, no bound, if nonconvex)
-        └─ NONCONVEX NLP / MINLP, forced-spatial QP·MIQP   ──► Subtree A
+        └─ every other NLP / MINLP, convex or not, forced-spatial QP·MIQP ──► Subtree A
 ```
 
 | Decision | Criterion | Options |
 |---|---|---|
-| Rust solver | class switches, options, variables, coverage | the seven classes of §0, or go on |
+| Rust solver | options, tuning, coverage | the seven classes of §0 (final), or step aside |
 | solver selector | explicit `solver=` | rust / scip / gurobi / mip-nlp / amp / gp / gp-minlp / sgo / direct / surrogate / bb / pounce |
 | GDP intercept | disjunctions + `gdp_method` | native loops / big-m / hull / mbigm / … |
 | reformulations | structural detectors | factorable clear/lift; integer-bilinear→MILP (only if *pure*) |
 | classify_problem | obj degree × row degrees × has-int | LP … MIQCQP / NLP / MINLP |
 | QP·MIQP convexity | eigenvalue test | convex→fast solver; indefinite→spatial (avoids false-optimal) |
 | LP / MILP engine | `milp_backend=` keyword (`highs`/`native`, wins), else `DISCOPT_LP_MILP_BACKEND` / `DISCOPT_LP_BACKEND`, else `DISCOPT_LP_ENGINE` (`auto`, `highs`, `rust`) | in-house Rust engine; HiGHS as the fallback of `auto` or on request |
-| NLP·MINLP convexity | eigenvalue, memoized | convex→single-NLP or NLP-BB; nonconvex→spatial |
-| convex-MINLP auto-route | `solver=None`, class MIQP/MIQCP/MIQCQP/MINLP, root-certified convex, `DISCOPT_CONVEX_MINLP_ROUTE` (default on) | mip-nlp/lp_nlp_bb (simplex master); refused → NLP-BB / MIQP-BB below |
-| `nlp_bb` | None(auto) / True / False | auto: convex MINLP → auto-route, NLP-BB only if that refuses; True forces NLP-BB (and blocks the auto-route); False forces spatial |
+| NLP·MINLP convexity | eigenvalue, memoized | tightens the spatial tree (no OBBT, no alphaBB on a convex model) |
+| `nlp_bb` | None / True / False | None: the crate, else spatial; True forces NLP-BB; False forces spatial |
 
 ---
 
@@ -270,11 +264,9 @@ classify_problem(model)                                   [_relax/problem_classi
 Reached for nonconvex NLP/MINLP, indefinite QP/MIQP, `nlp_bb=False` and forced-spatial models.
 The sound engine behind the Rust solver: each node is bounded by a **valid outer relaxation**.
 
-`_try_native_spatial_kernel` is asked first (route `native-spatial`; `DISCOPT_NATIVE_SPATIAL_KERNEL=0`
-opts out): one tree in Rust, with the McCormick LPs on the in-house simplex. It takes no callback, start
-point, debugger or tuning and no RLT or strategy option, so `_native_kernel_bypass_reasons` sends a
-solve with one of those to the tree in Python (route `spatial-bb`). A model with an operator that the
-kernel does not cover goes there too. The rest of this section is that tree.
+This is the tree in Python (route `spatial-bb`). It runs when the crate stepped aside (§0);
+the Rust spatial tree that used to be asked first from here (`_try_native_spatial_kernel`) is now
+reached only through the crate.
 
 ### Root setup (one-time)
 ```
@@ -340,7 +332,7 @@ TERMINATION: tree finished | gap converged | deadline | node cap
 
 ## 3. Subtree B — `_solve_nlp_bb` (nonlinear Branch-and-Bound)
 
-Reached for `nlp_bb=True` on a model with integers, and for a convex MINLP under `nlp_bb=None` only when the convex-MINLP auto-route to mip-nlp/lp_nlp_bb refused it (§1). Each node solves the original
+Reached for `nlp_bb=True` on a model with integers (§1). Each node solves the original
 **NLP with discrete vars bound-fixed** instead of a McCormick relaxation. For a
 *convex* MINLP the converged node NLP objective is a valid lower bound (certifies
 gap); for nonconvex it runs in heuristic mode (`gap_certified=False`).

@@ -20,6 +20,10 @@ RELU_M100 = Path(__file__).parent / "data" / "issue_2897" / "relu_M100.mps"
 RELU_M100_OPT = 0.6386403505981559
 WITHDRAWN = "milp/certificate_withdrawn_unscalable_entry"
 
+#: The gate and the probe are the Python-driven native MILP's (the Rust solver answers a
+#: default solve; it certifies the same optima here, measured on the branch).
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 
 @pytest.fixture(autouse=True)
 def _rust_engine(monkeypatch):

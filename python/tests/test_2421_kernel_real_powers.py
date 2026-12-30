@@ -117,19 +117,6 @@ def test_producer_admits_real_power(build, p):
         assert p in spec["term_pexp"][spec["term_kind"] == 4].tolist()
 
 
-@pytest.mark.parametrize("build,p", CASES)
-def test_kernel_solve_matches_python_tree(build, p, monkeypatch):
-    r_k = build().solve(time_limit=60)
-    assert r_k.algorithm_route.startswith("native-spatial")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
-    r_p = build().solve(time_limit=60)
-    assert not r_p.algorithm_route.startswith("native-spatial")
-    assert r_k.status == r_p.status == "optimal"
-    assert r_k.objective == pytest.approx(r_p.objective, abs=1e-5, rel=1e-6)
-    # The kernel's bound is valid against the Python tree's certified optimum.
-    assert r_k.bound <= r_p.objective + 1e-6 * max(1.0, abs(r_p.objective))
-
-
 def test_pole_in_box_still_declines(monkeypatch):
     """A negative power whose base straddles 0 has a pole in the box: no envelope.
 
@@ -142,21 +129,6 @@ def test_pole_in_box_still_declines(monkeypatch):
     y = m.continuous("y", lb=0.0, ub=3.0)
     m.minimize(x * y + (x + 2) ** -1 + (x - 0.5) ** -2)
     assert build_spatial_kernel_spec(m, bounds=_box(m)) is None
-
-
-def test_abs_is_a_kernel_term():
-    m = _abs_kink()
-    spec = build_spatial_kernel_spec(m, bounds=_box(m))
-    assert spec is not None
-    assert spec["term_kind"].tolist().count(5) == 1
-    # The kernel solve uses a model whose optimum is off the kink: at the kink
-    # (``_abs_kink``, optimum 0 at x = 1) the secant closes only by bisecting toward
-    # x = 1, 559 nodes and 16 s, over the fast lane's budget.
-    r = _abs_smooth().solve(time_limit=60)
-    assert r.algorithm_route.startswith("native-spatial")
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(0.4375, abs=1e-6)
-    assert r.bound <= 0.4375 + 1e-9
 
 
 @pytest.mark.parametrize("build", [b for b, _ in CASES] + [_abs_kink])
@@ -174,111 +146,6 @@ def _ex1221():
     from discopt.modeling.core import from_nl
 
     return from_nl(str(Path(__file__).parent / "data" / "minlplib_nl" / "ex1221.nl"))
-
-
-def test_integer_model_without_seed_kernel_finds_incumbent_keeps_the_kernel(monkeypatch):
-    """batch_nc: the seed found no point, but the kernel finds its own incumbent and
-    certifies (3 s; the Python tree has none in 30 s). The unseeded trial keeps a
-    kernel result that has an incumbent. Simulated on ex1221 by making the seed fail."""
-    import discopt.solver as S
-
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
-    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
-    # So would the early primal pass (#2471), which seeds the kernel before setup.
-    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
-    before = dict(S.KERNEL_SEED_GATE_STATS)
-    r = _ex1221().solve(time_limit=60)
-    assert S.KERNEL_SEED_GATE_STATS["trial"] == before.get("trial", 0) + 1
-    assert S.KERNEL_SEED_GATE_STATS["trial_kept"] == before.get("trial_kept", 0) + 1
-    assert r.algorithm_route.startswith("native-spatial")
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
-
-
-def test_integer_model_without_seed_or_kernel_incumbent_goes_to_python_tree(monkeypatch):
-    """casctanks: no seed, and the kernel ends with no incumbent. The capped trial's
-    result is discarded and the Python tree runs. Simulated on ex1221 by making the
-    seed fail and stripping the kernel's incumbent; the trial gets at most half of
-    the remaining budget."""
-    import discopt.solver as S
-    from discopt import _rust
-
-    orig = _rust.solve_spatial_tree_py
-    grants: list[float] = []
-
-    def no_incumbent(**kw):
-        res = orig(**kw)
-        if kw.get("max_nodes", 0) > 1:
-            grants.append(float(kw["time_limit_s"]))
-            assert "bound_time_extension_s" not in kw
-            assert "incumbent_time_extension_s" not in kw
-            res.update(status="time_limit", incumbent=None, incumbent_x=[])
-        return res
-
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
-    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
-    # So would the early primal pass (#2471), which seeds the kernel before setup.
-    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", no_incumbent)
-    before = S.KERNEL_SEED_GATE_STATS["declined"]
-    r = _ex1221().solve(time_limit=60)
-    assert S.KERNEL_SEED_GATE_STATS["declined"] == before + 1
-    assert len(grants) == 1 and grants[0] <= 30.0
-    assert not r.algorithm_route.startswith("native-spatial")
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
-
-
-def test_capped_trial_ending_uncertified_hands_its_incumbent_to_the_python_tree(
-    monkeypatch,
-):
-    """#2421 review, defect 2: a capped unseeded trial that stops on its time cap
-    holding an incumbent but no certificate used to END the solve at half the budget.
-    Its incumbent now warm-starts the Python tree, which gets the other half. Simulated
-    on ex1221: the seed fails and the kernel's exit is rewritten to an uncertified
-    ``time_limit`` (bound loosened, incumbent kept). Before the fix this returned the
-    kernel's ``time_limit`` result."""
-    import discopt.solver as S
-    from discopt import _rust
-
-    orig = _rust.solve_spatial_tree_py
-    trial_x: list = []
-
-    def uncertified(**kw):
-        res = orig(**kw)
-        if kw.get("max_nodes", 0) > 1 and res.get("incumbent") is not None:
-            trial_x.append(list(res["incumbent_x"]))
-            res.update(status="time_limit", bound=float(res["bound"]) - 10.0)
-        return res
-
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
-    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
-    # So would the early primal pass (#2471), which seeds the kernel before setup.
-    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
-    monkeypatch.setattr(_rust, "solve_spatial_tree_py", uncertified)
-    before = dict(S.KERNEL_SEED_GATE_STATS)
-    r = _ex1221().solve(time_limit=60)
-    assert trial_x, "the kernel trial found no incumbent; the test proves nothing"
-    assert S.KERNEL_SEED_GATE_STATS["trial_handed_on"] == before.get("trial_handed_on", 0) + 1
-    assert not r.algorithm_route.startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(7.66718007, rel=1e-6)
-
-
-def test_continuous_model_without_seed_keeps_the_kernel(monkeypatch):
-    import discopt.solver as S
-
-    monkeypatch.setattr(S, "_native_kernel_seed", lambda *a, **k: (None, None))
-    # The probe hook would supply the seed the stub withholds; this is the no-seed path.
-    monkeypatch.setenv("DISCOPT_KERNEL_PROBE_HOOK", "0")
-    # So would the early primal pass (#2471), which seeds the kernel before setup.
-    monkeypatch.setenv("DISCOPT_HEUR_EARLY_PRIMAL", "off")
-    r = _frac_half().solve(time_limit=60)
-    assert r.algorithm_route.startswith("native-spatial")
-    assert r.status == "optimal"
 
 
 def test_default_is_on(monkeypatch):

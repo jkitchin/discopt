@@ -65,7 +65,7 @@ def test_needs_a_time_limit():
 
 
 @pytest.mark.parametrize("on", [False, True])
-def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch):
+def test_solve_runs_it_only_when_on_and_the_phase_found_nothing(on, monkeypatch, python_routes):
     """``Model.solve`` calls ``lp_dive`` only under ``DISCOPT_HEUR_LP_DIVE=on`` and
     only when the heuristics-first phase returned no point."""
     import discopt.solver as S

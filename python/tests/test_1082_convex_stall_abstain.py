@@ -141,7 +141,6 @@ def _assert_sound(result):
 #: used to return uncertified and fall back to convex branch and bound. The
 #: abstention lives on that branch-and-bound path, which the route's fallback
 #: and every route-declined convex model still take, so the canary pins it.
-ROUTE_ENV = "DISCOPT_CONVEX_MINLP_ROUTE"
 
 #: #2495 (#2487): tls2's nonlinear terms are products of binary-valued columns, so
 #: with the route off the model is now solved as its exact pure MILP (#187) on
@@ -153,7 +152,6 @@ EXACT_MILP_ENV = "DISCOPT_BINARY_QUADRATIC_MILP"
 
 def _solve_with_stall(monkeypatch, arm, k, corners):
     monkeypatch.setenv(ABSTAIN_ENV, arm)
-    monkeypatch.setenv(ROUTE_ENV, "0")
     monkeypatch.setenv(EXACT_MILP_ENV, "0")
     stall = _InjectedStall(monkeypatch, k=k, corners=corners)
     _, result = _solve_tls2()

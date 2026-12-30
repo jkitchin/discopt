@@ -21,6 +21,10 @@ NL = os.path.join(os.path.dirname(__file__), "data", "minlplib_nl", "ex14_1_7.nl
 
 _BAND = """
 import discopt.modeling as dm
+import discopt.solver as S
+# The Python MILP route, which reads DISCOPT_MILP_TOL_ROBUST_ABS (the python_routes fixture,
+# in the child process).
+S._crate_declines = lambda options: "a test of the Python routes"
 def solve(t, half):
     # leaf0: x <= t - half; leaf1: x >= t + half; and x == t.
     m = dm.Model("band")

@@ -51,7 +51,6 @@ def _force_nlp_bb(monkeypatch):
     reads exactly like a passing one (CLAUDE.md Sec.6). Every test here pins the
     route, and asserts it was reached.
     """
-    monkeypatch.setenv("DISCOPT_CONVEX_KERNEL", "0")
 
 
 def _convex_minlp_for_nlpbb() -> dm.Model:

@@ -90,7 +90,6 @@ def test_score_terms_are_the_models_own_products():
 
 
 def _solve(monkeypatch, arm: str, max_nodes: int):
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")  # the Python tree
     monkeypatch.setenv(FLAG, arm)
     return _prolog_outer_piece().solve(
         time_limit=60, gap_tolerance=1e-4, abs_gap_tolerance=1e-3, max_nodes=max_nodes

@@ -28,6 +28,8 @@ from discopt.solver import (
     solve_model,
 )
 
+pytestmark = pytest.mark.usefixtures("python_routes")
+
 BAD_C = 2345678.9
 
 
@@ -64,7 +66,7 @@ def test_unresolvable_objective_is_not_certified_when_recentred(sense):
 
 
 @pytest.mark.parametrize("sense", ["min", "max"])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_unresolvable_objective_is_not_certified(sense, monkeypatch):
     # Recentring OFF: the solve sees the objective as written and the guard is what
     # withholds the certificate -- the mechanism this test pins.
@@ -236,37 +238,3 @@ def test_loop_built_objective_under_recentring_is_not_certified_either(monkeypat
     assert stats.get("recentre/variables_moved", 0) > 0
     assert not r.gap_certified
     assert r.bound is None or F(r.bound) <= opt
-
-
-@pytest.mark.parametrize("recentre", ["0", "1"])
-@pytest.mark.usefixtures("other_routes")
-def test_convex_kernel_return_is_guarded(monkeypatch, recentre):
-    """The convex-kernel fast path returns from ``Model.solve`` before
-    ``solve_model``; its result must pass the guard too.
-
-    Both recentring arms (#1537). With it ON (the default) ``y`` is moved, so the
-    kernel is handed the recentred model, not ``m``, and the fake must answer in
-    that model's coordinates (``y - shift``); the guard has to fire on the
-    mapped-back result all the same."""
-    import discopt.solvers._convex_kernel as ck
-    from discopt.modeling import _recentre
-
-    monkeypatch.setenv("DISCOPT_RECENTRE", recentre)
-    m, y, _ = _expanded(BAD_C)
-    y0 = float(math.ceil(BAD_C) + 1)
-    shift = 0.0
-    if recentre == "1":
-        shift = float(_recentre.plan_shifts(m, _recentre.recentre_ratio())[id(y)])
-        assert shift != 0.0
-    calls = []
-
-    def fake(model, **kwargs):
-        calls.append(model)
-        return _certified(-5.9375, -5.9375, y0 - shift)
-
-    monkeypatch.setattr(ck, "try_convex_solve", fake)
-    r = m.solve(time_limit=30)
-    assert len(calls) == 1
-    assert (calls[0] is m) == (recentre == "0")
-    assert not r.gap_certified and r.bound is None
-    assert r.solver_stats["certificate/objective_unresolved"] == 1.0

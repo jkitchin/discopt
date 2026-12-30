@@ -69,6 +69,7 @@ def test_carried_back_time_is_not_also_claimed_by_the_enclosing_region():
     assert spent["pounce"] < 0.04
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_deep_lp_native_time_is_reported_as_rust(monkeypatch):
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.solver import _DEEP_SOLVE_DEPTH_GATE

@@ -37,7 +37,7 @@ def _dopants():
     return m
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_binary_qp_is_linearized_and_solved_on_the_milp_route():
     r = _dopants().solve(time_limit=60)
     assert r.status == "optimal" and r.gap_certified
@@ -47,17 +47,6 @@ def test_binary_qp_is_linearized_and_solved_on_the_milp_route():
 
     prefix = "highs-milp" if _lp_milp_backend() == "highs" else "native-milp"
     assert r.algorithm_route.startswith(prefix), r.algorithm_route
-
-
-def test_binary_qp_legacy_opt_out_keeps_spatial_bb(monkeypatch):
-    monkeypatch.setenv("DISCOPT_BINARY_QUADRATIC_MILP", "0")
-    r = _dopants().solve(time_limit=60)
-    assert r.status == "optimal"
-    assert r.objective == pytest.approx(-1.16, abs=1e-6)
-    # Spatial B&B, not the MILP route. ``x`` is an array variable, so since
-    # ``DISCOPT_NATIVE_KERNEL_VECTOR_VARS`` the native Rust spatial kernel serves it
-    # (``native-spatial``); with that flag off it is the Python tree (``spatial-bb``).
-    assert r.algorithm_route.startswith(("spatial-bb", "native-spatial")), r.algorithm_route
 
 
 # ── E-02 ─────────────────────────────────────────────────────────────────────
@@ -201,48 +190,3 @@ def _pooling():
     from _pooling import pool18
 
     return pool18
-
-
-@pytest.mark.parametrize("flag, expect_equal", [("1", True), ("0", False)])
-def test_native_kernel_branching_does_not_depend_on_units(monkeypatch, flag, expect_equal):
-    """Haverly 2, q-formulation, flows in 1 / 10 / 100 barrels: one model in three
-    units. Measured: 125 / 125 / 107 nodes with the absolute-width rule, 33 / 33 /
-    33 scale-free."""
-    monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", flag)
-    # This test needs a tree to branch in. Since #1944 the lineq RLT rows close
-    # Haverly's root (1 node), so they are switched off here.
-    monkeypatch.setenv("DISCOPT_RLT_LINEQ", "0")
-    # #2430: with the kernel presolve on, its reductions also even out the three trees
-    # (35 / 35 / 35 nodes with the absolute-width rule), so it is pinned off here.
-    monkeypatch.setenv("DISCOPT_KERNEL_PRESOLVE", "0")
-    # #2892: the plunge is pinned off because it makes the node count follow the LP point,
-    # not only the branching rule. Scale-free, the first splits are the same in all three
-    # units, then the node LP at unit 100 returns another point and the plunge goes the
-    # other way (39 / 39 / 33); with the absolute-width rule it gives 45 / 45 / 45.
-    monkeypatch.setenv("DISCOPT_KERNEL_PLUNGE", "0")
-    pool = _pooling()
-    nodes, objs = [], []
-    for unit in (1, 10, 100):
-        m, _ = pool.build_pool(pool.in_units(pool.haverly(2), unit), "q")
-        r = m.solve(time_limit=60)
-        assert r.status == "optimal" and r.gap_certified
-        assert r.algorithm_route.startswith("native-spatial")
-        nodes.append(r.node_count)
-        objs.append(r.objective)
-    assert max(objs) - min(objs) <= 1e-6 * (1 + abs(objs[0]))
-    assert (len(set(nodes)) == 1) == expect_equal, nodes
-
-
-def test_scale_free_branching_is_opt_in(monkeypatch):
-    """Default OFF since 2026-10-22: at 120 s on the corpus it lost tanksize's
-    certificate and gained none (see ``_scale_free_branching_enabled``). The slow
-    ``test_tanksize_driver_seeded_certifies`` is the end-to-end guard; this pins
-    the default cheaply so a re-graduation is a deliberate edit."""
-    from discopt.solver import _scale_free_branching_enabled
-
-    monkeypatch.delenv("DISCOPT_SCALE_FREE_BRANCHING", raising=False)
-    assert _scale_free_branching_enabled() is False
-    monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", "1")
-    assert _scale_free_branching_enabled() is True
-    monkeypatch.setenv("DISCOPT_SCALE_FREE_BRANCHING", "0")
-    assert _scale_free_branching_enabled() is False

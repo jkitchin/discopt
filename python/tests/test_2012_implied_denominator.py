@@ -36,6 +36,10 @@ def _model(row_lo: float):
 
 
 @pytest.mark.smoke
+# The flag is read by the Python relaxation; a default solve is answered by the Rust solver,
+# which bounds this model whatever the flag says (measured: OFF arm bound 0.63245). The A/B
+# runs on the Python tree, where the flag decides.
+@pytest.mark.usefixtures("python_routes")
 def test_a_row_that_excludes_the_pole_gives_a_bound(monkeypatch):
     monkeypatch.setenv("DISCOPT_IMPLIED_DENOMINATOR", "0")
     # DISCOPT_KERNEL_POLE_COST (section 123.8) bounds this model on the native kernel

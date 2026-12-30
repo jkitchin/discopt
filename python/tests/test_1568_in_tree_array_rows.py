@@ -416,7 +416,7 @@ def test_differential_bound_across_array_ops(case):
     assert strictly_tighter > 0, name  # the expansion actually changed something
 
 
-def test_unexpandable_row_default_solve_emits_no_warning(monkeypatch, caplog):
+def test_unexpandable_row_default_solve_emits_no_warning(monkeypatch, caplog, python_routes):
     """Default-ON: a model with a row ``expand`` refuses (``maximum``) must not
     WARN on an ordinary solve -- it is a missing reduction, not a fault -- and the
     note it does log names no internal expression-node id."""

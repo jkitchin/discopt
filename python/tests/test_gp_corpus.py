@@ -150,25 +150,6 @@ def test_corpus_is_not_x_space_convex(case: GPCase) -> None:
 # ──────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("other_routes")
-@pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))
-def test_corpus_auto_routes_to_gp_fast_path(case: GPCase) -> None:
-    """A plain ``model.solve()`` auto-routes a GP through the exact log solve.
-
-    The result reaches the closed-form optimum with ``convex_fast_path`` set, a
-    valid ``bound`` equal to the objective, and a certified zero gap.
-    """
-    model = case.build()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        result = model.solve()
-    assert result.status == "optimal"
-    assert result.objective == pytest.approx(case.optimum, abs=1e-4)
-    assert result.convex_fast_path is True
-    assert result.bound == pytest.approx(result.objective, abs=1e-9)
-    assert result.gap == pytest.approx(0.0, abs=1e-12)
-
-
 @pytest.mark.requires_rust_solver
 @pytest.mark.parametrize("case", CORPUS, ids=_ids(CORPUS))
 def test_corpus_on_the_default_route(case: GPCase) -> None:

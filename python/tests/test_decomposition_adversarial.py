@@ -301,7 +301,7 @@ def test_gb4_linear_equality_in_recourse():
     _assert_min(m, 2.5)
 
 
-def test_gb5_infeasible_recourse_no_good_cut():
+def test_gb5_infeasible_recourse_no_good_cut(python_routes):
     """GBD recourse infeasible at y=0 -> no-good cut on the 0/1 master.
 
     ``min 2y + x^2`` s.t. ``x>=2``, ``x<=5y``. y=0 infeasible; y=1 -> x=2 -> 4+2 = 6.

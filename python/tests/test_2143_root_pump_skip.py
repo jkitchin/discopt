@@ -33,7 +33,7 @@ def _pin_python_route(monkeypatch):
     monkeypatch.setenv("DISCOPT_HEUR_FIRST", "0")
 
 
-pytestmark = pytest.mark.smoke
+pytestmark = [pytest.mark.smoke, pytest.mark.usefixtures("python_routes")]
 
 _FLAG = "DISCOPT_ROOT_PUMP_SKIP_WITH_INCUMBENT"
 _SKIP_LOG = "Feasibility pump (root): skipped, "
@@ -247,7 +247,6 @@ def test_on_runs_the_pumps_without_an_incumbent(monkeypatch, caplog):
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv(_FLAG, "1")
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     calls: list[int] = []
     real_pump = PH.round_and_fix
 

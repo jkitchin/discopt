@@ -92,6 +92,7 @@ def test_one_sided_column_widens_by_its_own_bound():
 
 @pytest.mark.slow
 @pytest.mark.correctness
+@pytest.mark.usefixtures("python_routes")
 def test_maxmineig2_certifies_within_tolerance(monkeypatch, request):
     """The regression: no bound at all before; the oracle-consistent optimum now.
 
@@ -104,10 +105,9 @@ def test_maxmineig2_certifies_within_tolerance(monkeypatch, request):
     from discopt.modeling.core import from_nl
 
     monkeypatch.setenv("DISCOPT_FARKAS_ROBUST_MARGIN", "1")
-    # The Python LP route is what this test pins. Since #2649 the native kernel
-    # applies the same rule and solves maxmineig2 itself, so the Python node LPs
-    # never run by default (that route: test_box_clip_exit_gate).
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    # The Python LP route is what this test pins (``python_routes``): the Rust solver
+    # answers maxmineig2 by default, also under ``deterministic`` (#2610), and the Python
+    # node LPs never run there.
     # Root OBBT tightens four columns, once. The rays are declined at the nodes, after it.
     # Under ``deterministic`` OBBT has no clock of its own, and here it took the whole
     # limit (400 LPs, 90 s): the relaxation is empty by 1e-8, so its LPs are as hard as

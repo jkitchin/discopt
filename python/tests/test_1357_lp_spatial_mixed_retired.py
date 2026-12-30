@@ -95,15 +95,15 @@ def test_neither_production_call_site_widens_the_gate():
 
     #860 asserted both call sites *passed the flag*. With the flag retired the
     guarantee is that neither passes ``mixed=`` at all, so both inherit ``False``.
+    The second call site, ``Model.solve``'s LP-spatial fallback (``_is_in_scope``),
+    was deleted with the fallback, so one is left.
     """
     from discopt import solver as solver_mod
     from discopt.modeling import core as core_mod
 
+    assert "_is_in_scope(self" not in inspect.getsource(core_mod)
     checked = 0
-    for mod, needle in (
-        (solver_mod, "solve_lp_spatial_bb("),
-        (core_mod, "_is_in_scope(self"),
-    ):
+    for mod, needle in ((solver_mod, "solve_lp_spatial_bb("),):
         src = inspect.getsource(mod)
         idx = src.find(needle)
         assert idx != -1, f"{needle!r} not found in {mod.__name__} — test is stale"
@@ -113,7 +113,7 @@ def test_neither_production_call_site_widens_the_gate():
             "default path, which #1357 retired"
         )
         checked += 1
-    assert checked == 2
+    assert checked == 1
 
 
 def test_both_entry_points_default_to_the_pre_860_gate():

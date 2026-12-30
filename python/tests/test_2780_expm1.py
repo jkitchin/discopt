@@ -103,30 +103,6 @@ def test_interval_enclosure_holds_the_reference_value():
 
 
 @pytest.mark.unit
-def test_expm1_takes_the_routes_exp_minus_one_takes():
-    """An opaque atom would decline both native kernels ``exp(t) - 1`` reaches."""
-    from discopt._relax.spatial_producer import build_spatial_kernel_spec
-    from discopt.solvers._convex_kernel import build_convex_spec
-
-    for f in (lambda t: dm.exp(t) - 1.0, dm.expm1):
-        m = Model()
-        x = m.continuous("x", 3, lb=-1, ub=2)
-        m.subject_to(x[0] * x[1] - x[2] * f(x[1]) >= 0.3)
-        m.minimize(x[0] * x[2] - x[1])
-        reasons: list[str] = []
-        assert build_spatial_kernel_spec(m, reasons=reasons) is not None, reasons
-        r = m.solve(time_limit=30)
-        assert r.status == "optimal" and r.objective == pytest.approx(-4.0, abs=1e-4)
-
-        c = Model()
-        y = c.continuous("y", 2, lb=-2, ub=3)
-        b = c.binary("b")
-        c.subject_to(f(y[0]) + y[1] <= 4 + b)
-        c.maximize(y[0] + y[1] - 0.3 * b)
-        assert build_convex_spec(c) is not None
-
-
-@pytest.mark.unit
 def test_rust_sigmoid_keeps_its_lower_tail():
     """The same cancellation: ``0.5 + 0.5*tanh(x/2)`` is exactly 0 at ``x = -40``."""
     m = Model()

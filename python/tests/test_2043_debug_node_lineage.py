@@ -144,24 +144,36 @@ def _ncnlp():
     return m
 
 
-#: Leaves the model to the routes that the Rust solver stands in for.
-NO_CRATE = {f"DISCOPT_{c}_CRATE": "0" for c in ("LINEAR", "CONVEX", "CONTINUOUS", "SPATIAL")}
+#: Leaves the model to the Python routes (what the ``python_routes`` fixture does).
+PYTHON_ROUTES = {"__python_routes__": "1"}
 
-# The pure MILP is pinned to the Rust engine, whose hook marshals the lineage. The
-# continuous model goes to the Rust solver, and without it to the Python tree, because
-# the native kernel has no checkpoints (#2042).
+# The pure MILP is pinned to the Rust engine's Python wrapper, whose hook marshals the
+# lineage. The continuous model goes to the Rust solver, and with the Python routes to
+# the Python tree.
 CASES = [
-    (_market_split, {"DISCOPT_LP_MILP_BACKEND": "rust"}, "native-milp"),
-    (_ncnlp, NO_CRATE, "Python tree"),
+    (_market_split, {**PYTHON_ROUTES, "DISCOPT_LP_MILP_BACKEND": "rust"}, "native-milp"),
+    (_ncnlp, PYTHON_ROUTES, "Python tree"),
     (_ncnlp, {}, "rust-spatial"),
 ]
 IDS = ["rust-milp", "python-tree", "rust-solver"]
 
 
+def apply_case_env(env, monkeypatch):
+    """Set a case's environment; the ``PYTHON_ROUTES`` marker makes the crate decline."""
+    from discopt import solver
+
+    for k, v in env.items():
+        if k == "__python_routes__":
+            monkeypatch.setattr(
+                solver, "_crate_declines", lambda options: "a test of the Python routes"
+            )
+        else:
+            monkeypatch.setenv(k, v)
+
+
 @pytest.mark.parametrize("make,env,route", CASES, ids=IDS)
 def test_reported_tree_matches_reported_boxes(make, env, route, monkeypatch):
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
+    apply_case_env(env, monkeypatch)
     rec = _VarRecorder()
     r = make().solve(debug=DebugSession(rec))
     assert r.status == "optimal"
@@ -181,8 +193,7 @@ def test_lineage_is_bound_neutral(make, env, route, monkeypatch):
     Compared against a no-op session (same route, so the only difference is the
     lineage reads), not against a detached solve, which may take another route.
     """
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
+    apply_case_env(env, monkeypatch)
 
     class _Silent:
         def interact(self, ctx, session):

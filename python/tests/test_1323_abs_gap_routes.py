@@ -108,7 +108,7 @@ def _convex_minlp():
 
 
 @pytest.mark.smoke
-def test_the_auto_route_honours_a_loose_abs_gap_tolerance():
+def test_the_auto_route_honours_a_loose_abs_gap_tolerance(python_routes):
     """#1323's measurement, now on the route: OA stalled at an absolute gap of 186
     under ``abs_gap_tolerance=1e4``. The route now takes the model (#2730) and its
     certificate is the absolute one the caller asked for."""
@@ -119,7 +119,7 @@ def test_the_auto_route_honours_a_loose_abs_gap_tolerance():
 
 
 @pytest.mark.smoke
-def test_the_auto_route_still_fires_when_nothing_was_set(monkeypatch):
+def test_the_auto_route_still_fires_when_nothing_was_set(monkeypatch, python_routes):
     """No false positive: an unset ``abs_gap_tolerance`` is not caller intent."""
     import discopt.solver as solver_mod
 

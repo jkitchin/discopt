@@ -55,9 +55,12 @@ def test_flag_off_drains_unresolved(name, monkeypatch):
     unbounded column, and it certifies -400 in 35 nodes through a complete
     search (``termination == "exhausted"``, bound -400.00000015 <= the oracle).
     It is pinned off too, so this test still observes the #467 fathom. Since #2421 the
-    native kernel takes haverly (certifying -400, bound -400.0063 <= the oracle); the
-    fathom is a Python-tree mechanism, so the solve is pinned to that tree."""
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
+    native kernel takes haverly (certifying -400, bound -400.0063 <= the oracle), and the
+    crate does now; the fathom is a Python-tree mechanism, so the solve is pinned to
+    that tree."""
+    from discopt import solver as _solver
+
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
     monkeypatch.setenv(FLAG, "0")
     monkeypatch.setenv("DISCOPT_RLT_STRIP_RETRY", "0")
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
@@ -81,8 +84,10 @@ def test_widened_resolve_certifies_the_dead_end(monkeypatch):
     (each one is feasible there, so none was empty), and the search completes with a
     bound that does not cross the oracle."""
     import discopt._relax.mccormick_lp as ML
+    from discopt import solver as _solver
 
-    for k in ("DISCOPT_NATIVE_SPATIAL_KERNEL", FLAG, "DISCOPT_RLT_STRIP_RETRY"):
+    monkeypatch.setattr(_solver, "_crate_declines", lambda options: "the Python tree")
+    for k in (FLAG, "DISCOPT_RLT_STRIP_RETRY"):
         monkeypatch.setenv(k, "0")
     monkeypatch.setenv("DISCOPT_DEFINED_VARS", "0")
     monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
@@ -109,7 +114,7 @@ def test_rlt_strip_retry_alone_certifies_haverly(monkeypatch):
     assert r.bound <= OPTIMA["haverly"] + 1e-4 * 400.0
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_unprunable_outer_piece_stays_open_and_honest(monkeypatch):
     """Without a bound for ``prolog``'s outer pieces, unbounded branching keeps
     searching and never claims a bound or a certificate it does not have.

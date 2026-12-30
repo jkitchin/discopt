@@ -25,10 +25,8 @@ import warnings
 from functools import reduce
 
 import discopt.modeling as dm
-import discopt.solver as S
 import numpy as np
 import pytest
-from discopt.solver_tuning import SolverTuning
 
 
 @pytest.fixture(autouse=True)
@@ -140,43 +138,6 @@ def _quiet_solve(m, **kw):
 # ── the slack itself ────────────────────────────────────────────────────────
 
 
-@pytest.mark.smoke
-def test_slack_is_the_kernel_acceptance_gap(monkeypatch):
-    monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", raising=False)
-    # Default tolerances: documented gap, max(abs 1e-6, 1e-4 * |published|).
-    assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, None) == pytest.approx(0.0402)
-    assert S._kernel_cutoff_slack(-2.0, 0.0, 1e-4, None) == pytest.approx(2e-4)
-    assert S._kernel_cutoff_slack(0.0, 0.0, 1e-4, None) == pytest.approx(1e-6)
-    # The published value includes the offset.
-    assert S._kernel_cutoff_slack(-2.0, 1000.0, 1e-4, None) == pytest.approx(0.0998)
-    # A caller-tightened absolute tolerance keeps the documented criterion with
-    # its own absolute arm (#2000): max(1e-9, 1e-4 * 402).
-    assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-9) == pytest.approx(0.0402)
-    # A looser one gets the documented criterion too (#2731): max(1e-3, 0.0402) --
-    # the slack follows the search rule, which no longer conjoins min(rel, a).
-    assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-3) == pytest.approx(0.0402)
-    # The legacy opt-out keeps #1243's min mapping.
-    monkeypatch.setenv("DISCOPT_KERNEL_DOCUMENTED_GAP", "0")
-    assert S._kernel_cutoff_slack(-402.0, 0.0, 1e-4, 1e-3) == pytest.approx(1e-4)
-
-
-@pytest.mark.smoke
-def test_slack_only_where_the_exact_cutoff_root_is_undecided(monkeypatch):
-    """The rescue fires only on a failed root probe, so a decided exact-cutoff box
-    is used unchanged (the always-on slack loosened nous1's bound, see the flag)."""
-    calls = []
-    monkeypatch.setattr(S, "_kernel_root_undecided", lambda spec, dl: calls.append(1) or False)
-    S.KERNEL_CUTOFF_OBBT_STATS.clear()
-    m = dm.Model("b")
-    x = m.continuous("x", lb=0, ub=4)
-    y = m.continuous("y", lb=0, ub=4)
-    m.minimize(-x * y + x)
-    m.subject_to(x + y <= 5)
-    _quiet_solve(m, time_limit=30)
-    assert S.KERNEL_CUTOFF_OBBT_STATS.get("slack_adopted", 0) == 0
-    assert S.KERNEL_CUTOFF_OBBT_STATS.get("root_undecided", 0) == 0
-
-
 # ── the regression ──────────────────────────────────────────────────────────
 #
 # #2005: which arm pq_pooling's root takes is platform-dependent. On Linux CI the
@@ -195,79 +156,9 @@ def _assert_pq_certified(r):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_pq_pooling_certifies_at_the_root_again(monkeypatch):
-    monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", raising=False)
-    monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT", raising=False)
-    # #2649: pq_pooling's seed already closes the gap against the root probe's
-    # bound, so by default the cutoff pass is skipped (and the solve still
-    # certifies at the root, ``test_2649_kernel_seed_held_stall``). The pass is
-    # what this test pins, so the gate is off here.
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")
-    S.KERNEL_CUTOFF_OBBT_STATS.clear()
-    r = _quiet_solve(pq_pooling(), max_nodes=2000, time_limit=120)
-    st = S.KERNEL_CUTOFF_OBBT_STATS
-    assert st["fired"] >= 1, "cutoff OBBT never ran: probe is blind"
-    assert st["adopted"] >= 1
-    # The rescue runs only after a failed exact-cutoff probe, and resolves once.
-    assert st["root_undecided"] <= 1
-    assert st["slack_adopted"] + st["kept_root_box"] == st["root_undecided"]
-    _assert_pq_certified(r)
-    if r.solver_stats["root/status"] == "undecided":
-        # Only reachable when the exact box was kept with an undecided root (the
-        # probe ran out of time): the #933 fallback carries the certificate.
-        assert st["slack_adopted"] == 0
-        assert r.bound_source == "root_relaxation"
-    else:
-        # Whichever box was adopted (exact where decided, the slack one where
-        # not), its root decides and certifies the seed (#1983's regression).
-        assert r.node_count <= 5
-
-
-@pytest.mark.slow
-@pytest.mark.correctness
-def test_undecided_exact_cutoff_root_takes_the_slack_box(monkeypatch):
-    """The exact-cutoff root probe is made to fail, as it does on Linux CI: the
-    OBBT is redone with the cutoff lifted by the kernel's acceptance gap, that box
-    is adopted, and the solve certifies at the root."""
-    monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", raising=False)
-    monkeypatch.delenv("DISCOPT_KERNEL_CUTOFF_OBBT", raising=False)
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_GAP_GATE", "0")  # see above (#2649)
-    real_probe, real_box = S._kernel_root_undecided, S._kernel_cutoff_obbt_box
-    probes, cutoffs = [], []
-
-    def probe(spec, deadline):
-        probes.append(1)
-        return True if len(probes) == 1 else real_probe(spec, deadline)
-
-    def box(model, lb, ub, cutoff, deadline):
-        cutoffs.append(float(cutoff))
-        return real_box(model, lb, ub, cutoff, deadline)
-
-    monkeypatch.setattr(S, "_kernel_root_undecided", probe)
-    monkeypatch.setattr(S, "_kernel_cutoff_obbt_box", box)
-    S.KERNEL_CUTOFF_OBBT_STATS.clear()
-    r = _quiet_solve(pq_pooling(), max_nodes=2000, time_limit=120)
-    st = S.KERNEL_CUTOFF_OBBT_STATS
-    assert len(probes) == 2, probes  # the exact box, then the slack box
-    assert len(cutoffs) == 2, cutoffs
-    # Internal (minimised) units: the exact cutoff is the seed, -PQ_OPTIMUM.
-    assert cutoffs[0] == pytest.approx(-PQ_OPTIMUM, rel=1e-8)
-    slack = S._kernel_cutoff_slack(cutoffs[0], 0.0, S._DEFAULT_REL_GAP_TOL, None)
-    assert slack == pytest.approx(1e-4 * PQ_OPTIMUM)
-    assert cutoffs[1] - cutoffs[0] == pytest.approx(slack)
-    assert st["root_undecided"] == 1
-    assert st["slack_adopted"] == 1 and st["kept_root_box"] == 0
-    assert st["adopted"] == 1
-    _assert_pq_certified(r)
-    assert r.node_count <= 5
-
-
-@pytest.mark.slow
-@pytest.mark.correctness
 def test_slack_off_certifies_on_either_root_arm(monkeypatch):
     """With the slack off, the real solve is sound whichever arm the platform's root
     LP takes; a bound-less root is closed by the #933 fallback."""
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", "0")
     r = _quiet_solve(pq_pooling(), max_nodes=200, time_limit=120)
     _assert_pq_certified(r)
     if r.solver_stats["root/status"] == "undecided":
@@ -282,7 +173,6 @@ def test_fallback_bound_that_closes_the_gap_certifies(monkeypatch, caplog):
     bound meets the incumbent, which is a proof, and the log names the real exit."""
     import discopt._rust as R
 
-    monkeypatch.setenv("DISCOPT_KERNEL_CUTOFF_OBBT_SLACK", "0")
     real_tree = R.solve_spatial_tree_py
     injected = []
 
@@ -340,13 +230,6 @@ def _kernel_warnings(m, **kw):
 
 
 @pytest.mark.smoke
-def test_explicit_tuning_is_named_when_it_moves_a_solve_off_the_kernel():
-    r, w = _kernel_warnings(_bilinear(), tuning=SolverTuning(root_fixpoint=False))
-    assert r.status == "optimal" and "Python tree" in str(r.algorithm_route)
-    assert len(w) == 1 and "tuning" in str(w[0].message)
-
-
-@pytest.mark.smoke
 def test_no_warning_for_a_model_the_kernel_never_takes():
     r, w = _kernel_warnings(_rate_law(), strategy="depth_first")
     assert r.status == "optimal"
@@ -355,34 +238,3 @@ def test_no_warning_for_a_model_the_kernel_never_takes():
     # reach the kernel either, so there was nothing to move.
     r0, w0 = _kernel_warnings(_rate_law())
     assert "native-spatial" not in str(r0.algorithm_route) and w0 == []
-
-
-@pytest.mark.smoke
-def test_a_kernel_model_still_warns_and_a_plain_one_does_not():
-    r, w = _kernel_warnings(_bilinear(), strategy="depth_first")
-    assert len(w) == 1 and "strategy" in str(w[0].message)
-    r0, w0 = _kernel_warnings(_bilinear())
-    assert "native-spatial" in str(r0.algorithm_route) and w0 == []
-
-
-@pytest.mark.smoke
-def test_bypass_reasons_match_the_route():
-    reasons = S._native_kernel_bypass_reasons(
-        mccormick_bounds="auto",
-        initial_point=None,
-        lazy_constraints=None,
-        incumbent_callback=None,
-        node_callback=None,
-        kwargs={},
-    )
-    assert reasons == []
-    reasons = S._native_kernel_bypass_reasons(
-        mccormick_bounds="none",
-        initial_point=np.zeros(2),
-        lazy_constraints=None,
-        incumbent_callback=None,
-        node_callback=None,
-        kwargs={"tuning": SolverTuning()},
-        search_levers=["strategy"],
-    )
-    assert reasons == ["initial_point", "mccormick_bounds", "tuning", "strategy"]

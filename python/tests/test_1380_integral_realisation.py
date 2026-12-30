@@ -240,12 +240,11 @@ def _miqp_without_one(M: float):
     "build, optimum", [(_miqp_with_a_floor, 3.09), (_miqp_without_one, 3.0)], ids=["floor", "zero"]
 )
 def test_the_miqp_tree_splits_a_node_that_is_integral_within_the_tolerance_only(
-    monkeypatch, build, optimum, M
+    monkeypatch, python_routes, build, optimum, M
 ):
     """The root has ``z = 1e-6``. The tree took that point as integral and stopped there:
     without a feasible ``z = 0`` the solve ended in a ``RuntimeError``, and with one the
     answer was right but not proved."""
-    monkeypatch.setenv("DISCOPT_CONVEX_CRATE", "0")
     monkeypatch.setenv("DISCOPT_CONVEX_MINLP_ROUTE", "0")
     r = build(M).solve(time_limit=30)
     assert "miqp-bb" in r.algorithm_route

@@ -1007,11 +1007,11 @@ class TestMINLP:
             assert r.node_count >= 1
             assert r.solver_stats["rust/local_calls"] >= 1
 
-    @pytest.mark.usefixtures("other_routes")
+    @pytest.mark.usefixtures("python_routes")
     def test_default_convex_route_reports_its_work(self, monkeypatch) -> None:
         """#1269: the convex MIP-NLP route reports its work. It was the default when this
-        was written, and is what ``DISCOPT_CONVEX_CRATE=0`` and a model that the Rust solver
-        leaves open still take (#2610).
+        was written, and is what a model that the Rust solver leaves open still takes
+        (#2610); ``python_routes`` sends this one there.
 
         Its work is reported as master MILP solves and NLP subproblems. The route
         was OA when this was written, which runs no tree: ``node_count`` is 0. Since
@@ -1041,7 +1041,7 @@ class TestMINLP:
         assert seen["relax"] + seen["sub"] >= 1, "the route solved no NLP at all"
         assert r.subnlp_calls == seen["sub"], (r.subnlp_calls, seen)
 
-    @pytest.mark.usefixtures("other_routes")
+    @pytest.mark.usefixtures("python_routes")
     def test_convex_route_counts_each_fixed_nlp_once(self, monkeypatch) -> None:
         """#2226 review: the count must match on a model that DOES pose fixed NLPs,
         or the comparison above only ever checks 0 == 0 (CLAUDE.md §6). The

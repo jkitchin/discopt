@@ -29,7 +29,6 @@ import scipy.sparse as sp
 from discopt._point_eval import evaluate_at
 from discopt._relax.factorable_reform import canonicalize_entropy, factorable_reformulate
 from discopt._relax.integer_product_reform import expand_integer_products
-from discopt._relax.multilinear_split import split_multilinear_products
 from discopt._relax.nonsmooth_lift import lift_nonsmooth_atoms
 
 pytestmark = pytest.mark.smoke
@@ -80,17 +79,6 @@ def test_entropy_canonicalization_carries_builder_objective(add_obj):
     m.subject_to(x[0] * dm.log(x[0]) <= 2.0)  # becomes ``entropy(x0)``
     add_obj(m, x)
     _check(m, canonicalize_entropy(m), np.array([1.0, 2.0, 0.5]))
-
-
-@pytest.mark.parametrize("add_obj", ADDERS, ids=["linear", "quadratic"])
-def test_multilinear_split_carries_builder_objective(add_obj):
-    m = dm.Model("m")
-    x = m.continuous("x", shape=(3,), lb=0.1, ub=4)
-    m.subject_to(x[0] * x[1] * x[2] <= 5.0)
-    add_obj(m, x)
-    out = split_multilinear_products(m, np.full(3, 0.1), np.full(3, 4.0))
-    assert out is not None, "the pass declined; the test exercises nothing"
-    _check(m, out[0], np.array([1.0, 2.0, 0.5]))
 
 
 @pytest.mark.parametrize("add_obj", ADDERS, ids=["linear", "quadratic"])

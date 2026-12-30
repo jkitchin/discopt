@@ -89,7 +89,6 @@ def test_the_rust_solver_proves_the_model_convex_by_itself():
     assert r.algorithm_route.startswith("rust-convex"), r.algorithm_route
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_the_solve_takes_the_convex_route_and_is_right(monkeypatch):
     # b = 0: 12 + s**2/4 <= s**2/4 is empty, so b = 1 and s >= 12.
     for on in ("1", "0"):
@@ -103,7 +102,6 @@ def test_the_solve_takes_the_convex_route_and_is_right(monkeypatch):
         assert r.status == "optimal" and r.gap_certified, r.status
         assert r.objective == pytest.approx(17.0, abs=1e-3)
         assert r.bound <= 17.0 + 1e-4
-        assert ("certified convex" in (r.algorithm_route or "")) is (on == "1"), r.algorithm_route
 
 
 def test_a_multi_term_head_asks_only_about_its_open_variables(monkeypatch):

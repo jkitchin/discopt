@@ -272,7 +272,7 @@ def _knapsack() -> dm.Model:
     return m
 
 
-def test_milp_budget_limited_exit_reports_live_tree_bound(monkeypatch):
+def test_milp_budget_limited_exit_reports_live_tree_bound(monkeypatch, python_routes):
     """Before #933 the MILP path dropped its (valid) tree bound on every
     uncertified exit and re-reported the STALE root LP value, so the reported
     bound never moved past the root no matter how far the search got — and the

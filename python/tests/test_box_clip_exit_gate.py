@@ -153,7 +153,6 @@ def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
     from discopt.modeling.core import from_nl
 
     if route == "python":
-        monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
         S.PUMP_PRE_OBBT_STATS.clear()
     cutoff_calls = []
     _orig_obbt = obbt_mod.obbt_tighten_root

@@ -113,7 +113,7 @@ def test_convex_nlp_route_attaches_report():
 
 
 def test_trajectory_matches_printed_table_line_for_line(capfd):
-    res = _convex_nlp().solve(ipopt_options={"print_level": 5})
+    res = _convex_nlp().solve(solver="pounce", ipopt_options={"print_level": 5})
     printed = _printed_rows(capfd.readouterr().out)
     assert printed, "the printed iteration table was not captured"
     assert _compare_main_rows(printed, res.solve_report["iterations"]) > 0
@@ -211,7 +211,6 @@ def test_attach_requires_exactly_one_call():
     assert two.solve_report is None
 
 
-@pytest.mark.usefixtures("other_routes")
 def test_missing_report_warns_and_is_none(monkeypatch, caplog):
     """A report POUNCE did not write must not fail the solve, and must not be silent."""
     import pounce
@@ -223,8 +222,8 @@ def test_missing_report_warns_and_is_none(monkeypatch, caplog):
 
     monkeypatch.setattr(pounce.Problem, "solve", solve_without_report)
     with caplog.at_level(logging.WARNING, logger="discopt.solvers._pounce_report"):
-        res = _convex_nlp().solve()
-    assert res.status == "optimal"
+        res = _convex_nlp().solve(solver="pounce")
+    assert res.status == "local_optimal"
     assert res.solve_report is None
     assert "[pounce-solve-report-missing]" in caplog.text
 

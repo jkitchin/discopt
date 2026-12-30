@@ -19,11 +19,6 @@ Subcommands:
                       by this script (rows, bounds, integrality, densely); every verified
                       incumbent is held against every engine's bound. Writes ``F`` after
                       every master.
-``route --out F``     the §76.4 route panel end to end, single arm (the shipped default
-                      HiGHS master): every in-repo ``.nl`` the convex router diverts, rows
-                      scaled by ``10**U(-s, s)`` for each span, plus the #1658 portfolio
-                      family. Incumbents verified with ``verify_point``; bounds checked
-                      against ``minlplib.solu`` and the verified incumbent.
 ``decomp-e2e --out F``  run the decomposition test files with ``DISCOPT_DECOMP_MASTER`` set
                       to each engine; per-test outcome per engine.
 
@@ -45,8 +40,6 @@ import statistics
 import subprocess
 import sys
 import time
-import urllib.request
-import zlib
 from pathlib import Path
 
 import numpy as np
@@ -469,163 +462,6 @@ def cmd_recheck(a) -> int:
     return 0 if compared and not contradictions else 1
 
 
-# ----------------------------------------------------------------------------- route
-SOLU_URL = "https://www.minlplib.org/minlplib.solu"
-SOLU = REPO / "ref" / "minlplib" / "minlplib.solu"
-NL_DIRS = (DATA / "minlplib_nl", DATA / "minlplib")
-
-
-def _solu() -> dict[str, float]:
-    if not SOLU.exists():
-        SOLU.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(SOLU_URL, timeout=120) as r:  # noqa: S310
-            SOLU.write_bytes(r.read())
-    out: dict[str, float] = {}
-    for line in SOLU.read_text().splitlines():
-        p = line.split()
-        if p and p[0] == "=opt=":
-            out[p[1]] = float(p[2])
-    return out
-
-
-def _route_models(spans):
-    """``(label, builder)`` for the §76.4 panel: routed in-repo .nl x spans + portfolios."""
-    sys.path.insert(0, str(REPO / "python" / "tests"))
-    import discopt.solver as solver
-    from _invariance import _rebuild
-    from discopt.modeling.core import Constraint, from_nl
-
-    paths = {}
-    for d in NL_DIRS:
-        for p in sorted(d.glob("*.nl")):
-            paths.setdefault(p.stem, p)
-    routed = [n for n, p in paths.items() if solver._convex_minlp_auto_route(from_nl(str(p)))[0]]
-
-    def build(path, span):
-        base = from_nl(str(path))
-        if span == 0:
-            return base
-        new = _rebuild(base, lambda v: np.zeros(v.lb.shape), 1.0, f"{path.stem}_pr{span:g}")
-        rng = np.random.default_rng(zlib.crc32(path.name.encode()))
-        new._constraints = [
-            Constraint(
-                body=float(10.0 ** rng.uniform(-span, span)) * c.body,
-                sense=c.sense,
-                rhs=0.0,
-                name=c.name,
-            )
-            for c in new._constraints
-        ]
-        return new
-
-    out = [(f"{n}@{s:g}", n, (lambda p=paths[n], s=s: build(p, s))) for n in routed for s in spans]
-    import test_1658_pounce_tol_and_oa_master as t1658
-
-    for n in (12, 16, 20, 24):
-        for seed in (21, 22):
-            for persp in (False, True):
-                lab = f"portfolio_n{n}_s{seed}_{'persp' if persp else 'bigm'}"
-                out.append(
-                    (
-                        lab,
-                        None,
-                        (
-                            lambda n=n, seed=seed, persp=persp: t1658._portfolio(
-                                n=n, seed=seed, perspective=persp
-                            )
-                        ),
-                    )
-                )
-    return routed, out
-
-
-def cmd_route(a) -> int:
-    from discopt.modeling.core import ObjectiveSense
-    from discopt.validation.feasibility import verify_point
-
-    _assert_discopt_under_test()
-    hdr = _header()
-    spans = [float(s) for s in a.spans.split(",")]
-    solu = _solu()
-    routed, models = _route_models(spans)
-    print(
-        "header",
-        json.dumps(hdr),
-        f"routed {len(routed)}: {routed}",
-        f"models {len(models)}",
-        flush=True,
-    )
-    rows, checks, viol, errors, fired = [], 0, [], [], 0
-    for i, (lab, inst, build) in enumerate(models, 1):
-        m = build()
-        sense = 1.0 if m._objective.sense == ObjectiveSense.MINIMIZE else -1.0
-        t = time.perf_counter()
-        try:
-            r = m.solve(time_limit=a.time_limit)
-        except Exception as e:  # recorded, counted, fails the run
-            errors.append(f"{lab}: {type(e).__name__}: {e}"[:300])
-            print(f"[route {i}/{len(models)}] {lab:34s} ERROR {errors[-1]}", flush=True)
-            continue
-        w = time.perf_counter() - t
-        ok = None
-        if r.x is not None:
-            flat = np.concatenate([np.ravel(np.asarray(r.x[v.name], float)) for v in m._variables])
-            ok = bool(verify_point(m, flat).ok)
-        did = "master=highs" in (r.algorithm_route or "")
-        fired += did
-        refs = [("solu", solu[inst])] if inst in solu else []
-        if ok and r.objective is not None:
-            refs.append(("incumbent", float(r.objective)))
-        if r.bound is not None:
-            for lab_ref, ref in refs:
-                checks += 1
-                if sense * r.bound > sense * ref + 1e-6 * max(1.0, abs(ref)):
-                    viol.append(f"{lab} bound {r.bound} past {lab_ref} {ref}")
-        if r.gap_certified and ok is False:
-            viol.append(f"{lab} certified an unverified point")
-        rec = {
-            "model": lab,
-            "status": str(r.status),
-            "cert": bool(r.gap_certified),
-            "obj": r.objective,
-            "bound": r.bound,
-            "wall": w,
-            "feas_ok": ok,
-            "fired": did,
-            "route": r.algorithm_route,
-        }
-        rows.append(rec)
-        print(
-            f"[route {i}/{len(models)}] {lab:34s} {rec['status']:12s} cert={rec['cert']!s:5s} "
-            f"wall={w:6.2f} feas={ok} fired={did}",
-            flush=True,
-        )
-        Path(a.out).write_text(
-            json.dumps(
-                {
-                    "header": hdr,
-                    "args": vars(a),
-                    "rows": rows,
-                    "checks": checks,
-                    "violations": viol,
-                    "errors": errors,
-                },
-                indent=1,
-                default=str,
-            )
-            + "\n"
-        )
-    cert = sum(r["cert"] for r in rows)
-    print(
-        f"route: models={len(models)} certified={cert} wall={sum(r['wall'] for r in rows):.1f}s "
-        f"fired={fired} checks={checks} violations={len(viol)} errors={len(errors)}",
-        flush=True,
-    )
-    for v in viol + errors:
-        print("FLAG", v, flush=True)
-    return 0 if checks and fired and not viol and not errors else 1
-
-
 # ----------------------------------------------------------------------------- decomp e2e
 def cmd_decomp_e2e(a) -> int:
     import xml.etree.ElementTree as ET
@@ -684,10 +520,6 @@ def main(argv=None) -> int:
     r.add_argument("--out", required=True)
     r.add_argument("--rounds", type=int, default=3)
     r.add_argument("--time-limit", type=float, default=60.0)
-    ro = sub.add_parser("route")
-    ro.add_argument("--out", required=True)
-    ro.add_argument("--spans", default="0,3,6")
-    ro.add_argument("--time-limit", type=float, default=30.0)
     rc = sub.add_parser("recheck")
     rc.add_argument("json")
     d = sub.add_parser("decomp-e2e")
@@ -699,7 +531,6 @@ def main(argv=None) -> int:
         "capture-gdp": cmd_capture_gdp,
         "replay": cmd_replay,
         "recheck": cmd_recheck,
-        "route": cmd_route,
         "decomp-e2e": cmd_decomp_e2e,
     }[a.cmd](a)
 

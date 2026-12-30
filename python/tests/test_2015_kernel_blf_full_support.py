@@ -48,16 +48,3 @@ def test_the_constraint_rows_stay_fixed_rows(monkeypatch):
     assert len(only_w) == 2, "x*y == 2 must reach every node LP as two fixed rows"
     rhs = sorted(spec["fixed_rhs"][only_w].tolist())
     assert np.allclose(rhs, [-2.0, 2.0])
-
-
-@pytest.mark.usefixtures("other_routes")
-def test_the_kernel_certifies_it(monkeypatch):
-    monkeypatch.delenv("DISCOPT_KERNEL_BLF_FULL_SUPPORT", raising=False)
-    # FBBT proves x >= 0.5, so this model is a geometric program and the #2589 GP
-    # route would solve it before the kernel; the kernel is what this test probes.
-    monkeypatch.setenv("DISCOPT_GP_IMPLIED_POSITIVITY", "0")
-    r = _model().solve(time_limit=20)
-    assert (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal" and r.gap_certified
-    assert r.objective == pytest.approx(4.0, abs=1e-5)
-    assert r.bound <= 4.0 + 1e-6

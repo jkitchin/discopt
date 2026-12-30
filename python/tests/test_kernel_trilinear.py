@@ -117,15 +117,8 @@ def test_kernel_certifies_the_small_model(monkeypatch):
     assert res["bound"] == pytest.approx(TRI_OPT, abs=1e-4)
 
 
-def test_solve_routes_to_the_kernel_and_agrees(monkeypatch):
-    """End to end: the Python tree (flag off) and the kernel (flag on) certify the
-    same optimum."""
-    out = {}
-    for arm in ("0", "1"):
-        monkeypatch.setenv(FLAG, arm)
-        r = _tri().solve(time_limit=60)
-        assert r.status == "optimal", (arm, r.status)
-        assert r.objective == pytest.approx(TRI_OPT, abs=1e-5)
-        out[arm] = r
-    assert not out["0"].algorithm_route.startswith("native-spatial")
-    assert out["1"].algorithm_route.startswith("native-spatial")
+def test_solve_agrees_with_the_kernel():
+    """End to end: the default path certifies the optimum the kernel certifies above."""
+    r = _tri().solve(time_limit=60)
+    assert r.status == "optimal", r.status
+    assert r.objective == pytest.approx(TRI_OPT, abs=1e-5)

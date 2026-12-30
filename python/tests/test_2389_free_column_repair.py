@@ -353,7 +353,7 @@ def test_flipped_sign_keeping_column_is_re_solved(caplog, monkeypatch, use_lp):
     assert opt - 1e-9 <= bound <= opt + 1e-12, (bound, opt)
 
 
-def test_polish_resolve_plumbing(monkeypatch):
+def test_polish_resolve_plumbing(monkeypatch, python_routes):
     """The convex route's one polish re-solve (#2389). arki0012's pounce point
     stopped with real slopes of 2.4e-8 toward ``+inf``, where no sign-feasible
     multiplier exists; a warm-started tol 1e-12 re-solve brought them to 3.2e-15
@@ -444,7 +444,7 @@ def test_curvature_supports_respect_the_termwise_proof_region():
 
 
 @pytest.mark.usefixtures("no_presolve_apply")
-def test_polish_does_not_resolve_a_residual_refusal(monkeypatch):
+def test_polish_does_not_resolve_a_residual_refusal(monkeypatch, python_routes):
     """PR #2393 review: ``min x s.t. (x-3)^2 <= 0`` has a single feasible point, so
     Slater fails and #849's residual gate withholds the certificate (test_945 pins
     that on ``x in [1, 10]``). With the box opened to ``[1, inf)`` the polish

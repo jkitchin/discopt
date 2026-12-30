@@ -205,7 +205,7 @@ def test_nested_cone_rows_are_passed_up_unchanged(monkeypatch):
 
 
 @pytest.mark.parametrize("builder", ["nested", "flat"])
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_solves_agree_with_big_m_on_the_convex_route(monkeypatch, builder):
     monkeypatch.setenv(FLAG, "1")
 
@@ -233,4 +233,3 @@ def test_solves_agree_with_big_m_on_the_convex_route(monkeypatch, builder):
     ref = m_b.solve(gdp_method="big-m", time_limit=60)
     assert r.status == "optimal" and ref.status == "optimal"
     assert r.objective == pytest.approx(ref.objective, abs=1e-5)
-    assert "convex" in (r.algorithm_route or ""), r.algorithm_route

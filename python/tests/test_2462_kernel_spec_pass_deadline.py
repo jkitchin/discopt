@@ -29,7 +29,6 @@ probe moves, and declined past the solve's deadline), the generic cone pre-gate
 
 from __future__ import annotations
 
-import collections
 import pathlib
 import time
 
@@ -37,13 +36,6 @@ import discopt.modeling as dm
 import numpy as np
 import pytest
 from discopt._relax import spatial_presolve as P
-from discopt._relax.spatial_producer import build_spatial_kernel_spec
-from discopt._relax.spatial_symmetry import (
-    SIGN_SYMMETRY_STATS,
-    _gf2_canonical_basis,
-    break_sign_symmetries,
-    detect_sign_symmetries,
-)
 from discopt.modeling.core import from_nl
 
 DATA = pathlib.Path(__file__).parent / "data" / "minlplib_nl"
@@ -92,115 +84,6 @@ def _random_system(rng, n: int) -> list[set[int]]:
             e ^= {int(j)}  # a repeated column cancels, as in detect_sign_symmetries
         eqs.append(e)
     return eqs
-
-
-@pytest.mark.parametrize("seed", range(40))
-def test_gf2_basis_matches_the_dense_elimination(seed):
-    rng = np.random.default_rng(seed)
-    n = int(rng.integers(1, 40))
-    eqs = _random_system(rng, n)
-    got = _gf2_canonical_basis(n, eqs, None)
-    want = _dense_reference(n, eqs)
-    assert got == want
-    # every basis vector solves every equation (independent of both eliminations)
-    for _f, cols in got:
-        s = set(cols)
-        assert all(len(e & s) % 2 == 0 for e in eqs)
-
-
-def test_gf2_basis_counts_a_nontrivial_mix():
-    """The random systems above do reach every branch: free classes inside and
-    outside the long-equation system, pivots with dependents, pins and unions."""
-    n_hard_free = n_dependents = n_cases = 0
-    for seed in range(40):
-        rng = np.random.default_rng(seed)
-        n = int(rng.integers(1, 40))
-        eqs = _random_system(rng, n)
-        for _f, cols in _gf2_canonical_basis(n, eqs, None):
-            n_cases += 1
-            n_dependents += len(cols) > 1
-            n_hard_free += any(len(e & set(cols)) == 2 for e in eqs if len(e) >= 3)
-    assert n_cases > 100 and n_dependents > 20 and n_hard_free > 5
-
-
-def test_gf2_basis_honours_an_expired_deadline():
-    assert _gf2_canonical_basis(4, [{0, 1, 2}, {1, 2, 3}], time.perf_counter() - 1.0) is None
-
-
-def _kernel_spec(monkeypatch, path: pathlib.Path) -> dict:
-    """The spec the solver hands the kernel presolve for the model at ``path``."""
-    import discopt.solver as S
-
-    got: list = []
-
-    def capture(spec, solve_kwargs, deadline=None):
-        got.append(dict(spec))
-        return spec, None
-
-    with monkeypatch.context() as mp:
-        mp.setattr(S, "_kernel_presolve_main", capture)
-        mp.setenv("DISCOPT_KERNEL_SIGN_SYMMETRY", "0")
-        from_nl(str(path)).solve(time_limit=30)
-    assert got, f"{path.name} did not reach the native kernel"
-    return got[0]
-
-
-def test_presolve_index_and_row_magnitudes_match_full_scans(monkeypatch):
-    """At every substitution, ``_uses`` equals a scan of every term and BLF, and each
-    row's magnitude multiset equals its coefficients' (#2462 bookkeeping)."""
-    spec = _kernel_spec(monkeypatch, DATA / "nvs06.nl")
-    checks = collections.Counter()
-    real_sub = P._Problem._substitute
-
-    def brute_uses(prob, j):
-        out = dict(t_in=[], t_out=[], b_in=[], b_out=[])
-        for t, d in prob.terms.items():
-            if d["i"] == j or (d["kind"] == 0 and d["j"] == j):
-                out["t_in"].append(t)
-            if d["out"] == j:
-                out["t_out"].append(t)
-        for t, d in prob.blfs.items():
-            if j in d["A"][0] or j in d["B"][0]:
-                out["b_in"].append(t)
-            if d["w"] == j:
-                out["b_out"].append(t)
-        return out
-
-    def checked(prob, j, form, b, *, eliminate):
-        for k in range(prob.n):
-            assert prob._uses(k) == brute_uses(prob, k), k
-            checks["uses"] += 1
-        for r, (row, _rhs) in prob.rows.items():
-            assert prob.row_abs[r] == collections.Counter(abs(a) for a in row.values()), r
-            checks["rows"] += 1
-        return real_sub(prob, j, form, b, eliminate=eliminate)
-
-    monkeypatch.setattr(P._Problem, "_substitute", checked)
-    out = P.presolve_spec(spec)
-    assert out is not None and out[2]["n_fixed"] + out[2]["n_eliminated"] > 0
-    assert checks["uses"] > 100 and checks["rows"] > 100, checks
-
-
-def test_both_passes_decline_past_their_deadline(monkeypatch):
-    spec = _kernel_spec(monkeypatch, DATA / "nvs06.nl")
-    assert P.presolve_spec(spec) is not None  # it does reduce this spec
-    before = P.PRESOLVE_STATS["declined_deadline"]
-    assert P.presolve_spec(spec, deadline=time.perf_counter() - 1.0) is None
-    assert P.PRESOLVE_STATS["declined_deadline"] == before + 1
-
-    m = dm.Model("circle")
-    x = m.continuous("x", lb=-1, ub=1)
-    y = m.continuous("y", lb=-1, ub=1)
-    t = m.continuous("t", lb=-2, ub=2)
-    m.minimize(t)
-    m.subject_to(t >= x)
-    m.subject_to(x**2 + y**2 == 1)
-    sspec = {k: v for k, v in build_spatial_kernel_spec(m).items() if not k.startswith("meta_")}
-    assert detect_sign_symmetries(sspec)[0]  # y -> -y is found without a deadline
-    before = SIGN_SYMMETRY_STATS["declined_deadline"]
-    out, info = break_sign_symmetries(sspec, deadline=time.perf_counter() - 1.0)
-    assert out is sspec and info["generators"] == [] and info["declined"] == "deadline"
-    assert SIGN_SYMMETRY_STATS["declined_deadline"] == before + 1
 
 
 def _chain_spec(n: int) -> dict:
@@ -264,49 +147,6 @@ def test_presolve_bookkeeping_work_is_linear(n):
     assert info["work"].get("clean_row_entries_scanned", 0) == 0
     visits = info["work"]["uses_visits"]
     assert 0 < visits <= 40 * n, visits
-
-
-def test_presolve_reduction_is_unchanged_by_the_bookkeeping(monkeypatch):
-    """Bound-neutral: with the index and the row multisets bypassed (``_uses`` as a
-    full scan, ``_clean_row`` always scanning), the reduced spec is identical."""
-    spec = _kernel_spec(monkeypatch, DATA / "nvs06.nl")
-    fast = P.presolve_spec(spec)
-
-    def full_uses(prob, j):
-        out = dict(t_in=[], t_out=[], b_in=[], b_out=[])
-        for t, d in prob.terms.items():
-            if d["i"] == j or (d["kind"] == 0 and d["j"] == j):
-                out["t_in"].append(t)
-            if d["out"] == j:
-                out["t_out"].append(t)
-        for t, d in prob.blfs.items():
-            if j in d["A"][0] or j in d["B"][0]:
-                out["b_in"].append(t)
-            if d["w"] == j:
-                out["b_out"].append(t)
-        return out
-
-    monkeypatch.setattr(P._Problem, "_uses", full_uses)
-    monkeypatch.setattr(P, "_counter_discard", lambda c, v: None)
-    real_clean = P._Problem._clean_row
-
-    def always_scan(prob, r):
-        prob.row_abs[r] = collections.Counter([0.0, 1.0])  # force the scan path
-        return real_clean(prob, r)
-
-    monkeypatch.setattr(P._Problem, "_clean_row", always_scan)
-    slow = P.presolve_spec(spec)
-    assert fast is not None and slow is not None
-    n_cmp = 0
-    for k in fast[0]:
-        a, b = fast[0][k], slow[0][k]
-        if isinstance(a, np.ndarray):
-            assert np.array_equal(a, b, equal_nan=True), k
-        else:
-            assert a == b, k
-        n_cmp += 1
-    assert fast[2]["stats"] == slow[2]["stats"]
-    assert n_cmp > 20
 
 
 #: The issue's two instances, then the ones its full-MINLPLib comment added: the
@@ -500,46 +340,6 @@ def test_python_built_long_chain_returns_near_its_time_limit():
     wall = time.perf_counter() - t0
     assert res.status in ("time_limit", "feasible", "optimal"), res.status
     assert wall < 30 + 15, wall
-
-
-def test_spec_pass_deadline_follows_the_role2_convention():
-    """The pass deadline is a role-2 carve: 20% of the time left normally, and under
-    ``deterministic`` the solve's own role-1 deadline, so an expired 20% carve with
-    time left on the solve does not stop the pass (#912/#1371)."""
-    import dataclasses
-
-    import discopt.solver as S
-    from discopt import solver_tuning
-
-    assert S._kernel_spec_pass_deadline(None) is None
-    role1 = time.perf_counter() + 100.0
-    r1 = solver_tuning.ROLE1_DEADLINE.set(role1)
-    try:
-        for deterministic in (False, True):
-            token = solver_tuning.set_current(
-                dataclasses.replace(solver_tuning.SolverTuning(), deterministic=deterministic)
-            )
-            try:
-                # 1 ms left before the outer deadline: the 20% carve is ~0.2 ms
-                d = S._kernel_spec_pass_deadline(time.perf_counter() + 1e-3)
-                if deterministic:
-                    assert d == role1
-                    # ... and the pass then runs to completion on a real spec
-                    out, info = break_sign_symmetries(
-                        {
-                            k: v
-                            for k, v in build_spatial_kernel_spec(_circle_model()).items()
-                            if not k.startswith("meta_")
-                        },
-                        deadline=d,
-                    )
-                    assert info["declined"] is None and info["generators"]
-                else:
-                    assert d is not None and d < time.perf_counter() + 1e-2
-            finally:
-                solver_tuning.reset_current(token)
-    finally:
-        solver_tuning.ROLE1_DEADLINE.reset(r1)
 
 
 def _circle_model():

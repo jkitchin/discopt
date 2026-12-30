@@ -204,7 +204,7 @@ def test_the_lifted_copy_is_pinned_when_its_disjunct_is_off():
 # ----------------------------------------------------------------------------- deadline
 
 
-@pytest.mark.usefixtures("other_routes")
+@pytest.mark.usefixtures("python_routes")
 def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(monkeypatch):
     """Every sweep's deadline is inside the solve's; a 12 s limit used to return after 15 s.
 
@@ -213,7 +213,6 @@ def test_per_node_bound_tightening_never_gets_a_deadline_past_the_time_limit(mon
     import discopt._relax.obbt as obbt
     import discopt.solver as solver
 
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")  # the tree whose nodes run it
     monkeypatch.setattr(solver, "_PER_NODE_OBBT_PER_NODE_S", 1e4)
     limit = 60.0
     seen = []

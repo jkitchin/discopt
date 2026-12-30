@@ -39,7 +39,7 @@ pytestmark = [pytest.mark.relaxation, pytest.mark.usefixtures("no_shor_step")]
 
 
 @pytest.fixture(autouse=True)
-def _python_routes(other_routes):
+def _python_routes(python_routes):
     """The role-2 helpers here are the Python routes'. A ``deterministic=True`` solve
     goes to the Rust crate since #2972 (its clocks: ``discopt_core::clock``, tested in
     ``crates/discopt-solver/tests/deterministic.rs``), so keep each solve here."""

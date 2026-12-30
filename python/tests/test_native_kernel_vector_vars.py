@@ -112,49 +112,9 @@ def test_default_is_on_with_an_opt_out(monkeypatch):
     assert sp._vector_vars_enabled() is False
 
 
-@pytest.mark.smoke
-def test_array_solve_walks_the_scalar_twins_tree(monkeypatch):
-    """Same spec, same kernel: the certified objective, the dual bound and the node
-    count must all match the scalar twin's exactly. A continuous QP, so neither twin
-    takes the integer-bilinear lift and both reach the native kernel."""
-    monkeypatch.setenv(FLAG, "1")
-    a = _qp(True, n=8, seed=1, integer=False).solve(time_limit=60)
-    s = _qp(False, n=8, seed=1, integer=False).solve(time_limit=60)
-    assert (s.algorithm_route or "").startswith("native-spatial"), s.algorithm_route
-    assert (a.algorithm_route or "").startswith("native-spatial"), a.algorithm_route
-    assert s.status == "optimal" and s.gap_certified
-    assert a.status == "optimal" and a.gap_certified
-    assert a.objective == pytest.approx(s.objective, rel=1e-12, abs=1e-12)
-    assert a.bound == s.bound
-    assert a.node_count == s.node_count
-    # The answer comes back in the array's own shape.
-    assert np.asarray(a.x["x"]).shape == (8,)
-
-
 def _nonconvex(arr):
     m = dm.Model("nc")
     x = _vars(m, arr, "x", 2, 0, 4)
     m.minimize(-x[0] * x[1] + x[0])
     m.subject_to(x[0] + x[1] <= 5)
     return m
-
-
-@pytest.mark.smoke
-@pytest.mark.parametrize("arr", [False, True], ids=["scalar", "array"])
-def test_a_cut_callback_is_never_swallowed_by_the_kernel(arr, monkeypatch):
-    """The kernel has no cut hook. Before this, a ``cut_callback`` on a SCALAR model
-    on the spatial path reached it and was called 0 times, silently (the #1535
-    defect on this route); its test only passed because its model used an array
-    variable, which never reached the kernel. The kernel must decline instead."""
-    monkeypatch.setenv(FLAG, "1")
-    calls = []
-
-    def cut(ctx, model):
-        calls.append(ctx.node_id)
-        return []
-
-    with pytest.warns(UserWarning, match="cut_callback"):
-        r = _nonconvex(arr).solve(cut_callback=cut, time_limit=30, solver="bb")
-    assert calls, "the cut_callback was never called"
-    assert not (r.algorithm_route or "").startswith("native-spatial"), r.algorithm_route
-    assert r.status == "optimal" and r.gap_certified

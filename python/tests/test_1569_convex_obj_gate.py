@@ -27,7 +27,7 @@ from discopt import solver
 from discopt._tape_nlp_evaluator import build_evaluator
 from scipy.optimize import minimize
 
-pytestmark = pytest.mark.usefixtures("no_shor_step")
+pytestmark = [pytest.mark.usefixtures("no_shor_step"), pytest.mark.usefixtures("python_routes")]
 
 _WARN = "convex-quadratic objective test failed"
 
@@ -135,7 +135,6 @@ def test_1569_array_variable_gate_engages_without_warning(lb, ub, caplog):
 def test_1569_issue_repro_solve(caplog, monkeypatch):
     # #2015: the full-support claim lets the native kernel take this model; the
     # gate under test is the Python tree's, so pin it.
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     caplog.set_level(logging.DEBUG, logger="discopt.solver")
     seen: list[bool] = []
     orig = solver._objective_is_convex_quadratic

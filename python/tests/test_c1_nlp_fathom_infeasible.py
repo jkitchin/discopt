@@ -124,7 +124,6 @@ def test_nonrigorous_fathom_is_not_reported_infeasible(monkeypatch):
     # The Python tree, not the native kernel: these doubles wrap ``PyTreeManager``.
     # (This used to pass ``nlp_solver="ipopt"`` for that, which an install without
     # cyipopt now refuses; Ipopt was never exercised, the node NLP is stubbed.)
-    monkeypatch.setenv("DISCOPT_NATIVE_SPATIAL_KERNEL", "0")
     monkeypatch.setattr(S, "_solve_node_nlp", _failing_node_nlp)
     monkeypatch.setattr(S, "_solve_root_node_multistart", _failing_multistart)
     # No rigorous relaxation bound available (mccormick 'none' + no interval save):

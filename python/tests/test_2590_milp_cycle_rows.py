@@ -132,6 +132,10 @@ def _solve(model, flag: str, monkeypatch):
     # These models are unconstrained binary polynomials, which the exact Boolean
     # elimination route solves before the MILP reform; pin the reform route under test.
     monkeypatch.setenv("DISCOPT_BOOLEAN_ELIMINATION", "0")
+    # The rows are added by the Python MILP reform; step the Rust solver aside.
+    from discopt import solver
+
+    monkeypatch.setattr(solver, "_crate_declines", lambda options: "a test of the Python routes")
     added: list[int] = []
     real = cc.add_milp_cycle_rows
 
