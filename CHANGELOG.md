@@ -249,6 +249,11 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The missing-bound warning no longer calls a nonlinear disjunctive model linear.** `gdp_method="ldsda"` on a model whose
+  disjuncts hold `exp`, squares and quotients returned `feasible` with no bound and warned "The model is linear, so no relaxation
+  envelope is involved". The test for a linear model read only the ordinary rows, not those inside a disjunction or an indicator
+  constraint, and the warning ignored the reason the method had recorded. It now gives that reason ("LD-SDA is a local search; it
+  proves no bound") and the route, and the linear-model test reads disjuncts and indicator rows.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every

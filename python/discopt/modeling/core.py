@@ -4536,15 +4536,44 @@ def _is_linear_model(model: "Model") -> bool:
     answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
     it cannot read keeps the generic diagnostic. So does one that is not read at once:
     1.7 s for the objective of a dense QP, after the time limit.
+
+    The classifier reads the model's ordinary rows only. The rows inside a disjunction
+    (``either_or``, ``add_disjunction``) or behind an indicator (``if_then``) are not
+    among them, so a GDP whose disjuncts hold ``exp`` rows classified as an LP and was
+    called linear. Those rows are checked here as well; a structured item this
+    function does not know makes it answer ``False`` rather than guess.
     """
     from discopt import _setup_clock
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
     try:
         with _setup_clock.setup_clock(_time.perf_counter()):
-            return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+            if classify_problem(model) not in (ProblemClass.LP, ProblemClass.MILP):
+                return False
     except _setup_clock.SetupExpired:
         return False
+    return _structured_rows_are_linear(model)
+
+
+def _structured_rows_are_linear(model: "Model") -> bool:
+    """Whether every row in ``model``'s disjunctions and indicator constraints is affine."""
+    from discopt._relax.gdp_reformulate import _extract_body_terms
+
+    # ``builtins_sum``: this module's ``sum`` builds an expression.
+    n = int(builtins_sum(int(v.size) for v in model._variables))
+
+    def linear(item: Any) -> bool:
+        if isinstance(item, Constraint):
+            return _extract_body_terms(item.body, model, n) is not None
+        if isinstance(item, _DisjunctiveConstraint):
+            return all(linear(row) for group in item.disjuncts for row in group)
+        if isinstance(item, _IndicatorConstraint):
+            return linear(item.constraint)
+        # Boolean logic and SOS sets add no nonlinear term.
+        return isinstance(item, (_LogicalConstraint, _SOSConstraint))
+
+    # An ordinary ``Constraint`` is a row the classifier has already read.
+    return all(linear(c) for c in model._constraints if not isinstance(c, Constraint))
 
 
 def _objective_poles_or_none(model: "Model") -> list:
@@ -14465,6 +14494,28 @@ class Model:
                 "(status=error: %s). The result cannot be certified globally optimal.",
                 self.name,
                 result.error,
+            )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
+            and (_gdp_why := (result.solver_stats or {}).get("lb_invalid_reason"))
+        ):
+            # A GDP algorithm (``gdp_method=``) that gave up its bound records why
+            # (``GDPAlgorithm.lb_invalid_reason``): LD-SDA is a local search and proves
+            # none by design; LOA/GLOA withdraw theirs when a subproblem was not solved
+            # globally. That reason is the cause. The linear-model and envelope
+            # diagnostics below guess at one, and the linear one was wrong: the
+            # notebook's LD-SDA solve of a GDP with ``exp`` disjunct rows was told
+            # "the model is linear".
+            _logging.getLogger("discopt.solver").warning(
+                "No valid dual bound was produced for model %r (status=%s): %s. The "
+                "result cannot be certified globally optimal. Route: %s.",
+                self.name,
+                result.status,
+                _gdp_why,
+                result.algorithm_route,
             )
         elif (
             isinstance(result, SolveResult)
