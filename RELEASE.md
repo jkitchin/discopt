@@ -149,6 +149,8 @@ its sides (#2974) -- changed defaults (most models are solved by the Rust crate,
             --arm <discopt arm> --metric $m
       done
       ```
+      Draw the solved share by problem class from the same run with
+      `minlplib_class_figures.py` (runbook §7).
       To add BARON, run `minlplib_baron_panel.py` (runbook §8, about 6-8 h serial)
       and pass `--baron-from <baron out>/results.jsonl`. The docs show the
       `discopt-solver` command as the discopt curve: run `minlplib_cli_panel.py`

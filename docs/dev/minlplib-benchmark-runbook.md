@@ -215,6 +215,22 @@ done
   easy instances. Show both.
 - `--scip-from` takes SCIP rows from an earlier run when this one reused them.
 
+The solved share by problem class comes from the same rows and the same scoring:
+
+```bash
+python discopt_benchmarks/scripts/minlplib_class_figures.py --out <out> \
+    --solu $M/minlplib.solu --instance-csv $M/instancedata.csv \
+    --arm <discopt arm> [--baron-from <baron out>/results.jsonl]
+```
+
+- `minlplib_class_dots` is the figure to read values from (paper, docs).
+  `minlplib_class_radar` is an overview for a talk or a web page; the area inside an
+  outline depends on the order of the spokes and has no meaning.
+- A class is continuous or integer, quadratic or general, convex or nonconvex.
+  MINLPLib marks no continuous instance as convex, so six of the eight occur.
+- The class counts add up to the counts of `minlplib_profiles.py`, less any instance
+  printed as `LEFT OUT` because `instancedata.csv` does not have it (`netmod_kar2`).
+
 ## 8. BARON on the full corpus
 
 BARON does not go through the panel. The AMPL `baron` binary is demo-licensed (10
