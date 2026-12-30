@@ -130,6 +130,9 @@ def test_repair_still_repairs_the_solvers_own_residual_in_the_box():
 # tree whatever its node cap, too close to the slow lane's 60 s budget, with the 60 s
 # ``time_limit`` as its quality bar.
 @pytest.mark.parametrize("route", ["python"])
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_maxmineig2_is_certified_at_its_optimum(route, caplog, monkeypatch):
     """The instance the defect was measured on; either fix alone leaves it
     ``feasible`` at 0.39617 with gap 1.7e-3.
