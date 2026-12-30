@@ -8,8 +8,6 @@ and re-solves the resulting NLP.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import functools
 import itertools
 import logging
@@ -1711,11 +1709,11 @@ class StartpointSlot:
     (:meth:`take` empties the slot) and starts from it. Nothing here is a
     candidate incumbent: a point leaves the slot only as a start.
 
-    Today it is a one-shot handoff: the linear shift in the native kernel's seed
-    stage is the only producer, and the same seed call takes the point at once, so
-    within a solve the ranking never compares two points. It is the shared slot for
-    later producers (other rejected points, as in SCIP); the ranking is tested on
-    its own so those can rely on it.
+    No solve opens one today. Its only producer was the in-solve linear shift of the
+    native kernel's seed stage, whose call site went with that stage (cc69dab7c);
+    the per-solve slot that call fed was retired with the function. The class is
+    kept for a later producer (other rejected points, as in SCIP), and its ranking
+    is tested on its own so one can rely on it.
     """
 
     __slots__ = ("x", "violation", "objective", "offers", "kept")
@@ -1754,30 +1752,6 @@ class StartpointSlot:
         x, self.x = self.x, None
         self.violation = self.objective = math.inf
         return x
-
-
-#: The active solve's start-point slot (#2441 item 1), opened by
-#: ``Model.solve`` (``_heuristic_ledger.publishes_heuristic_stats``); ``None``
-#: outside a solve.
-_STARTPOINT: "contextvars.ContextVar[Optional[StartpointSlot]]" = contextvars.ContextVar(
-    "discopt_startpoint_slot", default=None
-)
-
-
-@contextlib.contextmanager
-def startpoint_scope():
-    """Publish a fresh :class:`StartpointSlot` for the block (one per solve)."""
-    slot = StartpointSlot()
-    token = _STARTPOINT.set(slot)
-    try:
-        yield slot
-    finally:
-        _STARTPOINT.reset(token)
-
-
-def current_startpoint_slot() -> Optional[StartpointSlot]:
-    """The active solve's slot, or ``None`` outside a solve."""
-    return _STARTPOINT.get()
 
 
 def linear_shift_eligible(model: Model, evaluator: NLPEvaluator) -> np.ndarray:
@@ -2016,52 +1990,6 @@ def complete_dependent_columns(
                 return None
         unknown[pc] = False
     return x
-
-
-@attributed("linear_shift_repair", declined=lambda: None)
-def linear_shift_candidate(
-    evaluator: NLPEvaluator,
-    x: np.ndarray,
-    *,
-    model: Optional[Model] = None,
-    lift: Optional[tuple[NLPEvaluator, np.ndarray]] = None,
-) -> Optional[np.ndarray]:
-    """In-solve linear-shift repair (#2441 item 1): the shifted point when every
-    violated row closed, else ``None``.
-
-    ``lift=(lift_evaluator, lift_x)`` is for a solve on a factorable lift whose
-    first ``len(x)`` columns are ``evaluator``'s model: the shift runs on that
-    source model (on the lift, every aux-definition row a rounded integer moves is
-    violated and none can be shifted), then the aux columns are recomputed from
-    their defining rows (:func:`complete_dependent_columns`, ``lift_x`` supplying
-    their starting values) and the returned point is in lift coordinates.
-
-    A point the shift could not fully repair is offered to the active solve's
-    :class:`StartpointSlot` (ranked by its remaining maximum violation), so a later
-    sub-NLP can start from it. Inside a solve it runs unless the
-    ``linear_shift_repair`` heuristic is switched off (``"auto"`` is on since its
-    §5 panel); the returned point is a candidate the caller verifies.
-    """
-    sh = linear_shift(evaluator, x, model=model)
-    if sh is None:
-        return None
-    point: Optional[np.ndarray] = sh.x
-    if lift is not None:
-        lift_ev, lift_x = lift
-        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
-        n = sh.x.shape[0]
-        full[:n] = sh.x
-        unknown = np.arange(full.shape[0]) >= n
-        point = complete_dependent_columns(lift_ev, full, unknown)
-    if point is None:
-        return None
-    if sh.complete:
-        return point
-    slot = _STARTPOINT.get()
-    if slot is not None:
-        # A non-finite objective (a domain error) ranks last; see ``offer``.
-        slot.offer(point, sh.max_violation_after, float(evaluator.evaluate_objective(sh.x)))
-    return None
 
 
 def _check_constraint_feasibility(

@@ -51,7 +51,6 @@ from typing import Any, Optional
 import numpy as np
 import scipy.sparse as sp
 
-from discopt._heuristic_ledger import attributed
 from discopt._relax.sparsity import _variable_indices_iterative
 from discopt.modeling.core import (
     BinaryOp,
@@ -1540,58 +1539,3 @@ def run_undercover(
             if np.isfinite(fo) and fo < stats["sub_mip_objective"]:
                 cands.insert(0, pt)
     return UndercoverResult(cands, stats)
-
-
-def _declined_list() -> list:
-    return []
-
-
-@attributed("undercover", declined=_declined_list)
-def undercover_candidates(
-    evaluator,
-    x: np.ndarray,
-    *,
-    model: Model,
-    lift=None,
-    backend=None,
-    time_budget: Optional[float] = None,
-    nlp_options: Optional[dict] = None,
-) -> list[np.ndarray]:
-    """In-solve undercover (#2441 item 2): candidate points, best first, unverified.
-
-    ``x`` is the reference point (the relaxation solution); ``evaluator`` and
-    ``model`` are the source model's. ``lift=(lift_evaluator, lift_x)`` is for a
-    solve on a factorable lift whose first ``len(x)`` columns are the source
-    model: each candidate's aux columns are recomputed from their defining rows
-    (:func:`~discopt._relax.primal_heuristics.complete_dependent_columns`), and a
-    candidate whose completion fails is dropped. Inside a solve it runs only when
-    the ``undercover`` heuristic is on (the default since its §5 panel; ``off`` opts
-    out); the caller verifies.
-
-    The in-solve path has one fixing alternative, the relaxation point: it runs in
-    the native kernel's seed stage, before any incumbent exists. SCIP's second
-    alternative (the incumbent) is the standalone :func:`discopt.heuristics.undercover`'s
-    ``incumbent=``.
-    """
-    from discopt._relax.primal_heuristics import complete_dependent_columns
-
-    out = run_undercover(
-        model,
-        evaluator,
-        [("relaxation", x)],
-        backend=backend,
-        time_budget=time_budget,
-        nlp_options=nlp_options,
-    )
-    if lift is None:
-        return out.candidates
-    lift_ev, lift_x = lift
-    lifted = []
-    for cand in out.candidates:
-        full = np.asarray(lift_x, dtype=np.float64)[: lift_ev.n_variables].copy()
-        n = cand.shape[0]
-        full[:n] = cand
-        pt = complete_dependent_columns(lift_ev, full, np.arange(full.shape[0]) >= n)
-        if pt is not None:
-            lifted.append(pt)
-    return lifted

@@ -60,7 +60,7 @@ def test_rule_based_params_bilinear_minlp():
     assert "partitions" not in p
     assert 'solver="amp"' in p["reasoning"]
     # #1362: the advisor used to recommend "ipm" and call it a "pure-JAX IPM".
-    # That engine is retired; "ipm" is a silent alias for POUNCE, so the advice
+    # That engine is retired; "ipm" is a deprecated alias of POUNCE, so the advice
     # was a no-op described wrongly. It now names the engine that exists.
     assert p["nlp_solver"] == "pounce"
     assert "jax" not in p["reasoning"].lower()
