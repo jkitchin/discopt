@@ -9,13 +9,10 @@ presolve calls it infeasible.
 
 from __future__ import annotations
 
-import ast
 import os
 import subprocess
 import sys
-from pathlib import Path
 
-import discopt
 import discopt.modeling as dm
 import numpy as np
 import pytest
@@ -108,7 +105,7 @@ def test_a_refused_run_leaves_no_answer_behind():
     import highspy
     from discopt._optional_highs import last_refusal, run_checked, run_highs
 
-    for run in (run_checked, lambda h: run_highs(h, mip=True)):
+    for run in (run_checked, run_highs):
         h = _highs(k=10.0)
         assert run(h) == highspy.HighsStatus.kOk
         assert h.getModelStatus() == highspy.HighsModelStatus.kOptimal
@@ -167,22 +164,28 @@ def test_a_failed_run_gives_the_lazy_master_no_bound():
     assert res.bound is None and res.x is None
 
 
-def test_every_run_that_does_not_look_says_that_it_is_of_an_lp():
-    """``run_checked`` always looks at the matrix, ``run_highs`` where it is told ``mip=True``.
-    A module with integer columns has to tell it."""
-    package = Path(discopt.__file__).parent
-    checked, silent = 0, []
-    for path in sorted(package.rglob("*.py")):
-        source = path.read_text()
-        if "kInteger" not in source or path.name == "_optional_highs.py":
-            continue
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "run_highs":
-                checked += 1
-                if [k.arg for k in node.keywords] != ["mip"]:
-                    silent.append(f"{path.relative_to(package)}:{node.lineno}")
-    assert checked >= 2, f"found only {checked} runs"
-    assert not silent
+def test_an_lp_relaxation_is_not_refused():
+    """HiGHS scales the matrix like that for its MIP search only."""
+    import highspy
+    from discopt._optional_highs import last_refusal, run_highs
+
+    def run(relaxed):
+        h = highspy.Highs()
+        h.setOptionValue("output_flag", False)
+        h.setOptionValue("presolve", "off")
+        h.setOptionValue("solve_relaxation", relaxed)
+        h.addVar(0.0, highspy.kHighsInf)
+        h.addVar(0.0, 1.0)
+        h.changeColIntegrality(1, highspy.HighsVarType.kInteger)
+        h.changeColCost(0, 1.0)
+        h.addRow(5.0, 5.0, 2, np.array([0, 1], dtype=np.int32), np.array([3.3e-7, 1e9]))
+        return run_highs(h), last_refusal(h), h
+
+    status, why, _ = run(False)
+    assert status == highspy.HighsStatus.kError and why is not None
+    status, why, h = run(True)
+    assert status == highspy.HighsStatus.kOk and why is None
+    assert abs(h.getSolution().col_value[1] - 5e-9) < 1e-12
 
 
 # ``min -x`` over ``1e16 x + y <= 3.5e16``: HiGHS may have it with presolve, which removes the

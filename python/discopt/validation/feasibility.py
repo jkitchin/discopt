@@ -2817,6 +2817,14 @@ _LSQR_FIRST = 200
 #: this much, relatively.
 _DIRECT_SHIFT = 1e-14
 
+#: The size of ``B B'`` over that of ``B' B`` under which :func:`_min_norm_direct` eliminates
+#: the columns first. At a tie that order can be hopeless: MINLPLib ``parabol_p`` (0.999) took
+#: 117 s and 152 million factor entries against 0.12 s and 2 million, after a solve with a
+#: limit of 30 s. Both orders on the 391 systems of MINLPLib (at a random point, cut at 12 s):
+#: with 0.5 every one is through, in 10.4 s at most and 110 s in all, and any cut from 0.3 to 0.8
+#: does the same; with 1, as it was, two are not, and without this order six.
+_DIRECT_BY_COLUMNS = 0.5
+
 #: How well the direct step must solve its system, relative to the right-hand side.
 _DIRECT_RESIDUAL = 1e-6
 
@@ -2849,11 +2857,11 @@ def _min_norm_direct(A, b: np.ndarray) -> Optional[np.ndarray]:
     )
     # Eliminating the columns first leaves the pattern of ``B B'``, which columns with many
     # nonzeros fill. SuperLU's default order leaves about that of ``B' B``, which long rows
-    # fill. Of the 91 systems 20 are the first kind, and none was slower by this choice.
+    # fill, and is the safe one: the other keeps small pivots.
     per_row = np.diff(A.indptr).astype(np.float64)
     per_col = np.diff(A.tocsc().indptr).astype(np.float64)
     order: dict[str, Any] = {}
-    if per_col @ per_col < per_row @ per_row:
+    if per_col @ per_col < _DIRECT_BY_COLUMNS * (per_row @ per_row):
         order = dict(
             permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.1, options=dict(SymmetricMode=True)
         )

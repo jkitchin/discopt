@@ -26,6 +26,7 @@ use crate::bnb::dual_proof::{proof_with_global_lp, DualProofPool, PoolInsert, Pr
 use crate::bnb::kernel_mip_cuts::separate_mip_cuts;
 use crate::bnb::mccormick_patch as mc;
 use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
+use crate::bnb::obj_floor::box_floor;
 use crate::bnb::search_memory::Record;
 use crate::bnb::spatial_kernel::{
     assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
@@ -627,6 +628,13 @@ pub struct SpatialTreeConfig {
     /// order only: every child pair still covers its parent box. Off (the default)
     /// is the tree before it, bit for bit.
     pub blf_width_share: bool,
+    /// The same share for the violation score of a term of one argument: its gap goes to the
+    /// argument's columns by `|coeff| * width`. Shared evenly, `1 / (x + y)` had `x` split down
+    /// to a width of 1e-9 while the gap came from `y`. Branching order only, so no bound moves.
+    /// `false` here (the struct default); [`default_tree_config`] has it on.
+    ///
+    /// [`default_tree_config`]: crate::bnb::spatial_solve::default_tree_config
+    pub uni_width_share: bool,
     /// #2472 (`DISCOPT_KERNEL_FORM_ROW_RANGE`): clip an affine-form product or
     /// square's operand interval to the range a fixed row places on that same
     /// linear form ([`crate::bnb::spatial_kernel::attach_form_row_ranges`]). The
@@ -778,6 +786,7 @@ impl Default for SpatialTreeConfig {
             node_lp_slack_retry: false,
             held_width_share: false,
             blf_width_share: false,
+            uni_width_share: false,
             form_row_range: false,
             dual_proof_propagation: false,
         }
@@ -1681,8 +1690,15 @@ fn solve_tree(
     // bound) as fast as possible — the key to certifying instances like tanksize
     // whose bound climbs only slowly.
     let mut heap: BinaryHeap<QNode> = BinaryHeap::new();
+    // What the box alone says of the objective is known before any LP. With it a point of that
+    // value ends the search at once: any point of a constant objective, and one without
+    // residuals of a sum of squares (MINLPLib camcns had its point at 2 s and searched on).
+    // Points past the incumbent may be missing from the box, so it holds up to its value.
+    let of_box = box_floor(&spec.c, &spec.global_lo, &spec.global_hi)
+        .min(config.initial_incumbent.unwrap_or(f64::INFINITY));
+    let of_record = (record.as_ref()).map_or(f64::NEG_INFINITY, |r| r.known());
     heap.push(QNode {
-        pb: record.as_ref().map_or(f64::NEG_INFINITY, |r| r.known()),
+        pb: of_record.max(of_box),
         base: Rc::new(NodeBox {
             lo: spec.global_lo.clone(),
             hi: spec.global_hi.clone(),
@@ -1937,7 +1953,8 @@ fn solve_tree(
             // original budget instead of reporting none at all.
             let frontier = heap.iter().map(|n| n.pb).fold(f64::INFINITY, f64::min);
             let gb = global_lb_closed.min(frontier).min(parent_bound);
-            if gb.is_finite() {
+            // Not with the box's own bound, which a root relaxation can beat.
+            if gb.is_finite() && (node_count > 0 || of_record.is_finite()) {
                 if let (Some(d), Some(ext)) = (deadline, config.bound_time_extension) {
                     deadline = Some(d + ext);
                     bound_extension_taken = true;
@@ -2054,9 +2071,15 @@ fn solve_tree(
             }
         }
         // Fathom by the parent bound if the incumbent already dominates it. The
-        // region's valid lower bound is `parent_bound`.
+        // region's valid lower bound is `parent_bound`. At the root the box's part of it does
+        // so only without a gap: within the tolerance the first LP mostly has a tighter bound
+        // to report (MINLPLib ex8_2_1b, -979.17827 and not -979.1811).
         if let Some(inc) = incumbent {
-            if gap_closed(parent_bound.max(fl.floor), inc, config) {
+            let known = match node_count == 0 && parent_bound < inc {
+                true => of_record,
+                false => parent_bound,
+            };
+            if gap_closed(known.max(fl.floor), inc, config) {
                 contradicted |= whole == Some(inc)
                     && beats(inc, parent_bound)
                     && in_node_box(&incumbent_x, &base, fix);
@@ -4288,9 +4311,9 @@ fn spatial_score_pick(
     (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
 ) -> Option<usize> {
     let mut viol = vec![0.0f64; spec.n_cols];
-    // #2472: blf gaps shared by operand reach (`blf_width_share`), merged into
+    // #2472: gaps shared by operand reach (`blf_width_share`, `uni_width_share`), merged into
     // `viol` once `add`, which holds it, is done.
-    let mut blf_viol = vec![0.0f64; spec.n_cols];
+    let mut by_reach = vec![0.0f64; spec.n_cols];
     let mut add = |cols: &mut dyn Iterator<Item = usize>, gap: f64, aux: usize| {
         let gap = if config.scale_free_branching {
             gap / root_w[aux]
@@ -4344,7 +4367,7 @@ fn spatial_score_pick(
                         gap
                     };
                     for (&c, r) in split.iter().zip(reach) {
-                        blf_viol[c] += g * r / total;
+                        by_reach[c] += g * r / total;
                     }
                     continue;
                 }
@@ -4361,41 +4384,42 @@ fn spatial_score_pick(
             let mut cols = t.cols.clone();
             cols.sort_unstable();
             cols.dedup();
+            let g = if config.scale_free_branching {
+                gap / root_w[t.w]
+            } else {
+                gap
+            };
+            let split: Vec<usize> = cols
+                .iter()
+                .copied()
+                .filter(|&c| hi[c] - lo[c] > config.min_box_width)
+                .collect();
+            // #2472: each column's share of the argument's width, if that has one.
+            let reach: Vec<f64> = split
+                .iter()
+                .map(|&c| held_operand_reach(t, c, lo, hi))
+                .collect();
+            let total: f64 = reach.iter().sum();
+            let known = total.is_finite() && total > 0.0;
             if held {
-                let g = if config.scale_free_branching {
-                    gap / root_w[t.w]
-                } else {
-                    gap
-                };
-                let split: Vec<usize> = cols
-                    .iter()
-                    .copied()
-                    .filter(|&c| hi[c] - lo[c] > config.min_box_width)
-                    .collect();
-                if config.held_width_share {
-                    // #2472: each column's share of the argument's width.
-                    let reach: Vec<f64> = split
-                        .iter()
-                        .map(|&c| held_operand_reach(t, c, lo, hi))
-                        .collect();
-                    let total: f64 = reach.iter().sum();
-                    if total.is_finite() && total > 0.0 {
-                        for (&c, r) in split.iter().zip(reach) {
-                            held_viol[c] += g * r / total;
-                        }
-                        add(&mut cols.into_iter(), gap, t.w);
-                        continue;
-                    }
-                }
-                let share = g / split.len().max(1) as f64;
-                for c in split {
-                    held_viol[c] += share;
+                let even = g / split.len().max(1) as f64;
+                for (&c, r) in split.iter().zip(&reach) {
+                    held_viol[c] += match config.held_width_share && known {
+                        true => g * r / total,
+                        false => even,
+                    };
                 }
             }
-            add(&mut cols.into_iter(), gap, t.w);
+            if config.uni_width_share && known {
+                for (&c, r) in split.iter().zip(&reach) {
+                    by_reach[c] += g * r / total;
+                }
+            } else {
+                add(&mut cols.into_iter(), gap, t.w);
+            }
         }
     }
-    for (v, b) in viol.iter_mut().zip(&blf_viol) {
+    for (v, b) in viol.iter_mut().zip(&by_reach) {
         *v += b;
     }
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
@@ -6593,6 +6617,40 @@ mod tests {
         assert_eq!(asserted, 2);
     }
 
+    /// [`box_floor`] ends the search before any LP where a point has its value. A point within
+    /// the tolerance of it does not, for the LP may have a tighter bound; and without a point
+    /// it is the bound of a search that had no time.
+    #[test]
+    fn the_floor_of_the_box_is_the_first_bound() {
+        let mut spec = xy_min_spec();
+        spec.global_lo[2] = 1.99; // the optimum is 2
+        let solve = |known: Option<f64>, spec: &SpatialKernelSpec, deadline, ext| {
+            let cfg = SpatialTreeConfig {
+                initial_incumbent: known,
+                gap_tol: 0.1,
+                abs_gap_tol: 0.1,
+                deadline,
+                bound_time_extension: ext,
+                ..SpatialTreeConfig::default()
+            };
+            solve_spatial_tree(spec, &cfg, &SimplexOptions::default())
+        };
+        let near = solve(Some(2.0), &spec, None, None);
+        assert_eq!((near.status, near.node_count), (TreeStatus::Optimal, 1));
+        assert!(near.bound >= 1.99 && near.n_lp_solves > 0, "{}", near.bound);
+        for known in [1.99, 1.98] {
+            let at = solve(Some(known), &spec, None, None);
+            assert_eq!((at.status, at.node_count), (TreeStatus::Optimal, 0));
+            assert_eq!((at.bound, at.n_lp_solves), (known, 0));
+        }
+        let now = Some(Instant::now());
+        let late = solve(None, &spec, now, Some(Duration::from_secs(30)));
+        assert_eq!((late.status, late.node_count), (TreeStatus::TimeLimit, 0));
+        assert_eq!((late.bound, late.bound_extension_s), (1.99, 0.0));
+        spec.global_lo[2] = -1e20;
+        assert_eq!(solve(None, &spec, now, None).bound, f64::NEG_INFINITY);
+    }
+
     /// Regression (premature-fathom fix): a feasible leaf whose region bound does
     /// NOT certify must keep branching until the gap genuinely closes — `Optimal`
     /// is only ever reported with `bound >= incumbent - gap_tol`.
@@ -6864,6 +6922,39 @@ mod tests {
             assert!(res.bound <= best + 1e-9);
             assert_eq!(res.n_pseudocost_picks > 0, on);
         }
+    }
+
+    /// `1 / (x0 + x1)` with next to no width left in `x0`: its gap is one of `x1`.
+    #[test]
+    fn a_gap_belongs_to_the_columns_with_a_width() {
+        let mut spec = xy_min_spec();
+        (spec.n_cols, spec.n_orig) = (3, 2);
+        spec.c = vec![0.0, 0.0, 1.0];
+        spec.integrality = vec![false; 3];
+        spec.global_lo = vec![1.5, 1.0, 0.0];
+        spec.global_hi = vec![1.5 + 1e-6, 140.0, 1.0];
+        spec.fixed_rows = vec![];
+        spec.terms = vec![];
+        spec.uni_terms = vec![UniTerm {
+            cols: vec![0, 1],
+            coeffs: vec![1.0, 1.0],
+            cst: 0.0,
+            w: 2,
+            atom: mc::Univariate::Pow(-1.0),
+            branch_through: false,
+        }];
+        let x = [1.5, 60.0, 0.1];
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let (sum, count) = ([vec![1.0; 3], vec![1.0; 3]], [vec![0; 3], vec![0; 3]]);
+        let pick = |on: bool| {
+            let cfg = SpatialTreeConfig {
+                spatial_score: true,
+                uni_width_share: on,
+                ..SpatialTreeConfig::default()
+            };
+            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 3], &cfg, (&sum, &count))
+        };
+        assert_eq!((pick(false), pick(true)), (Some(0), Some(1)));
     }
 
     /// #1970: the score sums each column's share of every violated term's gap, so
@@ -8350,7 +8441,11 @@ mod gap_criterion_tests {
         };
         let reference = solve_spatial_tree(&spec, &base, &SimplexOptions::default());
         assert_eq!(reference.status, TreeStatus::Optimal, "{reference:?}");
-        let opt = reference.incumbent.expect("the control run certifies");
+        // At `x0 = -1, x1 = x2 = 7/4`, on the row with multiplier 9/2. The incumbent of a run
+        // may be better than that, by what a point may miss the row.
+        let opt = -8.625;
+        let control = reference.incumbent.expect("the control run certifies");
+        assert!((control - opt).abs() <= 1e-5, "{control}");
         let cfg = SpatialTreeConfig {
             undecided_unpropagated_retry: true,
             ..base
@@ -8364,7 +8459,7 @@ mod gap_criterion_tests {
             };
             let res = solve_spatial_tree(&spec, &cfg, &opts);
             assert!(
-                res.bound <= opt + 1e-6,
+                res.bound <= opt + 1e-9,
                 "max_iter={max_iter}: bound {} above the optimum {opt}",
                 res.bound
             );

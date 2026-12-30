@@ -98,14 +98,15 @@ def mip_refusal(h: Any) -> str | None:
 
     So the scaled matrix is looked at first: after a presolve on a copy, or as given where
     presolve is off. A model whose entries are within ``_WIDE_MATRIX`` costs one pass over
-    them.
+    them, and an LP next to nothing (50 us with 50,000 entries). An LP relaxation of a model
+    with integer columns (``solve_relaxation``) is an LP too: nothing scales it like that.
     """
     import numpy as np
 
     hs = require_highspy("the check of a MIP matrix")
     lp = h.getLp()
     is_integer = np.array([t != hs.HighsVarType.kContinuous for t in lp.integrality_], dtype=bool)
-    if not is_integer.any():
+    if not is_integer.any() or h.getOptionValue("solve_relaxation")[1]:
         return None
     value = np.abs(np.asarray(lp.a_matrix_.value_, dtype=np.float64))
     value = value[value > 0.0]
@@ -262,14 +263,14 @@ def run_checked(h: Any) -> Any:
 # ``test_2766_highs_time_charged.py`` fails on a bare call.
 
 
-def run_highs(h: Any, *, mip: bool = False) -> Any:
+def run_highs(h: Any) -> Any:
     """``h.run()`` charged to the ``highs`` timing bucket; returns its ``HighsStatus``.
 
     For a run that takes no Python callback. A run with a :func:`wrap_callback`
-    callback uses :func:`run_checked`, which is charged the same way. ``mip=True`` for a model
-    with integer columns: a model of :func:`mip_refusal` gets ``kError`` without a run.
+    callback uses :func:`run_checked`, which is charged the same way. A model of
+    :func:`mip_refusal` gets ``kError`` without a run.
     """
-    if mip and _refused(h):
+    if _refused(h):
         return require_highspy("a HiGHS run").HighsStatus.kError
     with _timing.charge("highs"):
         return h.run()

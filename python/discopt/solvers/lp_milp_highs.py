@@ -3653,6 +3653,10 @@ def _large_term_infeasible_guard(
     declined. An LP over the small terms alone cannot replace it: the relaxation can have
     such a point where every integer point has a large term (``x = K w``,
     ``w >= |2 z - 1|``).
+
+    Under ``DISCOPT_LP_ENGINE=auto`` HiGHS may have the model because the in-house engine
+    gave up on it, and is then checked by the same engine: the answer is lost, not wrong.
+    Of about 1,700 infeasible models in 3,000 small random ones, 2 lost their answer to that.
     """
     if not (out.status == "infeasible" and out.gap_certified):
         return out

@@ -2,9 +2,9 @@
 
 use crate::spec::{Head, Kind, Row, Spec, ALL, E, EASY, F, V};
 
-pub const FAMILIES: [&str; 14] = [
+pub const FAMILIES: [&str; 15] = [
     "lp", "milp", "scaled", "choices", "qp", "cones", "nlp", "minlp", "allops", "poly", "tight",
-    "edits", "wide", "bowls",
+    "edits", "wide", "bowls", "twins",
 ];
 
 /// xorshift64* with a mixed seed.
@@ -79,6 +79,8 @@ struct Mix {
     wild: f64,
     /// Bodies are sums of squares and exponentials of linear parts, rows are convex.
     convex: bool,
+    /// Nonlinear parts are products of two functions of one inner part.
+    twins: bool,
 }
 
 fn mix(family: &str) -> Mix {
@@ -100,6 +102,7 @@ fn mix(family: &str) -> Mix {
         tight: 0.3,
         wild: 0.1,
         convex: false,
+        twins: false,
     };
     match family {
         "lp" => Mix { vars: (1, 9), rows: (0, 10), open: 0.4, ..base },
@@ -171,6 +174,15 @@ fn mix(family: &str) -> Mix {
             nonlinear: 0.5,
             equal: 0.1,
             convex: true,
+            ..base
+        },
+        "twins" => Mix {
+            vars: (1, 2),
+            rows: (0, 1),
+            open: 0.2,
+            functions: &EASY,
+            nonlinear: 1.0,
+            twins: true,
             ..base
         },
         _ => panic!("no such family: {family}"),
@@ -270,7 +282,37 @@ impl Maker {
         E::Add(parts)
     }
 
+    /// `t^p f(a t^m + b)`, where `t` is a multiple of a variable, or a line in one. What reads
+    /// such a product as a whole is in no other family: their factors have nothing in common.
+    fn twins(&mut self) -> E {
+        let scale = self.dice.pick(&[0.1, 0.3, 0.5, 1.0, 2.0, 3.0, -0.2, -1.0]);
+        let mut t = E::Mul(vec![E::N(scale), self.variable()]);
+        if self.dice.chance(0.25) {
+            t = E::Add(vec![t, E::N(self.dice.number())]);
+        }
+        let power = |p: f64| if p == 1.0 { t.clone() } else { E::Pow(Box::new(t.clone()), p) };
+        let first = power(self.dice.pick(&[1.0, 2.0, 2.0, 3.0, 4.0, 6.0]));
+        let f = if self.dice.chance(0.5) { F::Exp } else { self.dice.pick(self.mix.functions) };
+        let inner = match f {
+            F::Log | F::Sqrt => E::Add(vec![power(2.0), E::N(0.5)]),
+            // Rarely past the largest number.
+            _ => {
+                let m = self.dice.pick(&[1.0, 2.0, 2.0, 4.0]);
+                let a = self.dice.pick(if m == 1.0 { &[-1.0, 0.25, 1.0] } else { &[-1.0, -0.5, -0.02] });
+                let inner = E::Mul(vec![E::N(a), power(m)]);
+                match self.dice.chance(0.25) {
+                    true => E::Add(vec![inner, E::N(self.dice.number())]),
+                    false => inner,
+                }
+            }
+        };
+        E::Mul(vec![first, E::f(f, inner)])
+    }
+
     fn nonlinear(&mut self, depth: u32) -> E {
+        if self.mix.twins {
+            return self.twins();
+        }
         if depth == 0 {
             return match self.dice.below(3) {
                 0 => self.variable(),

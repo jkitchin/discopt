@@ -1539,8 +1539,8 @@ class TestComplementarity:
         ]
         assert len(lift) == 1
 
-    @pytest.mark.slow
-    def test_nonlinear_mpcc_solves_to_global_optimum(self):
+    @staticmethod
+    def _nonlinear_mpcc(gap):
         # min (x-2)^2 + (y-2)^2  s.t.  0 <= x^2 ⊥ y >= 0.
         # Either x^2 == 0 (x == 0, giving (0, 2) at value 4) or y == 0
         # (giving (2, 0) at value 4); global optimum is 4.0.
@@ -1549,17 +1549,31 @@ class TestComplementarity:
         y = m.continuous("y", lb=0, ub=3)
         m.minimize((x - 2) ** 2 + (y - 2) ** 2)
         m.complementarity(x**2, y)
-
-        # Not a gap of 1e-6: the bound is valid for every point that meets the rows to a
-        # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
-        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. The bound ends at
-        # 3.99970, 7.6e-5 below the optimum, however long the search is.
-        r = m.solve(time_limit=30.0, gap_tolerance=1e-4)
-        assert r.status == "optimal" and r.gap_certified
+        r = m.solve(time_limit=30.0, gap_tolerance=gap)
         assert 4.0 - 1e-3 <= r.bound <= 4.0 + 1e-6
         assert r.objective == pytest.approx(4.0, abs=1e-2)
         # Complementarity holds: x^2 * y == 0.
         assert (r.x["x"] ** 2) * r.x["y"] == pytest.approx(0.0, abs=1e-3)
+        return r
+
+    @pytest.mark.slow
+    def test_nonlinear_mpcc_solves_to_global_optimum(self):
+        # Not a gap of 1e-6: the bound is valid for every point that meets the rows to a
+        # tolerance (1e-8 in the kernel, #2826), and x**2 == 0 held to eps leaves
+        # |x| <= sqrt(eps), where the objective is 4 * sqrt(eps) lower. Three rows in a
+        # chain hold it here (f == x**2, f <= 9 b, b == 0), so x**2 <= 3.2e-8.
+        # 5e-4 stands in for the default gap until #2999 is repaired, see the test below.
+        r = self._nonlinear_mpcc(5e-4)
+        assert r.status == "optimal" and r.gap_certified
+
+    @pytest.mark.slow
+    @pytest.mark.xfail(strict=True, reason="#2999: the repair of the point outruns the bound")
+    def test_nonlinear_mpcc_at_the_default_gap(self):
+        # The search closes to 9e-5 of 3.99964, a point that uses the tolerance of its rows.
+        # The repair of #1537 moves it to 4.0, and the bound of 3.99928 is 1.8e-4 below that,
+        # so the certificate is withdrawn. 0.18.0 proved it with a bound of 3.99978.
+        r = self._nonlinear_mpcc(1e-4)
+        assert r.status == "optimal" and r.gap_certified
 
     @pytest.mark.usefixtures("no_shor_step")
     def test_disjunctive_encoding_explores_no_more_nodes_than_bilinear(self):

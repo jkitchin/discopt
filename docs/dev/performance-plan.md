@@ -33585,3 +33585,137 @@ Every point is judged on the model like that of any heuristic, and no bound come
 **What is left.** The `stp` models: with one of their two kinds of proportions held, the other follows from the flows, but not as a linear program of the model as it is. And a model that has a point from a local solve is not looked at, however poor the point is: of six generated ones with 8 to 12 pools at 120 s, two kept a first point at 6 and 7% of the bound that way, and so did a third on macOS at 5%. To look there as well would change the search of many more models, so it needs a panel of its own.
 
 *Commands.* `discopt-solver <model>.nl time_limit=30 threads=1`. Lists and logs stay in the scratchpad.
+
+## 298. The slow tests that no CI lane runs: seventeen real failures (2026-12-30)
+
+`slow and not correctness` runs in no lane of CI. On `main` (`91a3ce3fd`) 46 of its tests failed. 29 of them expect something that was changed on purpose. The other 17 were run on `main`, where 16 fail, and on 0.18.0, where 5 do. All pass now. Three of them were outdated after all (`test_1009`, whose budget of 0.05 s had become longer than its LP, a gap below what an MPCC in three rows can reach, and `ackley_2`, whose optimum is the first point tried). The others had five causes.
+
+**1. One call per term of a sum (regression of 2026-12-27, unreleased).** The Rust walks of an expression called themselves at each node, and a sum written with `+` is as deep as it is long. While these walks ran on a thread with a large stack that was hidden. Now they are loops, in FBBT, OBBT, the polynomial reader, the gradients and the geometric route. In Python the recursion limit is raised for the whole of `Model.solve` and not for `solve_model` alone, as the presolve and the convexity proof before it raised `RecursionError` at 1,000 terms, which their callers took for "nothing known". The depth is found once, so two later phases of the set-up no longer walk the model; the walk itself polls the clock of #2921.
+
+**2. A multiplier on a bound nobody declared.** The interior point method gives one of 1e-10 on a bound at 1e20. It is 0 now where the model has no bound.
+
+**3. Objectives over variables without bounds (`DISCOPT_OPEN_SIDE_TERMS`, default ON, `=0` opts out).** `x e^x` was the product of `[-inf, inf]` and `[0, inf]`, so without a range, and the floor of a polynomial (`obj_floor.rs`) counted only where the objective was the polynomial alone. `s^k e^(a s + b)` now has its own range, from the stationary point, rounded outward, and the other terms join the floor by the ranges of their columns.
+
+**4. The best point beside an open variable (no switch).** No row ties `x` to the column of `x e^x`, so at a node's optimum `x` can be -3e7, and the local solve from there ends at once. The variables with both bounds are now also taken from the relaxation's point alone, and the others from the best point. It adds points and changes no bound. The model of the test takes 1 node for 23.
+
+**5. The first LP (`DUAL_ROUTES_RETRY_TOL`).** The root LP of `hda` ended `numerical` on every route at 1e-9: the only pivot left for an infeasibility of 4e-9 is 1.4e-9. The later LPs of a tree have been solved again at 1e-7 for long, the first was not. It takes 46 ms at 1e-7. The bound is certified from the duals either way, so the tolerance decides only which basis it is read off. `hda` at 25 s: no bound before, -6968.8 now, -50541.8 with 0.18.0 (best point -5964.5).
+
+*Panels*, one thread, `deterministic=1`, before against after:
+
+| | models | identical | proved |
+|---|---|---|---|
+| everything, 2 s: 74 in the repository and 240 random below 20 kB | 314 | 250 | 221 and 224 |
+| the retry alone, 6 s: 20 to 600 kB | 110 | 82 | 26 and 26 |
+| `DISCOPT_OPEN_SIDE_TERMS`, 3 nodes: below 60 kB | 1,037 | 891 | 288 and 291 |
+| the best point alone, 4 s: models with open and closed variables | 165 | 132 | 73 and 73 |
+
+What differs in the tables is where the clock cut a solve, but for this. The switch changes two bounds, both for the better: `least` (-1e-12 to 0, the optimum) and `pricing050`. (Measured again on the later state of the branch, see the correction below: 6 bounds, 4 better and 2 worse.) The retry gives `portfol_shortfall100_04` a bound where it had none, and moves the values of `ex1244` and `tspn10` in the 11th and 14th digit. Two points that the last panel had only in one arm are the same in both in four repetitions. No bound or value is past its reference in `minlplib.solu` (4,539 checks in the first three panels). The time where both prove is 50.7 and 50.6 s in the first, 53.4 and 52.7 s in the last.
+
+*24 small models over open variables, 6 s:* 0.18.0 proves 18, `main` 15, and this 22. `divn` is open in all three. **A regression that stays:** `min z^3 - 4 z^2 - y` with `0 <= y <= z` was proved by 0.18.0 in 15 nodes and has no bound here. The floor of the polynomial takes `y` by its range, which is open; what it needs is `y <= z` inside the polynomial's floor.
+
+**Correction: the first version of `DISCOPT_OPEN_SIDE_TERMS` gave false certificates** (found in the review of [#2993](https://github.com/jkitchin/discopt/pull/2993), before the merge). `(c x)^4 e^(-(c x)^2)` is lifted as `c^4 w`, and `w` got the range of the whole product: too narrow by `c^4` where `c < 1`. `min -(0.1 x)^4 e^(-(0.1 x)^2)` was "optimal" at 0 instead of `-1/e`, because the search now begins with the bound of the box (section 299). `w` has the range of the product over what was taken out of it now, rounded outward.
+
+The panels could not see it. On the 59 of their models that have an exponential, the wrong line and the right one give the same bounds (3 nodes). The tests looked at the range of the whole product and not at the box of the column. What looks there now:
+
+- `a_scaled_power_times_an_exponential_is_in_the_box_of_its_column`: 1,200 ways to write the scales, with every column, row and cost at 41 points of the box each.
+- the family `twins` of `oximo_fuzz`, products of two functions of one inner part, which no other family writes: 3 false bounds in 169 models with the old line, none in 412 with the new one. All 15 families: 9,564 comparisons without a finding.
+- random sums of such products through `Model.solve(solver="rust")`, both senses, against 49,000 sampled points each: 17 wrong certificates in 2,694 solves with the old line, none in 11,204 with the new one.
+
+The panel of the switch alone, repeated with the correction (1,038 models below 60 kB, 3 nodes, `deterministic=1`): 328 proved with it and without, 6 bounds differ, 4 better (`ndcc13` 56.9 to 70.2, `ndcc14persp`, `ndcc16persp`, and `pricing050`, a maximum, -962 to -1,049) and 2 worse (`ndcc12persp` 100.1 to 100.0, `ndcc15` 80.8 to 80.6). None of 2,795 bounds is past its reference. So it is neutral on MINLPLib, and default ON for the models over open variables below.
+
+**The certificate that the repair takes back.** `test_nonlinear_mpcc_solves_to_global_optimum` asks for a gap of 5e-4 now, not 1e-4. The first point of the search uses the tolerance of its rows (3.99964, the optimum is 4), and the search closes to 9e-5 of it. `Model.solve` then moves the point onto the rows (#1537), to 4.0, and the bound of 3.99928 is 1.8e-4 away from that, so the status is `feasible` at the default gap. 0.18.0 had 3.99978 and was `optimal`. The test fails on `main` at 1e-4 too. [#2999](https://github.com/jkitchin/discopt/issues/2999) tracks the repair, and a strict `xfail` at 1e-4 stands beside the test.
+
+**A wrong reference in a test.** `undecided_retry_never_certifies_a_wrong_value` compared bounds with an incumbent that was better than the optimum by its feasibility tolerance (-8.625001246). The optimum is -8.625 (`x0 = -1`, `x1 = x2 = 7/4`, multiplier 9/2), and the test compares with that now, to 1e-9 where it was 1e-6.
+
+**A row rewritten for its right-hand side (review of [#2978](https://github.com/jkitchin/discopt/pull/2978)).** The presolve now also rewrites a row whose constants lose digits only once the right-hand side is taken off. Counted on 700 random models of MINLPLib below 300 kB: of 34,085 rows 285 are rewritten for another reason and none for this one. So it costs nothing there.
+
+## 299. This branch against 0.18.0 on MINLPLib, and what 0.18.0 did better (2026-12-30)
+
+All 1,609 models through `Model.solve()`, 10 s, one thread each, 4 at a time and the two versions in turns (`5564e0364` with `main` merged, against the released wheel).
+
+| | proved | median and SGM1 on the 674 that both prove | over 12 s | worst |
+|---|---|---|---|---|
+| 0.18.0 | 684 | 1.7 s, 2.08 | 64 | 53.6 s |
+| branch | 806 | 0.6 s, 1.05 | 23 | 57.9 s |
+
+6,764 bounds and values were compared with `minlplib.solu`, and no certificate is wrong. `emfl100_3_3` differs from its reference by 1.6e-5 relative in both versions. No crash, no hang. But 10 models were proved by 0.18.0 alone, and 81 had a point there alone (36 on the branch alone). With 30 s, 5 of the 10 are proved here too, and 42 of the 81 still had no point. The causes:
+
+**1. The point came last.** 0.18.0 ran the early pass (`_early_primal`) before anything else. The crate asks for it when its own search has nothing, which on a large model is after the limit. `_solve_by_crate` now asks before the spatial search once 5% of the limit is gone, and keeps the point beside the search; `Model.solve` takes it if the answer has none or a worse one. The pass counted its reading of the rows and its evaluator in its own 3 s, which is all of it on `pooling_sppc1pq`; that time now moves its end, up to half of what is left. Of the 42, 26 have a point at 30 s. `DISCOPT_HEUR_EARLY_PRIMAL=off` stops this too.
+
+**2. Starts that were lost.** The reduced model of the presolve did not carry the declared start, and the crate's narrowed box moved neither the start nor the finder's point into itself. `case_1scv2` lost the only point it was given.
+
+**3. A bound that the box gives (`DISCOPT_BOX_FLOOR`, default ON, `=0` opts out).** `camcns` has a constant objective, had its point at 2 s and searched until 10 s: a tree without an LP has no bound. It now begins with the least value of its linear objective over the box. The first version also ended a search within the tolerance of that value. That is a valid certificate, but a looser one: `ex8_2_1b` reported -979.1811 where its first LP gives -979.17827. So the box ends the search only where no gap is left. Panel, 5 s and 3 nodes, `deterministic=1`, 1,037 models below 60 kB: 145 bounds are better, `camcns` is proved and nothing lost (296 and 297), none past its reference. `cecil_13` and `nvs24` are worse where the clock cut both arms, and equal to the last digit with 60 s.
+
+**4. Set-up without a clock.** Each of these had a share of the limit and looked at the time too rarely: the exact rewrites before the convexity proof and the rows after its first failure (9 to 68 s: `mbtd`, `meanvar-orl400_05_e_7`, `pedigree_sim400`); the pole check, which swept the whole model for each pole and now sweeps what is below it (`elec200` 35 s to 0.04 s); `pattern_bounds` and `shares` (`arki0021`, 58 s).
+
+**5. The order of the direct repair.** `_min_norm_direct` gave SuperLU its symmetric order wherever `B B'` is smaller than `B' B`, by any margin. On `parabol_p` the two differ by 0.1% and that order takes 117 s and 152 million factor entries, against 0.12 s and 2.0 million. Both orders on the 391 systems of MINLPLib: any margin between 0.3 and 0.8 gets every one through, in 110 s together and 10.4 s at most. It is 0.5. With 1, as it was, `parabol_p` and `optmass` do not end in 12 s; without this order six do not.
+
+**Branching stays as it is (falsified).** `alkylation` and `ex7_2_1` are the two proofs that stay with 0.18.0, and both fall to a gap divided by the width of the variable. On 97 random models of the spatial search at 5 s that proves 34 where the rule of today proves 35: it wins `alkylation` and `wastewater05m1`, and loses `kall_congruentcircles_c72`, `kriging_peaks-full020` and `ex7_2_4`. Divided by the root's width it proves 36 of 89, but loses `ex1243`, and that is the rule that was turned down for `tanksize` (`DISCOPT_SCALE_FREE_BRANCHING`).
+
+**After the changes**, 10 s, the 808 models that either version had solved to optimality and the 272 others where the branch had no point:
+
+- 806 proved, as before. Gained: `camcns`, `gancns`, `chimera_mis-02`, `sssd22-08persp`, `crudeoil_pooling_ct4`. Lost: `kall_circlespolygons_c1p12`, `ball_mk4_05` and `ball_mk4_10`, all proved in the last 0.15 s before, and `tln6` and `sssd20-08`, which the build from before the changes does not prove either in some of its runs (`tln6` in 1 of 2, `sssd20-08` in 2 of 2). With `deterministic=1` both builds take the same nodes on them (7,650 and 7,475).
+- A point only in 0.18.0: 57 models, from 81. Over 12 s: 9 models, from 23, the worst 15.6 s from 57.9 s.
+- 800 certified values are within 1.2e-4 of their reference.
+- *Neutral where it should be:* the build from before against this one with `DISCOPT_BOX_FLOOR=0`, `deterministic=1`, 8 s, 300 random models that are proved: 297 have the same status, nodes, value and bound. The other 3 were cut by the clock.
+
+*Still open.* `alkylation` and `ex7_2_1` are proved by 0.18.0 only. 16 of the 42 models have no point at 30 s. A model file of 26 MB (`pedigree_sim2000`) takes 10 s to validate and 4 s to classify, neither of which can stop in the middle: 15 s with a limit of 10 (0.18.0: 39.6 s).
+
+**Tests that had stopped testing.** The debugger tests of `test_debug_adversarial.py` ran on a model that the first version of point 3 proved without a node. Two failed; the two on `hint` and `inject` still passed, and reached no search. All now use a model of 21 nodes, and those two assert that they were at a node. With it the trace of a maximization showed that its helper took the values for those of a minimization, which nine equal digits had hidden.
+
+**The slow lanes on this branch (`3cbfd1a52`).** 65 of 2,089 slow tests fail. On `main` (`01b992112`) 53 of them fail too, for the same reasons: they assert that a Python route or one of its counters ran, or pin its node counts, and [#2968](https://github.com/jkitchin/discopt/pull/2968) removed those routes. None shows a wrong value or bound. 11 are time measurements and pass alone on this branch. One was caused by point 3: `test_1009` cuts the first LP and asserts that no bound comes of it, and the box now has one of 0. The products of that test have no lower bound of their own any more, so the assertion is unchanged and judges the LP alone.
+
+## 300. The proofs that only 0.18.0 had (2026-12-30)
+
+Section 299 left `alkylation` and `ex7_2_1` to 0.18.0. `ex7_2_1` is proved now, `alkylation` is not.
+
+**1. The gap of a term of one argument goes to the columns with a width (`DISCOPT_UNI_WIDTH_SHARE`, default ON, `=0` opts out).** `spatial_score_pick` shared the gap of `f(a x + b y)` evenly between `x` and `y`. Where `x` has next to no width left the gap comes from `y`, and splitting `x` does not close it: seen in the debugger, on a model where `x` was split down to a width of 1e-9. Now each column gets the share that its width has in the argument, as held terms and products of forms have had since #2472. `ex6_2_6` takes 3,309 nodes, where 30,691 did not prove it.
+
+**2. Sweeps of the root tightening: 50 at most, not 4 (no switch).** A sweep is followed by another while it takes 10% off the widths. On `ex7_2_1` the first four took 30, 31, 42 and 47%, and then it was cut off. After 14 the model is proved without a branch. The share of the time still ends them.
+
+**3. Rows under a polynomial of one variable (`DISCOPT_POLY_CUTS`, default ON, `=0` opts out; `poly_cuts.rs`).** The regression of section 298, `min z^3 - 4 z^2 - y` with `0 <= y <= z`. The relaxation bounds each power alone, and `-4 z^2` has no bound over an open box. `q(z) >= s z + m` has one for each slope `s`, with `m` the least value of `q(z) - s z`, rounded down. At the slope where `q` meets its envelope the first LP proves the optimum.
+
+**4. A row that no integer point keeps, before the search (no switch).** `ball_mk4_05`, `_10` and `_15`: `pattern_bounds` had the proof, and the search on the box as it is did not ask for it. `refuted_on_integers` asks for it alone, for a twentieth of the limit at most, also where the model is proved convex.
+
+**5. A model proved convex keeps its open columns (Python).** `close_open_factors` leaves convex models alone, but its own quick look does not write rows as cones. On `ndcc12persp` it closed 59 bounds in 1 s, and the search was another one than in 0.18.0. It is not asked now where the look before the crate has proved convexity.
+
+*Through `Model.solve()`, 10 s, one run each. All were open on this branch before:*
+
+| | 0.18.0 | now |
+|---|---|---|
+| `ex7_2_1` | 71 nodes, 1.4 s | 1 node, 0.4 s |
+| `ex6_2_6` | 15,317 nodes, 3.9 s | 3,309 nodes, 2.0 s |
+| the polynomial of section 298 | 15 nodes, 1.2 s | 1 node, 0.1 s |
+| `ball_mk4_05`, `_10`, `_15` | no node, 0.1 s | no node, 0.1 s |
+| `alkylation` | 47 nodes, 0.9 s | open, 35,343 nodes |
+| `parallel` | 1,301 nodes, 10.0 s | open, 807 nodes |
+| `pooling_bental5stp` | 1,314 nodes, 5.4 s | open |
+
+*Panel*, points 1 to 4 together against the committed state (`165aa2deb`), 374 other models of the spatial search through the command, 5 s, one thread, `deterministic=1`, the two builds in turns, three at a time on four cores (load 3.4 to 4):
+
+| | proved | nodes and time on the 203 that both prove | with a point |
+|---|---|---|---|
+| before | 205 | 101,308 and 193.6 s | 346 |
+| after | 204 | 98,832 and 190.3 s | 346 |
+
+Won is `sfacloc2_2_90`, lost are `csched1` and `pooling_adhya4stp`, all three in the last 0.25 s of the limit; the two lost ones take the same nodes in both builds. Of the models that stay open in both, the gap is better on 14 and worse on 8. No value is past its reference (345 checks). The panel ran on the models as the files have them; through `Model.solve()` only the models above and `ex1243` and `ex1244` were run.
+
+*Panel of each switch alone*, the same 374 models, 5 s, `deterministic=1`, the three arms in turns, with builds and tests beside it (load 6 to 17, so only the nodes of models that both arms prove are free of the clock):
+
+| | proved | nodes where both prove, off and on | with a point | open gaps with it |
+|---|---|---|---|---|
+| all on | 187 | | 339 | |
+| `DISCOPT_UNI_WIDTH_SHARE=0` | 185 | 78,631 and 78,199 on 183 | 339 | 24 better, 21 worse |
+| `DISCOPT_POLY_CUTS=0` | 183 | 77,943 and 77,452 on 182 | 341 | 30 better, 20 worse |
+
+The rows of the polynomials change the nodes of 11 models that both prove, each time to fewer. The shares by width change 15, 8 to fewer and 7 to more. On 1,038 models and 3 nodes the polynomials' rows prove 5 more at the root (`ex4_1_4`, `ex4_1_7`, `ex8_1_5`, `mathopt5_8`, `poly3_opp`) and lose none. No bound is past its reference (996 here, 2,795 there).
+
+*A row for a power with two columns.* The rows of the polynomials counted one of two columns of the same power if their coefficients were equal, and such a row cuts points off. The lift gives a power one column, so no model is known that had one. It gets no row now (`a_power_with_two_columns_gets_no_row`).
+
+*Falsified: gaps in the units of the model's rows.* `|w - f(x)|` is added up over lifted columns `w` that are liters in one row and dollars in the next. Weighing each gap by what it moves in the rows that read its column, through at most eight nested columns, and leaving out columns with less than 1% of the largest gap, proves `alkylation` in 319 nodes, and nothing else tried does. It is harmful elsewhere. On 16 models of a market with a leader and followers (`shares.rs`, `market(n, e)`, at most 200 nodes each) it takes 1,091 nodes against 662, one of them 1,500 without a proof against 85, and `a_market_is_solved` fails. `ex1233` and `hhfair` had a worse bound in each run (`ex1233` at 20 s: 144,450 against 154,141, best point 155,011). The parts apart: without the nesting `alkylation` is not proved, without the 1% it takes 943 nodes, and neither helps the markets. On 374 models it was level, 199 proved with and without. Removed, with its switch.
+
+*Tried and left out.* Undercover for a model without integers (the cover fixed at a node's LP point, the rest one LP): no point on any of 8 models, four of them pooling, because the values of the cover do not go together. A second round of local starts at half of the time: a point in 1 of 6 runs of `pooling_bental5stp`.
+
+*Still open.* `alkylation`: see above. `parallel`: 0.18.0 proves it in 9.5 to 10 s, here it takes 11.1 s with a limit above that. `pooling_bental5stp`: the bound is the optimum from the first LP on, and a point needs a local solve of about 1,000 iterations, since the model has more rows than free variables. That is 2 to 3 s, the most a call may take, so the command proves it in 6 to 9 s and `Model.solve()` at 10 s does not (`deterministic=True` does, in 5 to 7 s). `ndcc12persp` takes 15 s in both versions. The 57 models with a point only in 0.18.0 at 10 s were not looked at again.
+
+**Tests that lost their search.** Five tests use a model for its long search or for its missing bound, and the search is short now or has a bound: `root_cuts_change_no_answer`, the one on edited spatial models, one on the debugger, and two of `test_1278_cut_callback.py`. No answer was wrong in any. They have harder models or more cases now, and every count that they ask for is as high as it was or higher.

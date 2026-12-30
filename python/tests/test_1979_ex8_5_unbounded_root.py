@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import math
 import os
+import subprocess
+import sys
 
 import discopt.modeling as dm
 import numpy as np
@@ -145,9 +147,27 @@ def _solve_ex8_5_3(monkeypatch, on: bool, **budget):
 
 @pytest.mark.slow
 @pytest.mark.correctness
-def test_ex8_5_3_has_no_bound_without_the_bundle(monkeypatch):
-    r = _solve_ex8_5_3(monkeypatch, on=False)
-    assert r.bound is None, r.bound
+def test_ex8_5_3_has_no_bound_without_the_bundle():
+    """The control. ``DISCOPT_POLY_CUTS`` bounds the cubic in ``Z`` as a whole and is off
+    here, in a process of its own, since the Rust solver reads it once."""
+    code = f"import discopt.modeling as dm; r = dm.from_nl({EX8_5_3!r}).solve(time_limit=12); "
+    code += "print('BOUND', r.bound, r.status)"
+    env = {**os.environ, **dict.fromkeys(BUNDLE, "0"), "DISCOPT_POLY_CUTS": "0"}
+    out = subprocess.run(
+        [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=120
+    )
+    said = [line.split() for line in out.stdout.splitlines() if line.startswith("BOUND")]
+    assert out.returncode == 0 and len(said) == 1, out.stderr[-2000:]
+    assert said[0][1] == "None" and said[0][2] != "optimal", said
+
+
+@pytest.mark.slow
+@pytest.mark.correctness
+def test_the_rows_of_the_cubic_prove_ex8_5_3_without_the_bundle(monkeypatch):
+    """Measured 2026-12-30: 371 nodes, 0.4 s, bound -0.0041364."""
+    r = _solve_ex8_5_3(monkeypatch, on=False, max_nodes=2000, time_limit=120)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.bound <= EX8_5_3_BEST + 1e-9 <= r.objective + 1e-6
 
 
 @pytest.mark.slow

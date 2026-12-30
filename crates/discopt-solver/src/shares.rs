@@ -32,7 +32,7 @@ use crate::poly::exact;
 use crate::rewrite::moved;
 use crate::through::{plain, Line, Rows, Shares};
 use discopt_core::bnb::point_check::operands;
-use discopt_core::clock::Instant;
+use discopt_core::clock::{self, Instant};
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
 };
@@ -144,8 +144,9 @@ pub(crate) fn as_shares(model: &ModelRepr, deadline: Option<Instant>) -> Option<
     let bounds = implied_bounds(model, deadline);
     let rows = Rows::of(model, &bounds);
     // The rows through a pole can bring in more columns than there may be.
-    let look = Look::of(model, &live, &poles, &bounds, Some(&rows));
-    look.or_else(|| Look::of(model, &live, &poles, &bounds, None))
+    let late = || clock::over(deadline);
+    let look = Look::of(model, &live, &poles, &bounds, Some(&rows), &late);
+    look.or_else(|| Look::of(model, &live, &poles, &bounds, None, &late))
         .map(|l| l.shared(&live, &bounds))
 }
 
@@ -406,14 +407,15 @@ struct Look<'a> {
 }
 
 impl<'a> Look<'a> {
-    /// The sums of `model`, and with its `rows` the other divisors. `None` without any, or with
-    /// too many columns.
+    /// The sums of `model`, and with its `rows` the other divisors. `None` without any, with
+    /// too many columns, or once it is `late`.
     fn of(
         model: &'a ModelRepr,
         live: &[bool],
         poles: &[(ExprId, bool)],
         bounds: &[(f64, f64)],
         rows: Option<&Rows<'_>>,
+        late: &dyn Fn() -> bool,
     ) -> Option<Look<'a>> {
         // Each different sum once, and which of them a node is.
         let mut totals: Vec<Total> = Vec::new();
@@ -422,6 +424,9 @@ impl<'a> Look<'a> {
         poles.sort_by_key(|(id, above)| (id.0, !above));
         poles.dedup_by_key(|(id, _)| *id);
         for (id, above) in poles {
+            if late() {
+                return None;
+            }
             let other = || divisor(model, id, above, rows?);
             let Some(t) = total(model, id, bounds).or_else(other) else {
                 continue;
@@ -438,7 +443,7 @@ impl<'a> Look<'a> {
             used: Vec::new(),
         };
         if let Some(rows) = rows {
-            look.with_rows(live, rows);
+            look.with_rows(live, rows, late)?;
         }
         look.powers = vec![Vec::new(); look.totals.len()];
         look.used = vec![false; look.totals.len()];
@@ -463,8 +468,8 @@ impl<'a> Look<'a> {
         (look.used.contains(&true) && more <= MOST).then_some(look)
     }
 
-    /// Find the shares that the rows through each pole speak of.
-    fn with_rows(&mut self, live: &[bool], rows: &Rows<'_>) {
+    /// Find the shares that the rows through each pole speak of. `None` once it is `late`.
+    fn with_rows(&mut self, live: &[bool], rows: &Rows<'_>, late: &dyn Fn() -> bool) -> Option<()> {
         let model = self.model;
         // What stands over each divisor.
         let mut above: Vec<Vec<Line>> = vec![Vec::new(); self.totals.len()];
@@ -490,7 +495,10 @@ impl<'a> Look<'a> {
             }
         }
         for (root, id) in roots(model).enumerate() {
-            if let Some((ratio, t, lines)) = ratio(model, root, id, rows) {
+            if late() {
+                return None;
+            }
+            if let Some((ratio, t, lines)) = ratio(model, root, id, rows, late) {
                 let total = known(&mut self.totals, t);
                 above.resize(self.totals.len(), Vec::new());
                 above[total].extend(lines);
@@ -498,6 +506,9 @@ impl<'a> Look<'a> {
             }
         }
         for (t, above) in self.totals.iter_mut().zip(above) {
+            if late() {
+                return None;
+            }
             let placed: Vec<usize> = t.terms.iter().map(|(j, _)| *j).collect();
             let line = t.line.as_ref().filter(|_| t.column.is_none());
             t.through = rows
@@ -512,6 +523,7 @@ impl<'a> Look<'a> {
             };
             r.parts.iter().all(|(_, e)| holds(e))
         });
+        Some(())
     }
 
     /// Whether `t` is no sum of nonnegative terms.
@@ -763,24 +775,38 @@ fn ratio(
     root: usize,
     id: ExprId,
     rows: &Rows<'_>,
+    late: &dyn Fn() -> bool,
 ) -> Option<(Ratio, Total, Vec<Line>)> {
     let (all, logs) = logarithms(model, id);
-    let zero = |of: &[Logarithm]| {
-        of.iter()
-            .map(|l| &all[l.0].0)
-            .sum::<BigRational>()
-            .is_zero()
-    };
-    let mut groups = Vec::new();
-    for (k, a) in logs.iter().enumerate() {
-        let own: Vec<Logarithm> = logs[k..].iter().filter(|b| b.1 == a.1).copied().collect();
-        if logs[..k].iter().all(|b| b.1 != a.1) && zero(&own) {
-            groups.push(own);
-        }
-        let other = |b: &&Logarithm| b.1 == a.1 && zero(&[*a, **b]);
-        groups.extend(logs[k + 1..].iter().filter(other).map(|b| vec![*a, *b]));
+    // Each different factor, and the one that cancels it, by number: with 3,186 logarithms
+    // (MINLPLib arki0021) the sums of all the pairs took 15 s.
+    let mut number: HashMap<BigRational, usize> = HashMap::new();
+    let mut signs: Vec<(usize, usize)> = Vec::with_capacity(logs.len());
+    for l in &logs {
+        let mut of = |k: BigRational| {
+            let next = number.len();
+            *number.entry(k).or_insert(next)
+        };
+        let k = &all[l.0].0;
+        signs.push((of(k.clone()), of(-k)));
     }
+    let groups = logs.iter().enumerate().flat_map(|(k, a)| {
+        let whole = || {
+            let own: Vec<Logarithm> = logs[k..].iter().filter(|b| b.1 == a.1).copied().collect();
+            let sum: BigRational = own.iter().map(|l| &all[l.0].0).sum();
+            sum.is_zero().then_some(own)
+        };
+        let first = logs[..k].iter().all(|b| b.1 != a.1);
+        let (logs, signs) = (&logs, &signs);
+        let pairs = (k + 1..logs.len())
+            .filter(move |&i| logs[i].1 == a.1 && signs[i].0 == signs[k].1)
+            .map(move |i| vec![*a, logs[i]]);
+        first.then(whole).flatten().into_iter().chain(pairs)
+    });
     for group in groups {
+        if late() {
+            return None;
+        }
         for (at, &(_, func, base)) in group.iter().enumerate() {
             let Some(t) = divisor(model, base, true, rows) else {
                 continue;
@@ -1239,5 +1265,40 @@ mod tests {
             x[0] / (x[0] + x[1])
         });
         assert!(as_shares(&m, None).is_some());
+    }
+
+    /// Each step asks for the time, and the answer is then none: the look at MINLPLib arki0021
+    /// took 60 s of a limit of 10.
+    #[test]
+    fn the_look_ends_when_it_is_late() {
+        let m = model(6, 9.0, |m, x| {
+            m.add_constraint(0.0, x[0] + x[1] - x[2], 0.0).unwrap();
+            let share = x[0] / x[2] + x[3] / (x[3] + x[4]);
+            share + (x[0] + 0.0).log() - (x[2] + 0.0).log() + x[5]
+        });
+        let live = reached(&m);
+        let poles: Vec<_> = (0..m.arena.len())
+            .filter(|&k| live[k])
+            .filter_map(|k| pole(&m, ExprId(k)))
+            .collect();
+        let bounds = implied_bounds(&m, None);
+        let rows = Rows::of(&m, &bounds);
+        let asked = std::cell::Cell::new(0);
+        let look = |most: usize| {
+            asked.set(0);
+            let late = || {
+                asked.set(asked.get() + 1);
+                asked.get() > most
+            };
+            Look::of(&m, &live, &poles, &bounds, Some(&rows), &late).is_some()
+        };
+        assert!(look(usize::MAX));
+        let all = asked.get();
+        assert!(all > 6, "{all}"); // the last one is the pair of logarithms
+        for most in 0..all {
+            assert!(!look(most), "{most} of {all}");
+            // The body whose logarithms it stops in is left, and the next one asks again.
+            assert!(asked.get() <= most + 2);
+        }
     }
 }

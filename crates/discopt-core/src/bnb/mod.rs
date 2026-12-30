@@ -35,6 +35,7 @@ pub mod obj_integral;
 pub mod outer_approx;
 pub mod pattern_bounds;
 pub mod point_check;
+mod poly_cuts;
 pub mod pool;
 mod pump;
 mod relaxation_milp;

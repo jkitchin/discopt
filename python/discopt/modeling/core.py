@@ -1303,6 +1303,32 @@ def _deep_model_call(fn):
     return wrapper
 
 
+def _raises_recursion_limit(fn):
+    """Raise the recursion limit for ``Model.solve`` of a model with a deep expression.
+
+    ``solve_model`` has had a thread with room for it since #271. What runs before it does
+    not, and that has grown to whole routes: the presolve route, and the convexity proof
+    that opens the Rust solver's. Each of their walkers raised ``RecursionError`` on a sum
+    of 1,000 terms, which its caller took for "nothing known". Same gate and headroom.
+
+    Inside :func:`_stops_setup_at_deadline`: finding the depth walks the whole model.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt._relax.convexity.rules import raised_recursion_limit
+        from discopt._relax.factorable_reform import _max_expr_node_count
+        from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+        depth = _max_expr_node_count(self)
+        if depth <= _DEEP_SOLVE_DEPTH_GATE:
+            return fn(self, *args, **kwargs)
+        with raised_recursion_limit(min(4000 + 8 * depth, 1_000_000)):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _expr_template(node):
     """The composite class whose ``__repr__`` template ``node`` uses, else None.
 
@@ -11514,6 +11540,7 @@ class Model:
     @_counts_solve_depth
     @_takes_debugger
     @_stops_setup_at_deadline
+    @_raises_recursion_limit
     @_solve_leaves_model_unchanged
     def solve(
         self,
@@ -13328,6 +13355,11 @@ class Model:
         # a route's. ``None`` (a model in no class of the crate, or one it refuses) and an
         # option it does not honour leave the model to the Python routes of ``solve_model``.
         _crate_res: Optional[SolveResult] = None
+        #: The verified point of the early pass, whoever asked for it: adopted below where the
+        #: solve ends without a point or with a worse one.
+        _early_seeds: list = []
+        #: ``[True]`` if the look before the Rust crate proved the model convex.
+        _convex_already: list = []
         #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
@@ -13372,6 +13404,9 @@ class Model:
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
                 cut_callback=cut_callback,
+                spent=_spent,
+                keep=_early_seeds.append,
+                on_convex=lambda: _convex_already.append(True),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve
@@ -13571,10 +13606,13 @@ class Model:
         # searches and the relaxation, which decline or stay weak on an open factor.
         # The box is restored on exit and the result is judged on the declared model.
         # Not with callbacks (their condition on a column shows in no row) or a
-        # caller's start (which may lie past such a bound).
+        # caller's start (which may lie past such a bound). Nor for a model proved convex
+        # above: the pass leaves those alone, but its own quick look does not write rows as
+        # cones and closed 59 bounds of ``ndcc12persp`` in 1 s of its 10.
         _setup_clock.checkpoint("the declared-box check")
         if (
             _crate_res is None
+            and not _convex_already
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
@@ -13618,10 +13656,11 @@ class Model:
 
                 if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
-        _early_seed = None
+        _early_seed = _early_seeds[0] if _early_seeds else None
         _setup_clock.checkpoint("the early point pass")
         if (
             _crate_res is None
+            and _early_seed is None
             and not _fbbt_refuted
             and _x0_flat is None
             and _warm_start_state is None
@@ -13668,7 +13707,10 @@ class Model:
             _ep_classify(self)
             _ep_d = _ep_depth(self)
             _ep_left = time_limit - (_time.perf_counter() - _t_solve0)
-            _ep_budget = min(_ep.budget_seconds(time_limit), 0.5 * max(0.0, _ep_left))
+            _ep_point_only = _scalar_constant_objective(self) is not None
+            _ep_budget = min(
+                _ep.budget_seconds(time_limit, _ep_point_only), 0.5 * max(0.0, _ep_left)
+            )
             if _ep_budget > 0.0:
                 from discopt._relax.convexity.rules import _run_with_deep_recursion
                 from discopt.solver import _DEEP_SOLVE_DEPTH_GATE

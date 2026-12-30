@@ -545,6 +545,9 @@ impl std::hash::Hasher for ColumnHasher {
 pub type Coefficients<K> =
     std::collections::HashMap<K, f64, std::hash::BuildHasherDefault<ColumnHasher>>;
 
+/// Degrees by node, as [`ExprArena::max_degree`] keeps them.
+type Degrees = std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<ColumnHasher>>;
+
 /// The intern table: structural-key hash -> id of the first node with that key.
 ///
 /// 16 B a bucket instead of the 80 B (plus heap) of an owned `(key, id)` pair
@@ -1932,13 +1935,57 @@ impl ExprArena {
     /// Compute the maximum polynomial degree of an expression.
     ///
     /// Returns `usize::MAX` for transcendental functions (exp, log, sin, ...).
-    fn max_degree(&self, id: ExprId) -> usize {
+    ///
+    /// The walk keeps its own stack, and a sum written term by term is as deep as it is long:
+    /// one call a node overflowed the thread's stack, which ends the process, on a row of some
+    /// 40,000 terms. A node that several others share is read once.
+    fn max_degree(&self, root: ExprId) -> usize {
+        let mut known: Degrees = Degrees::default();
+        let mut walk = vec![root];
+        while let Some(&id) = walk.last() {
+            if known.contains_key(&id.0) {
+                walk.pop();
+                continue;
+            }
+            let node = self.get(id);
+            let below = walk.len();
+            let mut wait = |c: ExprId| {
+                if !known.contains_key(&c.0) {
+                    walk.push(c);
+                }
+            };
+            match node {
+                ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
+                    wait(*left);
+                    wait(*right);
+                }
+                ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => wait(*operand),
+                ExprNode::Index { base, .. } => wait(*base),
+                ExprNode::SumOver { terms } => terms.iter().for_each(|t| wait(*t)),
+                // Judged as a whole, whatever its arguments.
+                ExprNode::FunctionCall { .. }
+                | ExprNode::Constant(_)
+                | ExprNode::ConstantArray(_, _)
+                | ExprNode::Variable { .. }
+                | ExprNode::Parameter { .. } => {}
+            }
+            if walk.len() == below {
+                let degree = self.degree_over(id, |c| known[&c.0]);
+                known.insert(id.0, degree);
+                walk.pop();
+            }
+        }
+        known[&root.0]
+    }
+
+    /// The degree of node `id` from the degrees `of` its operands.
+    fn degree_over(&self, id: ExprId, of: impl Fn(ExprId) -> usize) -> usize {
         match self.get(id) {
             ExprNode::Constant(_) | ExprNode::ConstantArray(_, _) | ExprNode::Parameter { .. } => 0,
             ExprNode::Variable { .. } => 1,
             ExprNode::BinaryOp { op, left, right } => {
-                let ld = self.max_degree(*left);
-                let rd = self.max_degree(*right);
+                let ld = of(*left);
+                let rd = of(*right);
                 match op {
                     BinOp::Add | BinOp::Sub => ld.max(rd),
                     BinOp::Mul => ld.saturating_add(rd),
@@ -1976,7 +2023,7 @@ impl ExprArena {
                 }
             }
             ExprNode::UnaryOp { op, operand } => match op {
-                UnOp::Neg => self.max_degree(*operand),
+                UnOp::Neg => of(*operand),
                 UnOp::Abs => {
                     // abs(constant) is a constant, but abs of anything
                     // variable-dependent is piecewise and NOT polynomial:
@@ -1985,7 +2032,7 @@ impl ExprArena {
                     // side's slope and certify a false optimum / drop the
                     // constraint (issue #739). FunctionCall(Abs) below already
                     // returns usize::MAX for the same reason.
-                    if self.max_degree(*operand) == 0 {
+                    if of(*operand) == 0 {
                         0
                     } else {
                         usize::MAX
@@ -2001,16 +2048,14 @@ impl ExprArena {
                     self.constant_degree(id)
                 }
             }
-            ExprNode::Index { base, .. } => self.max_degree(*base),
+            ExprNode::Index { base, .. } => of(*base),
             ExprNode::MatMul { left, right } => {
-                let ld = self.max_degree(*left);
-                let rd = self.max_degree(*right);
+                let ld = of(*left);
+                let rd = of(*right);
                 ld.saturating_add(rd)
             }
-            ExprNode::Sum { operand, .. } => self.max_degree(*operand),
-            ExprNode::SumOver { terms } => {
-                terms.iter().map(|t| self.max_degree(*t)).max().unwrap_or(0)
-            }
+            ExprNode::Sum { operand, .. } => of(*operand),
+            ExprNode::SumOver { terms } => terms.iter().map(|t| of(*t)).max().unwrap_or(0),
         }
     }
 
@@ -2064,35 +2109,21 @@ impl ExprArena {
     /// Collect all variable indices referenced by an expression.
     fn collect_var_indices(&self, id: ExprId) -> Vec<usize> {
         let mut indices = Vec::new();
-        self.collect_var_indices_inner(id, &mut indices);
+        let mut seen = std::collections::HashSet::from([id]);
+        let mut left = vec![id];
+        while let Some(node) = left.pop() {
+            if let ExprNode::Variable { index, .. } = self.get(node) {
+                indices.push(*index);
+            }
+            for c in crate::expand::operands(self.get(node)) {
+                if seen.insert(c) {
+                    left.push(c);
+                }
+            }
+        }
         indices.sort_unstable();
         indices.dedup();
         indices
-    }
-
-    fn collect_var_indices_inner(&self, id: ExprId, out: &mut Vec<usize>) {
-        match self.get(id) {
-            ExprNode::Variable { index, .. } => out.push(*index),
-            ExprNode::BinaryOp { left, right, .. } | ExprNode::MatMul { left, right } => {
-                self.collect_var_indices_inner(*left, out);
-                self.collect_var_indices_inner(*right, out);
-            }
-            ExprNode::UnaryOp { operand, .. } | ExprNode::Sum { operand, .. } => {
-                self.collect_var_indices_inner(*operand, out);
-            }
-            ExprNode::FunctionCall { args, .. } => {
-                for a in args {
-                    self.collect_var_indices_inner(*a, out);
-                }
-            }
-            ExprNode::Index { base, .. } => self.collect_var_indices_inner(*base, out),
-            ExprNode::SumOver { terms } => {
-                for t in terms {
-                    self.collect_var_indices_inner(*t, out);
-                }
-            }
-            ExprNode::Constant(_) | ExprNode::ConstantArray(_, _) | ExprNode::Parameter { .. } => {}
-        }
     }
 }
 
@@ -2977,6 +3008,42 @@ mod tests {
             .quadratic_form(ok, 1_000)
             .expect("x/2 is a quadratic form");
         assert_eq!(f.linear.get(&0).copied(), Some(0.5));
+    }
+
+    /// A sum added up term by term is as deep as it is long, and the process ended with its
+    /// stack (SIGSEGV) when the degree was asked for with one call a node.
+    #[test]
+    fn the_degree_of_a_long_sum_needs_no_stack() {
+        let mut a = ExprArena::new();
+        let v: Vec<ExprId> = (0..5)
+            .map(|index| {
+                a.add(ExprNode::Variable {
+                    name: format!("x{index}"),
+                    index,
+                    size: 1,
+                    shape: vec![],
+                })
+            })
+            .collect();
+        for factors in 1..=3 {
+            let mut sum = v[0];
+            for i in 0..100_000 {
+                let c = a.add(ExprNode::Constant(f64::from(i % 1000) + 0.5));
+                let term = (0..factors).fold(c, |t, k| bin(&mut a, BinOp::Mul, t, v[k]));
+                sum = bin(&mut a, BinOp::Add, sum, term);
+            }
+            assert_eq!(a.max_degree(sum), factors);
+            assert_eq!(a.is_linear(sum), factors == 1);
+            assert_eq!(a.is_quadratic(sum), factors <= 2);
+            assert_eq!(a.collect_var_indices(sum), (0..factors).collect::<Vec<_>>());
+        }
+        // `((x^2)^2)^2 ...`, each a product of the one before with itself: read once each.
+        let square =
+            |a: &mut ExprArena, x, times| (0..times).fold(x, |x, _| bin(a, BinOp::Mul, x, x));
+        let tall = square(&mut a, v[0], 60);
+        assert_eq!(a.max_degree(tall), 1 << 60);
+        let taller = square(&mut a, tall, 60);
+        assert_eq!(a.max_degree(taller), usize::MAX);
     }
 
     /// A function of constants and parameters is a number, of degree 0 -- unless it is not

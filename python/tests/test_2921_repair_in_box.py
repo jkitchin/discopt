@@ -129,6 +129,27 @@ def test_a_system_lsqr_is_slow_on_is_factored(why, monkeypatch):
     assert np.max(np.abs(step - np.linalg.pinv(a.toarray()) @ b)) <= 1e-9
 
 
+def test_the_columns_go_first_only_where_that_is_clearly_less(monkeypatch):
+    """At a tie that order took 117 s on MINLPLib parabol_p, and SuperLU's own 0.12 s."""
+    from scipy.sparse import linalg
+
+    orders = []
+    real = linalg.splu
+    monkeypatch.setattr(
+        linalg, "splu", lambda K, **how: orders.append(how.get("permc_spec")) or real(K, **how)
+    )
+    rng = np.random.default_rng(2921)
+    chain, _ = _slow_for_lsqr()
+    long_rows = sp.random(30, 900, density=0.1, random_state=rng, format="csr")
+    long_columns = sp.vstack([sp.identity(300), sp.identity(300), sp.csr_matrix((1, 300))]).tolil()
+    long_columns[:, 0] = 1.0
+    for a in (chain, long_rows, long_columns.tocsr()):
+        b = a @ rng.standard_normal(a.shape[1])
+        step = F._min_norm_direct(a, b)
+        assert np.max(np.abs(a @ step - b)) <= 1e-6 * np.max(np.abs(b))
+    assert orders == [None, "MMD_AT_PLUS_A", None]
+
+
 def test_a_few_long_rows_are_not_factored(monkeypatch):
     """The factors of 40 rows over 10,000 columns took 3.9 s and 260 MB; LSQR 14 iterations."""
     rng = np.random.default_rng(2921)

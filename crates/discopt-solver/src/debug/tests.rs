@@ -278,12 +278,23 @@ fn looking_changes_nothing() {
     }
 }
 
-/// The case that the issue names: what leaves `ex8_5_3` without a bound. The search closes the
-/// open side of `x2` itself since #2925, so that is off here.
+/// The case that the issue names, a logarithm over a variable without an upper bound, as in
+/// `ex8_5_3` but without its cubic row, which gives that model a bound now. The search closes
+/// the open side of `x1` itself since #2925, so that is off here.
 #[test]
 fn a_solve_without_a_bound_is_explained() {
     let stuck = |nodes: i32| {
-        let mut m = load("ex8_5_3");
+        let mut m = Model::new();
+        let ends = [(0.01, 1.0), (1.0, f64::INFINITY), (0.0, 1.0), (0.0, 0.9)];
+        let [a, b, c, d] = ends.map(|(l, u)| {
+            let kind = crate::VarType::Continuous;
+            m.add_var(kind, l, u).unwrap()
+        });
+        let row = b * (c + 0.1) - d * b * a;
+        m.add_constraint(f64::NEG_INFINITY, row, 3.0).unwrap();
+        let goal = a * (a + 0.0).log() - (b - d).log() + b * c;
+        m.set_objective(crate::ObjectiveSense::Minimize, goal)
+            .unwrap();
         m.set_option("max_nodes", nodes).unwrap();
         m.set_option("open_sides", 0).unwrap();
         m
@@ -298,7 +309,7 @@ fn a_solve_without_a_bound_is_explained() {
     let message = first["message"].as_str().unwrap();
     // `x log x` has a lower end, and is not blamed.
     assert!(
-        message.contains("-log(x2 - x4)") && message.contains("inf]"),
+        message.contains("-log(x1 - x3)") && message.contains("inf]"),
         "{message}"
     );
     assert!(!message.contains("log(x0)"), "{message}");

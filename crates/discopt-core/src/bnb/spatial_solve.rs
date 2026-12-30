@@ -21,6 +21,7 @@ use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::lp_dive::LpDive;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
+use crate::bnb::obj_floor::box_floor;
 use crate::bnb::point_check::{
     declared_bounds, operands, CheckedPoint, Completion, PointCheck, Region,
 };
@@ -37,7 +38,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{relaxation_milp, sides, slp};
+use crate::bnb::{poly_cuts, relaxation_milp, sides, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -1300,7 +1301,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         incumbent: Option<f64>,
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
-        let found = self.improve_near(x, self.near_points, incumbent, points);
+        let found = self
+            .beside_best(x, points)
+            .or_else(|| self.improve_near(x, self.near_points, incumbent, points));
         if found.is_some() {
             return found;
         }
@@ -1324,6 +1327,29 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.hunt(points)?;
         let best = points.best.as_ref()?;
         Some((points.value()?, best.x.clone()))
+    }
+
+    /// The best point with the variables that have both bounds as in `x`, a point of a node's
+    /// relaxation, if that is better, and what a local solve makes of it.
+    ///
+    /// Of a variable without one of its bounds `x` may say nothing: `x e^x` is a column of the
+    /// relaxation that no row ties to `x`, so there `x` is any number. A local solve from
+    /// `x = -3e7` ended at once, and the optimum of `x e^x + cos y` was found after 23 nodes.
+    fn beside_best(&mut self, x: &[f64], points: &mut Points) -> Option<(f64, Vec<f64>)> {
+        let before = points.value()?;
+        let mut mixed = points.best.as_ref()?.x.clone();
+        let closed = |j: usize| self.lo[j].is_finite() && self.hi[j].is_finite();
+        let (closed, open): (Vec<usize>, Vec<usize>) = (0..mixed.len()).partition(|&j| closed(j));
+        if open.is_empty() || closed.iter().all(|&j| mixed[j] == x[j]) {
+            return None;
+        }
+        closed.into_iter().for_each(|j| mixed[j] = x[j]);
+        let value = points.offer(&mixed)?;
+        if value >= before - 1e-12 {
+            return None;
+        }
+        let better = self.improve_near(&mixed, self.near_points, Some(value), points);
+        better.or_else(|| Some((points.value()?, points.best.as_ref()?.x.clone())))
     }
 
     /// The time since this began: under [`crate::clock::determine`], the time its work would
@@ -2699,6 +2725,16 @@ pub fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 
+/// `DISCOPT_UNI_WIDTH_SHARE`: [`SpatialTreeConfig::uni_width_share`] of the search. Default ON; `0` opts
+/// out, for a comparison (performance-plan section 300).
+fn uni_width_share_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_UNI_WIDTH_SHARE") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_UNI_WIDTH_SHARE", &v),
+    })
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -2722,6 +2758,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         mip_cut_rounds_root: 40,
         int_fix_probe: true,
         spatial_score: true,
+        uni_width_share: uni_width_share_enabled(),
         spatial_pscost_weight: 0.9,
         spatial_midpull: 0.75,
         no_side: NO_SIDE,
@@ -3039,9 +3076,18 @@ fn search_spatial(
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
     let part = within("root tightening");
+    let meet = |spec: &mut SpatialKernelSpec| {
+        let best = points.borrow().best.as_ref().map(|p| p.x.clone());
+        poly_cuts::add(spec, &best.unwrap_or_else(|| box_centre(&lo, &hi)));
+    };
+    meet(&mut build.spec);
     let limit = Instant::now() + tightening_time(deadline);
     let work = is_deterministic().then(tightening_work);
-    let tight = (root_tighten_enabled())
+    // No point of the box is worth more: the tree says so before its first LP.
+    let best_of_box = incumbent.is_some_and(|v| {
+        v <= box_floor(&build.spec.c, &build.spec.global_lo, &build.spec.global_hi)
+    });
+    let tight = (root_tighten_enabled() && !best_of_box)
         .then(|| tighten_root_within(&build.spec, incumbent, &lp, Some(limit), work))
         .flatten();
     if let Some((lo, hi, _)) = tight {
@@ -3050,6 +3096,7 @@ fn search_spatial(
             if (tight.sense_sign, tight.offset) == (sign, offset) {
                 attach_form_row_ranges(&mut tight.spec);
                 tight.spec.zeros = zeros.to_vec();
+                meet(&mut tight.spec);
                 build = tight;
             }
         }
@@ -3362,6 +3409,39 @@ mod tests {
             ..SolveOptions::default()
         };
         solve_spatial(m, &opts).unwrap()
+    }
+
+    /// The box alone bounds the objective, so a point of that value needs no node, no LP, and
+    /// no bound a little below it: any point under a constant objective, and one without
+    /// residual under a square. MINLPLib camcns had its point at 2 s and searched until 10 s.
+    #[test]
+    fn a_point_at_the_least_value_of_the_box_ends_the_search() {
+        let head = "g3 1 1 0\n 2 1 1 0 1\n 1 1\n 0 0\n 2 2 2\n 0 0 0 1\n 0 0 0 0 0\n 2 2\n 0 0\n \
+                    0 0 0 0 0\nC0\no2\nv0\nv1\n";
+        let tail = "r\n4 2\nb\n0 0 5\n0 0 5\nk1\n1\nJ0 2\n0 0\n1 0\nG0 2\n0 0\n1 0\n";
+        let square = "o5\no0\no2\nv0\nv1\nn-2\nn2\n";
+        for (sense, objective, value) in [
+            (0, "n3\n".to_string(), 3.0),
+            (1, "n3\n".to_string(), 3.0),
+            (0, square.to_string(), 0.0),
+            (1, format!("o16\n{square}"), 0.0),
+        ] {
+            let m = parse_nl(&format!("{head}O0 {sense}\n{objective}{tail}")).unwrap();
+            let opts = SolveOptions {
+                start: Some(vec![1.0, 2.0]),
+                ..SolveOptions::default()
+            };
+            let s = solve_spatial(&m, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert_eq!(
+                (s.nodes, s.objective, s.bound),
+                (0, Some(value), Some(value))
+            );
+            // Without the point the search has to find one, and ends with the same value.
+            let s = solve(&m);
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert!((s.objective.unwrap() - value).abs() <= 1e-6);
+        }
     }
 
     /// #2925: a point 5e-7 outside the row of `min c (x - 2), x >= 2` counts as 0. Where a gap of
