@@ -986,8 +986,11 @@ class TestMINLP:
         #1269: the default path no longer reaches B&B for this model. It is a
         convex MIQCQP, which ``DISCOPT_CONVEX_MINLP_ROUTE`` sends to OA, so the
         test pins ``solver="bb"`` to keep covering the B&B node count.
+
+        #2968 removed the NLP-BB auto-pick, so ``solver="bb"`` alone now reaches the
+        Python spatial tree; ``nlp_bb=True`` names the nonlinear branch and bound.
         """
-        r = _build_simple_minlp().solve(solver="bb")
+        r = _build_simple_minlp().solve(solver="bb", nlp_bb=True)
         assert r.status == "optimal"
         # #1614: B&B routes name themselves; the convex auto-route must not answer.
         assert (r.algorithm_route or "").startswith("nlp-bb:"), (

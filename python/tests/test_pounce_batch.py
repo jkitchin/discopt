@@ -182,6 +182,9 @@ def _wide_bilinear_pool() -> dm.Model:
 
 @pytest.mark.correctness
 @pytest.mark.slow
+# #2968: a model with no Python-only option goes to the Rust crate; this test is
+# about a Python route, so it names it.
+@pytest.mark.usefixtures("python_routes")
 def test_pounce_batch_end_to_end_wide_bilinear(monkeypatch):
     """A wide-tree nonconvex bilinear NLP exercises the batch path and is correct.
 

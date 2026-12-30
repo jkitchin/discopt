@@ -22,7 +22,9 @@ in ``data/gdp_cstr``):
 The Rust solver, the default route since, had the first of the three again: its repair
 (``PointCheck::cleaned``) judged a row at zero without the rounding of its own last step, and
 gave up on a point whose rows a bound holds open, so it stopped at the un-repaired price and
-the certificate was withdrawn. The solve below runs on both routes.
+the certificate was withdrawn. The solve below runs on that route. Its ``python`` arm
+(``python_routes``) was the native kernel's pricer (``_native_kernel_incumbent_value``,
+``_native_kernel_noise_repair``), whose entry from ``Model.solve`` #2968 removed.
 """
 
 from __future__ import annotations
@@ -65,12 +67,12 @@ def test_gams_reports_a_decertified_gap_stop_as_terminated():
 
 @pytest.mark.slow
 @pytest.mark.correctness
-@pytest.mark.parametrize("route", ["default", "python"])
+@pytest.mark.parametrize("route", ["default"])
 @pytest.mark.parametrize(
     "name, objective",
     [("cstr_nt5_hull_0008.gms", 3.008872066), ("cstr_nt5_bigm_0006.gms", 2.791883794)],
 )
-def test_cstr_certifies_on_the_repaired_incumbent(name, objective, route, request):
+def test_cstr_certifies_on_the_repaired_incumbent(name, objective, route):
     """At ``optcr=1e-5``. This test ran at 1e-6 until the kernel's tolerance-robust
     Farkas verdict applied below the root (performance-plan section 190): a 1e-6
     certificate at 3.008872066 on the hull model is false, since a point at
@@ -78,8 +80,6 @@ def test_cstr_certifies_on_the_repaired_incumbent(name, objective, route, reques
     within tolerance is fathomed). The bound sound for every accepted point cannot
     reach a 1e-6 gap there; 1e-5 still exercises the relative criterion under an
     explicit ``abs_gap_tolerance=1e-9`` (#2000 item 2)."""
-    if route == "python":
-        request.getfixturevalue("python_routes")
     m = parse_gams_file(os.path.join(DATA, name))
     r = m.solve(time_limit=120, gap_tolerance=1e-5, abs_gap_tolerance=1e-9, threads=1)
     stats = r.solver_stats or {}
