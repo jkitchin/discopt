@@ -95,11 +95,10 @@ In Python, another method can go on where the Rust solver ended without an answe
 then seen only the first search, and `solve` warns of it. `m.solve(solver="rust", debug=...)` keeps
 to the Rust solver.
 
-Some settings keep a model from the Rust solver, for example any `DISCOPT_HEUR_*` variable. A
-nonconvex model can then go to the native kernel, which has no pauses, so with a debugger attached
-it goes to the search in Python instead. HiGHS has no pauses either: with `milp_backend="highs"`, the
-Rust engine solves the model while a debugger is attached, and `solve` warns of it. In both cases the
-nodes and the bound can differ from those of the solve without a debugger; `algorithm_route` in the
+Some options keep a model from the Rust solver ({ref}`choosing-the-engine`). A nonconvex model
+then goes to the spatial search in Python. HiGHS has no pauses: with `milp_backend="highs"`, the
+Rust engine solves the model while a debugger is attached, and `solve` warns of it. The nodes and
+the bound can then differ from those of the solve without a debugger; `algorithm_route` in the
 result names the search that ran.
 
 ## Ways to start it

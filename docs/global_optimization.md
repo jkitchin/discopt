@@ -257,7 +257,7 @@ If all five are "yes," expect `status="optimal"` with `gap_certified=True`. If o
   largest. It bounds the model in another way than the default spatial branch-and-bound,
   so it is worth a try where that one stalls. Tighter cuts (`rlt_cuts=True`, PSD/SOC
   separators) can also close stubborn gaps, see {doc}`notebooks/solver_internals`. They
-  belong to the Python and native kernels, so asking for them also changes the engine
+  belong to the engines in Python, so asking for them also changes the engine
   ({ref}`choosing-the-engine`).
 - **Register a composite the relaxer should treat as one atom.** Factorable
   relaxation decomposes an expression term by term, which throws away cancellation
