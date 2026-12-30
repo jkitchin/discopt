@@ -249,6 +249,14 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **No numpy 2.6 `FutureWarning` from `np.append` on int32 data.** The separable
+  epigraph's pooled tangent rows (`A.indices`, CSR int32) and the MILP relaxation's
+  integrality flags, when an objective-tangent column is added, appended a Python int to
+  an int32 array. numpy 2.6 warns that the result, int64 today, will become int32,
+  which would overflow past 2**31 columns. Both now concatenate with an explicit int64
+  dtype, the dtype they had, so results are unchanged. It showed as 126 warnings in one
+  `solve(nlp_bb=True)` (the nlp_bb and tutorial_solver_selection notebooks).
+
 - **More large nonconvex models have a solution at the time limit (#2981).** On a blending model with 792 variables the default solve
   had a good bound and no solution after 180 s. Each local solve was stopped by its budget at 61 iterations, where it needs 400 to
   500, and the next one began somewhere else. One that is stopped now goes on where it stood, before the search and in turns with

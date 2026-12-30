@@ -665,7 +665,10 @@ class SeparableEpigraph:
                 np.concatenate([w * self.pool_slope[i] * self.A.data[a:b], link.vals]),
             )
             return merged, out, w * self.pool_rhs[i] + link.rhs
-        cols = np.append(self.A.indices[a:b], start + k)
+        # ``A.indices`` is int32 (CSR); ``np.append`` with the Python int ``start + k``
+        # gave int64 and warns on numpy 2.6 that it will give int32 (which overflows
+        # past 2**31). Keep int64 explicitly.
+        cols = np.concatenate((self.A.indices[a:b], [start + k]), axis=None, dtype=np.int64)
         vals = np.append(self.pool_slope[i] * self.A.data[a:b], -1.0)
         return cols, vals, self.pool_rhs[i]
 
