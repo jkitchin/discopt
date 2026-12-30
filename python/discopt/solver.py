@@ -9217,6 +9217,95 @@ def _external_blocks_without_hessian(model: Model) -> list[str]:
     return missing
 
 
+def _opaque_function_names(model: Model) -> list[str]:
+    """The opaque functions *model* calls, each under the name of what built it:
+    ``dm.external 'sim'``, ``dm.implicit 'reactor'``, ``dm.custom 'f'``.
+
+    All three are ``CustomCall`` nodes, and a message that says ``dm.custom`` names a
+    function the caller of the other two never used (#3001)."""
+    from discopt.modeling.external import external_spec
+    from discopt.modeling.implicit import is_implicit_solve
+
+    names: list[str] = []
+    for node in _model_custom_calls(model):
+        fn = getattr(node, "fn", None)
+        if external_spec(fn) is not None:
+            kind = "dm.external"
+        elif is_implicit_solve(fn):
+            kind = "dm.implicit"
+        else:
+            kind = "dm.custom"
+        label = f"{kind} {node.name!r}"
+        if label not in names:
+            names.append(label)
+    return names
+
+
+def _opaque_refusal_ahead(model: Model) -> bool:
+    """Whether :func:`solve_model` will refuse *model* for an opaque function (#3001).
+
+    The refusal depends on the model alone, but it comes after ``Model.solve``'s point
+    searches, which failed one by one on the function first. ``Model.solve`` asks here and
+    leaves them out. ``solve_model`` still runs: it refuses in one place, with the message,
+    and a model that is infeasible by its other rows still gets that proof.
+
+    Only on the declared model: a disjunction that brings its binaries in later is refused
+    all the same, after the searches."""
+    if not _model_contains_custom_call(model):
+        return False
+    if _is_pure_continuous(model):
+        return bool(_external_blocks_without_hessian(model))
+    n_vars = int(sum(v.size for v in model._variables))
+    return model._objective is None or not _custom_call_reduced_admissible(model, n_vars)
+
+
+def _opaque_integer_refusal(model: Model) -> str:
+    """Why global branch and bound refuses *model*, whose opaque function has no
+    relaxation, together with integers, and what the caller can do."""
+    names = _opaque_function_names(model)
+    external = [n for n in names if n.startswith("dm.external")]
+    implicit = [n for n in names if n.startswith("dm.implicit")]
+    if external:
+        first_order = _external_blocks_without_hessian(model)
+        local = (
+            "solver='direct' or solver='surrogate' (a sampling search)"
+            if first_order
+            else "solver='mip-nlp' (outer approximation over local NLP subproblems), "
+            "solver='direct' or solver='surrogate' (a sampling search)"
+        )
+        return (
+            f"Model contains {', '.join(external)} together with integer/binary variables. "
+            "discopt calls an external function and cannot look inside it, so it has no "
+            "relaxation of the function, and global branch-and-bound needs one at every "
+            "node. For a solution without a global certificate, call Model.solve with "
+            f"{local}. For a global solve, write the function in dm.* operations. Without "
+            "the integer/binary variables the default solve returns a local solution."
+        )
+    if implicit:
+        return (
+            f"Model contains {', '.join(implicit)} together with integer/binary variables. "
+            "The solve inside the block is OUTSIDE the sound reduced-space (MCBox) scope, so "
+            "it has no relaxation, and global branch-and-bound needs one at every node. "
+            "Write the residual in dm.* operations and pass formulation='full_space' (the "
+            "unknowns become variables) or formulation='reduced' with bounds=..., or remove "
+            "the integer/binary variables. For a solution without a global certificate, "
+            "Model.solve(solver='mip-nlp') accepts this model."
+        )
+    return (
+        "Model contains a dm.custom(...) AD-only user function that is "
+        "OUTSIDE the sound reduced-space (MCBox) scope, together with "
+        "integer/binary variables. Global branch-and-bound needs a valid "
+        "node relaxation, which a non-MCBox-relaxable opaque callable cannot "
+        "provide. Express the body with MCBox-compatible ops (arithmetic + "
+        "the discopt._relax.mcbox intrinsic namespace), rebuild it from dm.* "
+        "primitives (see dm.udf), or remove the integer/binary variables. "
+        "If a local solution without a global certificate is acceptable, "
+        "Model.solve(solver='mip-nlp') accepts this model (outer "
+        "approximation over local NLP subproblems; status='feasible', "
+        "no bound/gap)."
+    )
+
+
 def _external_block_failure(model: Model) -> Optional[BaseException]:
     """The first error raised by any ``dm.external`` callable in *model*, or None.
 
@@ -15635,6 +15724,8 @@ def _start_concurrent_lp_dive(
         return None
     if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
         return None
+    if _model_contains_custom_call(model):
+        return None  # the dive declines it (#3001): not worth a process
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
     if not _os_threads_available():
@@ -20692,19 +20783,7 @@ def solve_model(
         _cc_has_integers = not _is_pure_continuous(model)
         if not _cc_admissible:
             if _cc_has_integers:
-                raise ValueError(
-                    "Model contains a dm.custom(...) AD-only user function that is "
-                    "OUTSIDE the sound reduced-space (MCBox) scope, together with "
-                    "integer/binary variables. Global branch-and-bound needs a valid "
-                    "node relaxation, which a non-MCBox-relaxable opaque callable cannot "
-                    "provide. Express the body with MCBox-compatible ops (arithmetic + "
-                    "the discopt._relax.mcbox intrinsic namespace), rebuild it from dm.* "
-                    "primitives (see dm.udf), or remove the integer/binary variables. "
-                    "If a local solution without a global certificate is acceptable, "
-                    "Model.solve(solver='mip-nlp') accepts this model (outer "
-                    "approximation over local NLP subproblems; status='feasible', "
-                    "no bound/gap)."
-                )
+                raise ValueError(_opaque_integer_refusal(model))
             # A dm.external block whose caller supplied no Hessian cannot answer
             # the NLP path's second-derivative request. Refuse here, naming both
             # fixes, rather than let it fail inside the callback: that failure is

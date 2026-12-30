@@ -269,6 +269,23 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A proof is not lost when the point is moved onto its rows (#2999).** Next to a row without a slope on its boundary, such as
+  `x**2 <= 0` or `complementarity(x**2, y)`, a point can use the tolerance of the row for more than the gap. The search closed on
+  the value of that point, `solve()` then moved the point onto the row, and the certificate was withdrawn. The search now goes on
+  from the moved point for at most 100 nodes and twice those it took. On 300 such models at the default gap, 11 of the 12 that
+  need it are proved and all others are unchanged; no model of the test corpus needs it.
+- **`solver="direct"` and `solver="surrogate"` on a `dm.external` block without `hess` print no errors (#3000).** The local solve
+  that refines their point asked for second derivatives and failed, up to 33 `ERROR` lines. It approximates them now, so the
+  point is refined as well. The warning about the missing bound says that a sampling search has none, and `algorithm_route`
+  names the search.
+- **The refusal of an opaque function with integers comes first and fits the function (#3001).** A model with a `dm.external`
+  block and integer variables printed the failures of five heuristics and then advice for `dm.custom`. It is now refused with
+  nothing printed before, and the message names the block and the solvers that take it; `dm.implicit` has its own advice. A
+  continuous model with a block without `hess` is refused as quietly. Where such a function leaves a model without a bound, the
+  warning names it and no longer suggests an epigraph form.
+- **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
+  1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
+  row's constant, on the side that loosens the row.
 - **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
   outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
   the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
