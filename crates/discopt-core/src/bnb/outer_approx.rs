@@ -552,6 +552,9 @@ impl Rounds<'_, '_, '_, '_, '_> {
         };
         let known = status != SolveStatus::Infeasible && bound.is_finite();
         let mut st = master.lock();
+        if status != SolveStatus::Infeasible {
+            master.polish(&mut st);
+        }
         *contradicted = self.trusts
             && (st.points.value()).is_some_and(|v| bound - v > master.tolerance(v) + VIOLATION);
         master.answer(&mut st, status, known.then_some(bound), None, self.nodes)

@@ -249,6 +249,13 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
+  outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
+  the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
+  `sum z <= 2` (the POUNCE tutorial) was `optimal` at 3.0000028 with `x = (0, 1.9985, 2.9993)`; it is now 3 at
+  `x = (0, 2, 3)`. Before the answer, the NLP with the best point's integers fixed is solved once, if that choice had
+  none. Of 30 random models of that class, 16 were more than 1e-7 from the optimum (up to 4.2e-6) and none is now.
+  Bounds and node counts are unchanged.
 - **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
   `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
   logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every

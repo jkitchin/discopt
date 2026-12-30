@@ -798,6 +798,36 @@ impl<'a> Master<'_, 'a> {
         y.filter(|y| y.iter().all(|v| v.is_finite()))
     }
 
+    /// Solve the NLP with the integers of the best point fixed, from that point, if no NLP of
+    /// that choice of integers has been solved. A point of the MILP is kept as it is when it
+    /// keeps every term to the check's tolerance, and the search may then end with it: its
+    /// value is within the gap, but it stands where the tangents meet, not at the optimum of
+    /// its integers. The tutorial's `min sum (x_i - i)^2 + sum z_i` ended at 3.0000028 with
+    /// `x = (0, 1.9985, 2.9993)`; the NLP of its integers is at 3.
+    ///
+    /// The NLP's point is judged like every other, and kept only if it is better, so this
+    /// changes neither the bound nor which points are feasible.
+    pub(super) fn polish(&self, st: &mut State) {
+        if self.interrupted.load(Ordering::Relaxed) || crate::clock::raised() {
+            return;
+        }
+        let Some(x) = st.points.best.as_ref().map(|b| b.x.clone()) else {
+            return;
+        };
+        let at = self.convex.integer.iter();
+        let at: Vec<i64> = at.map(|&j| x[j].round() as i64).collect();
+        if !st.solved.insert(at) {
+            return;
+        }
+        if let Some(y) = self.fixed_nlp(st, &x) {
+            let before = st.points.value();
+            self.offer(st, &y);
+            if st.points.value() != before {
+                st.search.iter_mut().for_each(|s| s.improvements += 1);
+            }
+        }
+    }
+
     /// Is `value` within the gap of `bound`?
     pub(super) fn closed(&self, value: f64, bound: f64) -> bool {
         value - bound <= self.tolerance(value)
@@ -982,6 +1012,9 @@ impl<'a> Master<'_, 'a> {
             }
         }
         let mut st = self.lock();
+        if !infeasible {
+            self.polish(&mut st);
+        }
         if bound.is_finite() && !infeasible {
             st.points.settle(|v| self.closed(v, bound));
         }
