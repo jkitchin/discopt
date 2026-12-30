@@ -249,6 +249,12 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A model without a solution could be certified optimal next to a pole.** With `t == x + y + z` and `z / t >= 2`, a point with
+  `t = 1e-15` kept each row within its tolerance, and `z / t` was 2 only by what the first row was missed by. The same went for
+  logarithms and negative powers. Rows near a pole are now judged together, in the Rust solver, in `verify_point` and so on every
+  route, also inside a disjunction or an indicator constraint and in a model with a Python function (`dm.custom`, `dm.external`).
+  A small `t` that keeps its rows is accepted as before. The default route now proves such a model `infeasible`, where linear
+  rows say so, and proves `max z/t` with `z <= t` to be 1.
 - **`bound_valid` is `True` for the bound of a solve that a limit ended (#1244).** The Rust solver, the default for most
   models, gives a bound only where it proved one, but the result said so at `optimal` only: at `time_limit`, `node_limit` and
   `feasible` it had the bound with `bound_valid=False`, against its documentation. The bound itself was right. What reads the

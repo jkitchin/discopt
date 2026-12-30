@@ -719,9 +719,9 @@ pub struct SpatialKernelSpec {
     /// point misses into `x_i <= 0` and `x_j <= 0` ([`crate::bnb::complement`]). Empty but
     /// for a model with such rows.
     pub complements: Vec<crate::bnb::complement::Complement>,
-    /// Pairs `(x, r)` of columns, neither negative, for which `r` is 0 wherever `x` is
+    /// Columns `(x, c, r)` for which `r` is 0 wherever `x` is `c`
     /// ([`crate::bnb::point_check::Completion::with_zeros`]). Only propagation reads them.
-    pub zeros: Vec<(usize, usize)>,
+    pub zeros: Vec<crate::bnb::point_check::Zero>,
     /// Structural columns to probe with OBBT (empty disables the sweep).
     pub obbt_candidates: Vec<usize>,
     /// #1869 (c): separable polynomial floor on the objective, applied per node as

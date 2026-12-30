@@ -38,7 +38,7 @@ use crate::kinks::as_columns;
 use crate::logic::{implied_bounds, Lowered};
 use crate::poly::{exact, Monomial, Poly};
 use crate::shares::as_shares;
-use discopt_core::bnb::point_check::{operands, Completion};
+use discopt_core::bnb::point_check::{operands, Completion, Zero};
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock;
 use discopt_core::clock::Instant;
@@ -48,7 +48,7 @@ use discopt_core::expr::{
     VarType,
 };
 use num_rational::BigRational;
-use num_traits::{One, Signed, ToPrimitive, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero as _};
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -144,6 +144,10 @@ pub(crate) struct Rewritten {
     whole: Arc<ModelRepr>,
     /// Which of [`Self::more`] are shares and their sums ([`crate::shares`]).
     shares: Range<usize>,
+    /// Where a share is 0.
+    zeros: Vec<Zero>,
+    /// The shares that no row defines.
+    loose: Vec<usize>,
 }
 
 impl Rewritten {
@@ -164,9 +168,11 @@ impl Rewritten {
         let (mut whole, mut more) = as_pairs(model).unwrap_or_else(|| (model.clone(), Vec::new()));
         let mut paired = whole.arena.len() > model.arena.len();
         let sides = more.len();
-        if let Some((with, shares)) = as_shares(&whole, deadline) {
-            (whole, paired) = (with, true);
-            more.extend(shares);
+        let (mut zeros, mut loose) = (Vec::new(), Vec::new());
+        if let Some(shared) = as_shares(&whole, deadline) {
+            (whole, paired) = (shared.model, true);
+            (zeros, loose) = (shared.zeros, shared.loose);
+            more.extend(shared.stands);
         }
         let shares = sides..more.len();
         let (mut out, kinks) =
@@ -246,6 +252,8 @@ impl Rewritten {
             more,
             whole: Arc::new(whole),
             shares,
+            zeros,
+            loose,
         })
     }
 
@@ -265,19 +273,6 @@ impl Rewritten {
                 self.more[self.shares.clone()].to_vec(),
             );
             let first = self.lowered.base().n_vars + self.shares.start;
-            // The share `x / t` is 0 where `x` is.
-            let of = |(k, &id): (usize, &ExprId)| match *whole.arena.get(id) {
-                ExprNode::BinaryOp {
-                    op: BinOp::Div,
-                    left,
-                    ..
-                } => match *whole.arena.get(left) {
-                    ExprNode::Variable { index, .. } => Some((index, first + k)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let zeros = own.iter().enumerate().filter_map(of).collect();
             Completion::new(move |x: &[f64]| {
                 let mut x = x.to_vec();
                 for (k, &id) in own.iter().enumerate() {
@@ -285,7 +280,8 @@ impl Rewritten {
                 }
                 x
             })
-            .with_zeros(zeros)
+            .with_zeros(self.zeros.clone())
+            .with_loose(self.loose.clone())
         });
         let to = move |x: &[f64]| {
             let mut x = x.to_vec();

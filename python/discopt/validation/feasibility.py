@@ -130,6 +130,7 @@ rejected before.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 from dataclasses import dataclass
@@ -1824,6 +1825,10 @@ class _StackedRows:
         return self._base.evaluate_gradient(x)
 
 
+#: Most choices of disjuncts that :meth:`DeclaredLogic.undecided` tries.
+_MOST_WAYS = 64
+
+
 class DeclaredLogic:
     """The declared disjunctive, indicator, SOS and logical constraints (#1659).
 
@@ -1950,6 +1955,13 @@ class DeclaredLogic:
             from discopt.validation.domains import DomainCheck
 
             self._domain = DomainCheck(sub, [c.body for c in self._leaves], by_root=True)
+
+        # The rows together near a pole, for the same reason built now.
+        self.joint = None
+        if self._leaves:
+            from discopt.validation.poles import joint_rows
+
+            self.joint = joint_rows(model, self._leaves)
 
     def __bool__(self) -> bool:
         return bool(self._nodes)
@@ -2144,6 +2156,57 @@ class DeclaredLogic:
                     return VerifyResult(False, None, f"logical constraint {label!r} is false")
         return VerifyResult(True)
 
+    def _ways(self, node, scores, x) -> list[tuple[int, ...]]:
+        """The sets of leaves by which ``node`` holds at ``x``, at most :data:`_MOST_WAYS`."""
+        kind = node[0]
+        if kind == "leaf":
+            return [(node[1],)] if scores[node[1]] <= 1.0 else []
+        if kind == "any":
+            each = itertools.chain.from_iterable(self._ways(n, scores, x) for n in node[1])
+        elif kind == "ind":
+            return self._ways(node[3], scores, x) if float(x[node[1]]) == node[2] else [()]
+        elif kind in ("all", "sel"):
+            parts = node[1] if kind == "all" else [a for c, v, a in node[1] if float(x[c]) == v]
+            each = self._together(parts, scores, x)
+        else:
+            return [()]  # SOS and formulas have no rows
+        return list(itertools.islice(each, _MOST_WAYS))
+
+    def _together(self, nodes, scores, x):
+        every = itertools.product(*(self._ways(n, scores, x) for n in nodes))
+        return (tuple(itertools.chain.from_iterable(way)) for way in every)
+
+    def undecided(self, model, x_flat, lb, ub) -> tuple[bool, Optional[str]]:
+        """Whether the logic's rows can be judged with the others near a pole
+        (:mod:`~discopt.validation.poles`), and why they say nothing together at ``x_flat``.
+
+        A disjunction may hold by more than one disjunct, and one with which the rows are
+        decided is enough. Where that is so for none of the first :data:`_MOST_WAYS` choices the
+        point is refused.
+        """
+        from discopt.validation.poles import JointRows
+
+        joint = self.joint
+        if not isinstance(joint, JointRows):
+            return False, None
+        x = np.array(x_flat, dtype=np.float64)
+        switches = [n[1] for n in self._nodes if n[0] == "ind"]
+        switches += [col for n in self._nodes if n[0] == "sel" for col, _v, _a in n[1]]
+        x[switches] = np.rint(x[switches])
+        row_map = self._evaluator.constraint_row_map()
+        first = joint.n_rows - row_map[-1][1]
+        scores = self._leaf_scores(model, x)
+        why: Optional[str] = None
+        for way in itertools.islice(self._together(self._nodes, scores, x), _MOST_WAYS):
+            on = np.arange(joint.n_rows) < first
+            for k in way:
+                on[first + row_map[k][0] : first + row_map[k][1]] = True
+            why = joint.undecided(x, lb, ub, on)
+            if why is None:
+                return True, None
+        # Without a choice that holds, the rows outside the logic are judged by themselves.
+        return why is not None, why
+
     def realised_evaluator(self, model, x_snapped, base_evaluator):
         """``base_evaluator``'s rows plus the logic rows that must hold at the point.
 
@@ -2188,7 +2251,9 @@ def verify_point(
     condition is within tolerance. Any evaluator failure, shape mismatch or
     non-finite value yields ``ok=False`` — never an optimistic pass. So does a point
     outside the domain of a function in a row or the objective, even where an outer
-    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`).
+    ``maximum`` or ``sign`` hides the NaN (:mod:`~discopt.validation.domains`), and a point
+    near a pole where what one row is missed by decides the value of another
+    (:mod:`~discopt.validation.poles`).
 
     ``evaluator`` (#1561) supplies the rows instead of compiling them from
     ``model`` now. ``Model.solve`` passes the evaluator it snapshotted BEFORE the
@@ -2297,6 +2362,14 @@ def verify_point(
             res = logic.check(model, x_flat)
             if not res.ok:
                 return res
+        # Each row holds by itself. Near a pole that is not enough: ``t == x + y + z`` missed
+        # by 1e-15 at ``t = 1e-15`` lets ``z / t`` be 2, where no point has ``z > t``.
+        if layout.lb.size == x_flat.size:
+            from discopt.validation.poles import undecided_near_a_pole
+
+            why = undecided_near_a_pole(model, evaluator, x_flat, layout.lb, layout.ub, logic)
+            if why is not None:
+                return VerifyResult(False, None, why)
         if not with_objective:
             return VerifyResult(True)
         obj_min = float(evaluator.evaluate_objective(x_flat))
