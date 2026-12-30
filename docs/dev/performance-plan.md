@@ -33437,7 +33437,7 @@ A blending model with six periods (`pooling.py write tanks4.nl 2,6,8,4,6,4`: 792
 
 **The cause is not the one in the issue.** The four local solves of 1 s that the issue names are the last resort (`_early_primal.run`), asked once at the end of the crate's own look for a point. The crate had made 9 local solves by then, all stopped the same way. A call has the iterations that 1.5e8 of work pays for, 61 on this model, and 300 at first on a small one. POUNCE needs 492 from the middle of the box (6.1 s), 437 from a random start, 701 from 0. Each stopped solve was dropped and the next one began at another start, so more time did not help. The rule that doubles the iterations of a call after one that used them all works below that cap only.
 
-**Falsified: linear programs instead** (`bnb/slp.rs` from the point of the relaxation, as section 291 has it for `crudeoil_lee`). One of them takes about 10 s here, and there was no point after 20 s.
+**Falsified: linear programs instead** (`bnb/slp.rs` from the point of the relaxation, as section 291 has it for `crudeoil_lee`). One of them takes about 10 s here, and there was no point after 20 s. *Narrower than it reads:* that is `slp.rs` with every product as a column of its own. Section 296 has the same steps in a smaller form, at 0.01 to 0.4 s each on pooling models, and points on most of `pooling_spp*`. On this model they still found none.
 
 **Going on costs little if POUNCE gets its multipliers and its barrier parameter back.** The same solve, stopped every 61 iterations:
 
@@ -33486,10 +33486,58 @@ New are `gancns`, `rocket400` and `arki0010` at their references, `glider50`, `a
 
 **What is left.**
 
-- None of the 27 `pooling_spp*` models has a point after 30 s, in either build. A local solve of theirs does not end in that time; with turns twice as long `sppa0tp` and `sppa0pq` had one in one run and `sppa0pq` alone in another. These two have one after 60 s now.
+- None of the 27 `pooling_spp*` models has a point after 30 s, in either build. A local solve of theirs does not end in that time; with turns twice as long `sppa0tp` and `sppa0pq` had one in one run and `sppa0pq` alone in another. These two have one after 60 s now. Section 296 has a cheaper way to a point.
 - The rows of the issue that follow from others are still in the model. Leaving them out for the local solves was not tried.
 - Models with integers begin a new local solve for each assignment, as before.
 
 *Tests.* `a_solve_that_was_stopped_is_gone_on_with`, `a_stopped_solve_goes_on_before_the_search`, `the_first_look_is_longer_where_a_solve_was_stopped` and `a_solve_goes_on_in_turns_with_the_tree` (`spatial_solve.rs`), `a_solve_that_is_stopped_goes_on` (`pounce_local.rs`: models of the repository, stopped and gone on with, end where they do in one piece), and `test_2981_stopped_local_solve.py`, a plant through `Model.solve`.
 
 *Commands.* `discopt-solver <model>.nl time_limit=30 threads=1`, for the replays with `deterministic=1 max_nodes=<n>`. Lists and logs stay in the scratchpad.
+
+## 296. A first point of a pooling model by linear programs with the proportions held: measured, not built (2026-12-30, #2981)
+
+**Status: stopped before it was finished, for the release.** Nothing of it is in the code. An unfinished version in Rust ran, and has no tests and no panel. What is here is enough to begin again.
+
+**SCIP does not solve the 27 `pooling_spp*` models of MINLPLib either, but it has points where we have none.** SCIP 10.0.1 and `discopt-solver` (96212bc), 60 s, one thread, 4 at a time: neither proves one. MINLPLib has 24 of the 27 open for every solver.
+
+| of 27 | SCIP | discopt |
+|---|---|---|
+| with a point after 30 s; 60 s | 15; 16 | 0; 2 |
+| within 1% of the reference; 5% | 2; 4 | 0; 0 |
+| the tighter bound (12 are equal) | 1 | 14 |
+
+On `tanks4` it is the other way: SCIP has no point after 60 s. On three of four models that were looked at, SCIP's point is from its undercover heuristic, after 0.2 to 4 s.
+
+**Falsified: our undercover on continuous models** (`LocalSearch::undercover`, which runs only with integers). 0 of 27. The greedy cover takes the smaller factor side of each pool, so it holds proportions in one pool and flows in the next, and the linear program that is left has no point.
+
+**The side decides.** Each product here is a proportion times a flow, and the graph of the products is two-coloured in every pool. With one side held at the relaxation's point, 21 models, HiGHS for the linear programs:
+
+| held | with a point |
+|---|---|
+| the smaller side of each pool | 4 |
+| the flows | 0 |
+| **the side with rows over its own columns alone (proportions that sum to 1)** | **21** |
+
+It takes milliseconds, and the point is poor: 31 to 96% from the reference.
+
+**From there to a good point.**
+
+- *Alternating between the sides* (Audet et al. 2004) stops at 5 to 37% on the 12 `pq` and `tp` models where it moves, and does not move on `c0tp`, `c1tp` and the seven `stp` models.
+- *Steps with the products at their tangents, from the point with the side held*: 2 to 30% on nine `pq` and `tp` models of 15 models, and no move on `c1tp` and four of the five `stp`. Where a pool has no flow, no tangent shows what better proportions give.
+- *Falsified: even proportions as the start.* They break the limits on quality, all flows are 0, and nothing moves on 10 of 14.
+- **The same steps from the relaxation's point, with an L1 penalty on what the rows miss, and the proportions held after each step** (prototype, 5 to 8 s of linear programs): 11 of 24 models within 5% and 15 within 10%, `sppa0tp` at the reference and `sppa0pq` at 0.2% in under 1 s. The first penalty is the largest cost: of 1, 10 and 100 times that, 1 was best on 10 of 13 after 1 s. The linear rows alone as the start are worse on 12 of 15. Weak: `c0tp`, `c0stp`, `c1stp`, `c3stp`, `b0stp`, `b2stp`, 36 to 83%.
+
+**What the version in Rust showed** (30 s limit, a tenth of it for this, before the tree).
+
+- In the form of `slp.rs`, a column and a row for each term, one linear program took 0.03 to 2 s and up to 15,000 pivots, and the time was gone after a few. With the tangents put into the rows, an equation as one row, and `lp_presolve::solve_presolved`, it took 0.005 to 0.05 s with a side held and 0.02 to 0.4 s for a step.
+- With that, 21 of 27 models had a point that the model accepts, the first within 2 s of the start of the search. Final values were read on seven only: 0.2% (`a0pq`), 2.2 (`a9tp`), 3.4 (`a0stp`), 7.9 (`b0tp`), 9.1 (`a9stp`), 69.8 (`b2stp`) and 78.3 (`c0pq`).
+- No point on `b5stp`, `b5tp`, `c1tp` and the three `c3`, where the time ends in or right after the relaxation, nor on `tanks4`, whose products are not all of this kind.
+
+**What is left to do.**
+
+1. The search gave up its best value when a later step had no answer (a `?` in its loop), so 14 of the 21 were reported as without a point. Return the best one there.
+2. More time where the relaxation is large, or the rows alone first for some point.
+3. Where a component of the products has a ring of three, there are no two sides, and the search must decline.
+4. Tests, the replay of section 295 (models it does not reach must not change), and the panel of 85 models there against `main`. Kill criterion: no more points on `pooling_spp*` at 30 s than `main`, or a point lost elsewhere.
+
+*Commands.* `discopt-solver <model>.nl time_limit=60 threads=1`; SCIP through `pyscipopt` 6.4.0 with `limits/gap=1e-4`. Prototypes and logs stay in the scratchpad.
