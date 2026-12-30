@@ -323,15 +323,22 @@ def test_no_certificate_where_the_rows_cannot_be_judged_together(monkeypatch, wi
         m.subject_to(z <= t)
     m.minimize(x + y)
     # Since #2968 solver="bb" is the Python tree, and a 10 s wall clock decided whether it had
-    # a point: on a loaded runner the logic arm stopped at 29-31 nodes with none. Measured
-    # 2026-12-30 at load 18-39: the logic arm, deterministic, ends on its own at 3 nodes with a
-    # point (7.0-10.9 s, 8 of 8 reps, either way of missing the check); unseeded at 10 s it
-    # ran 103 nodes into the limit. The arm without logic ends on its own at 3 nodes (9.0-9.5
-    # s, 4 of 4), which the old 10 s limit barely covered; deterministic, that arm's point is
-    # refused by #1561 before the pole check runs, so it stays unseeded. The time limit is a
-    # backstop; max_nodes is the work budget.
-    budget = {"max_nodes": 50, "deterministic": True} if logic else {}
-    r = m.solve(time_limit=120, solver="bb", **budget)
+    # a point: on a loaded CI runner the logic arm stopped at 29-31 nodes with none. Its time
+    # went to local solves of this infeasible model near its pole: three of 15 ran to POUNCE's
+    # 3,000-iteration default (1.7-2.0 s each), and the node NLP's alternative starts. A work
+    # budget instead: a 300-iteration cap on each local solve, a node budget, and a
+    # deterministic search. Measured 2026-12-30 (load 8): every arm ends on its own at 3
+    # nodes with a point, uncertified, the check unavailable; logic 3.0-3.3 s, without 0.9-1.1
+    # s, 3 of 3 reps each way of missing the check. Unbudgeted it took 9-12.6 s (load 18-39).
+    # The time limit is a backstop.
+    r = m.solve(
+        time_limit=120,
+        solver="bb",
+        max_nodes=50,
+        deterministic=True,
+        pounce_options={"max_iter": 300},
+    )
+    assert r.algorithm_route.startswith("spatial-bb"), r.algorithm_route
     assert r.x is not None, "no point: this says nothing about its certificate"
     assert r.status != "optimal" and not r.gap_certified
     assert r.solver_stats["certificate/pole_check_unavailable"] == 1.0

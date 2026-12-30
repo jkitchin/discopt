@@ -8,7 +8,15 @@ its parent's bound. Under fixed-row permutations the cascade stalled nous1 at th
 time limit with ~1,400 undecided nodes, with ``DISCOPT_DUAL_PROOF_PROPAGATION`` on
 or off: the macOS/arm64 stall #2202 reported. The captured LPs themselves are pinned
 in Rust (``bnb::spatial_kernel::tests::
-inherited_basis_numerical_node_lp_is_decided_by_slack_retry_2202``).
+inherited_basis_numerical_node_lp_is_decided_by_slack_retry_2202``), but since #2212 the
+engine decides them itself and that test asserts the retry does NOT fire.
+
+The probe that makes the retry fire and decide a node LP is the Rust unit test
+``bnb::spatial_kernel::tests::an_undecided_node_lp_is_decided_by_the_slack_retry_2202``:
+a start that is not optimal, no pivots allowed and the dual routes declining leave the first
+solve undecided; the retry from the slack basis decides it optimal with a finite safe bound
+(2 solves, outcome ``Some(true)``). With the retry disabled in the source it fails with
+``(1, None)``, measured 2026-12-30.
 
 The solver-level test (``test_permuted_nous1_has_no_undecided_nodes``) captured the
 kernel's arguments from ``Model.solve``; #2968 removed that entry, and the Rust solver

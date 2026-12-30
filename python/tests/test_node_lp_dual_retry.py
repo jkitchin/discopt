@@ -36,7 +36,11 @@ retry off both certify ``optimal`` in 27 nodes at bound -7.53e-7 with 0 retries,
 without the four kernel pins above, and no Python route runs the native kernel any more.
 What the tests protected, a certified optimum with a sound bound on this model under the
 retry's setting, is asserted on that route; the cold re-solve itself is no longer
-exercised end to end (``spatial_kernel.rs``, ``node_lp_dual_retry_enabled``).
+exercised end to end (``spatial_kernel.rs``, ``node_lp_dual_retry_enabled``). The probe
+that fires it is the Rust unit test ``bnb::spatial_kernel::tests::
+weak_warm_dual_bound_is_recovered_by_the_cold_retry``: on this model's captured node LP
+(``testdata/power_nlp_tiny_box_warm_lp.json``) it asserts the warm bound's shortfall, that
+``retry_weak_dual_cold`` runs one cold solve, and that its bound is within 1e-9 of HiGHS's.
 """
 
 from __future__ import annotations
