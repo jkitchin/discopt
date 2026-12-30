@@ -10760,6 +10760,7 @@ git log v0.2.0..v0.2.1
 Going forward, every release will have a section above with curated entries.
 
 [Unreleased]: https://github.com/jkitchin/discopt/compare/v0.18.0...HEAD
+[0.19.0]: https://github.com/jkitchin/discopt/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/jkitchin/discopt/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/jkitchin/discopt/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jkitchin/discopt/compare/v0.15.0...v0.16.0
