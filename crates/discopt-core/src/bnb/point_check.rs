@@ -208,6 +208,8 @@ pub struct PointCheck<'m> {
     is_int: Vec<bool>,
     /// By [`PointCheck::switched`].
     switched: bool,
+    /// By [`PointCheck::on_the_way`].
+    on_the_way: bool,
     /// The rows that do not count in [`PointCheck::undecided`]. Empty for none.
     off: Vec<bool>,
     /// By [`PointCheck::completed`].
@@ -502,6 +504,7 @@ impl<'m> PointCheck<'m> {
             ub,
             is_int,
             switched: false,
+            on_the_way: false,
             off: Vec::new(),
             completion: None,
             order,
@@ -528,6 +531,14 @@ impl<'m> PointCheck<'m> {
     /// without.
     pub fn switched(mut self, on: bool) -> Self {
         self.switched = on;
+        self
+    }
+
+    /// [`Self::cleaned`] gives the last of the steps also where they still gain (#2999). That
+    /// is next to a row whose slope vanishes on its boundary, `x^2 <= 0`: Newton's steps halve
+    /// the distance and have no end, and the last is on the row to rounding.
+    pub fn on_the_way(mut self, on: bool) -> Self {
+        self.on_the_way = on;
         self
     }
 
@@ -1535,12 +1546,14 @@ impl<'m> PointCheck<'m> {
     ///
     /// There is none where the point it comes to is [open](Self::open_near_a_pole) near a pole.
     ///
-    /// There is none while the steps still gain. Next to a point where the slopes of its rows
-    /// vanish or depend on each other, a miss of 3e-8 can be worth 4e-4 of the objective. The
-    /// tree misses rows by that much too, and would never prove the value of the point moved.
+    /// There is none while the steps still gain, except by [`Self::on_the_way`]. Next to a
+    /// point where the slopes of its rows vanish or depend on each other, a miss of 3e-8 can be
+    /// worth 4e-4 of the objective. The tree misses rows by that much too, and may never prove
+    /// the value of the point moved.
     pub fn cleaned(&mut self, p: &CheckedPoint) -> Option<CheckedPoint> {
+        let any = self.on_the_way;
         let way = self.steps(p)?;
-        let x = way.x.filter(|_| way.ended)?;
+        let x = way.x.filter(|_| way.ended || any)?;
         self.judge_away_from_poles(&x)
     }
 
@@ -2096,6 +2109,10 @@ mod tests {
         let there = c.settled(&p).unwrap();
         assert!(there.point.x[0] < 1e-6 && there.point.x[0] > 0.0);
         assert!(there.off > there.point.x[0], "{there:?}");
+        // Unless asked for (#2999). It is never further from the row than the point was.
+        let near = c.on_the_way(true).cleaned(&p).unwrap();
+        assert!(near.x[0] > 0.0 && near.x[0] < 1e-6, "{near:?}");
+        assert!(near.excess < 1e-3 * p.excess, "{near:?}");
     }
 
     /// What is left of the way to the only point of `x^m + y^m <= 0` is never more than it says,

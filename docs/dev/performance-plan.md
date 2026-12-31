@@ -33719,3 +33719,23 @@ The rows of the polynomials change the nodes of 11 models that both prove, each 
 *Still open.* `alkylation`: see above. `parallel`: 0.18.0 proves it in 9.5 to 10 s, here it takes 11.1 s with a limit above that. `pooling_bental5stp`: the bound is the optimum from the first LP on, and a point needs a local solve of about 1,000 iterations, since the model has more rows than free variables. That is 2 to 3 s, the most a call may take, so the command proves it in 6 to 9 s and `Model.solve()` at 10 s does not (`deterministic=True` does, in 5 to 7 s). `ndcc12persp` takes 15 s in both versions. The 57 models with a point only in 0.18.0 at 10 s were not looked at again.
 
 **Tests that lost their search.** Five tests use a model for its long search or for its missing bound, and the search is short now or has a bound: `root_cuts_change_no_answer`, the one on edited spatial models, one on the debugger, and two of `test_1278_cut_callback.py`. No answer was wrong in any. They have harder models or more cases now, and every count that they ask for is as high as it was or higher.
+
+## 301. A second search from the point on its rows (2026-12-30, #2999)
+
+`min (x - 2)^2 + (y - 2)^2` with `complementarity(x^2, y)` ended as `feasible` at the default gap. The first point misses `x^2 <= 0` by 8e-9 and is worth 3.99964. Its cutoff takes the points on the row out of the box, the optimum of 4 with them, and the search closes at 3.99928. `Model.solve()` then moves the point onto the row, where it is worth 4, and withdraws the certificate.
+
+**Now** `solve` of the solver crate moves the point of an `optimal` answer itself. Where the bound does not close the gap on it there, a second search starts from the moved point and counts each of its points where the move brings it (`SolveOptions::on_the_way`). If it proves its value, that is the answer, and otherwise the first one stands. It has 100 nodes and twice those of the first search (`AGAIN_NODES`); of 47 that closed the gap none took more than 14 and twice. No switch: the first search is untouched, so a model whose proof held has the same nodes, value and bound.
+
+*Falsified: moving every point during the search.* This was the first design. At the default gap it lost the proof of 6 of 120 models of the class below. Leaving moves that cost under 1% of the gap out of it repaired those, and none of 240 was lost, but at a gap of 2e-5 it still lost 9 of 300 and at 1e-6 26. `prod_sq_quad_2` is one whose proof holds on main for the moved point too. The tree keeps its rows to a tolerance, so its bound can stay short of the value on the row, and a node whose point is moved is not closed by that point.
+
+*Panel*: 300 random models with a row whose slope vanishes on its boundary (squares, fourth powers, sines, pairs, big-M), the command, 1.5 s, one thread, `deterministic=1`, main (`43977c642`) and the branch in turns:
+
+| gap | second searches | proved | status lost | other models with another answer |
+|---|---|---|---|---|
+| 1e-4 | 12 | 11 | 0 | 0 |
+| 2e-5 | 28 | 18 | 0 | 0 |
+| 1e-6 | 63 | 18 | 0 | 0 |
+
+Models that end at the time limit in both (20 to 23) are not in the last column. Through `Model.solve()` at the default gap 11 go from `feasible` to `optimal`, and the 254 proved by both have equal values, bounds and nodes. The 11 bounds were compared with optima computed by scipy on the equalities that the squares stand for, and none is above. On the 163 `.nl` files of the repository, 4 s, no second search starts, 133 are proved by both, and all their answers are equal.
+
+*Still open.* At a gap of 1e-6 the model of the issue has no proof, as in 0.18.0.

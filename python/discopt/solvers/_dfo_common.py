@@ -119,6 +119,27 @@ def build_oracle(model: Model, *, log_prefix: str) -> tuple[Oracle, int, np.ndar
     return evaluate, n_vars, integer_mask
 
 
+def local_nlp_options(model: Model) -> Optional[dict]:
+    """NLP options for a local solve inside a sampling search, ``None`` for the defaults.
+
+    A ``dm.external`` block need not come with a Hessian, and ``solver="direct"`` is what
+    the refusal of such a block recommends. An NLP with exact second derivatives asked the
+    block for them at every iterate all the same: POUNCE logged an ``ERROR`` each time and
+    ended nowhere (#3000). The block does have a Jacobian, so the Hessian is built from
+    gradients instead.
+    """
+    from discopt.solver import _external_blocks_without_hessian
+
+    if _external_blocks_without_hessian(model):
+        return {"hessian_approximation": "limited-memory"}
+    return None
+
+
+def no_bound_stats(name: str) -> dict[str, str]:
+    """What ``Model.solve`` says about the missing bound of a sampling search (#3000)."""
+    return {"lb_invalid_reason": f"solver={name!r} is a sampling search, which proves no bound"}
+
+
 def glce_merit(
     f: np.ndarray,
     v: np.ndarray,

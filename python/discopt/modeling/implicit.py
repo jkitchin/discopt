@@ -277,6 +277,12 @@ def implicit_full_space(
     return v
 
 
+def is_implicit_solve(fn) -> bool:
+    """Whether *fn*, the callable of a ``CustomCall``, is the inner solve of a block that
+    :func:`implicit` or :func:`implicit_reduced` built, for messages that name the block."""
+    return bool(getattr(fn, "_discopt_implicit", False))
+
+
 def implicit(
     residual: Callable,
     u_inputs: Sequence,
@@ -361,6 +367,7 @@ def implicit(
             u = jnp.zeros(0)
         return phi(u)
 
+    solve_fn._discopt_implicit = True  # type: ignore[attr-defined]
     node: Expression = custom(solve_fn, name=name)(*u_inputs)
     return node
 
@@ -466,5 +473,6 @@ def implicit_reduced(
 
     # Read by the reduced-space relaxation (`mccormick_subgradient._to_mcbox`).
     solve_fn._discopt_implicit_block = block  # type: ignore[attr-defined]
+    solve_fn._discopt_implicit = True  # type: ignore[attr-defined]
     node: Expression = custom(solve_fn, name=name)(*u_flat)
     return node

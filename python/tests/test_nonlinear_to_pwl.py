@@ -498,3 +498,72 @@ def test_array_build_solves_like_the_scalar_build():
     rb = dm.nonlinear_to_pwl(mb, mode="outer", segments=4).solve(time_limit=60)
     assert ra.status == rb.status == "optimal"
     assert ra.objective == pytest.approx(rb.objective, abs=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Scale of the taper rows (#3002)
+# ---------------------------------------------------------------------------
+
+
+def _smooth():
+    m = dm.Model("smooth")
+    x = m.continuous("x", lb=-2, ub=2)
+    y = m.continuous("y", lb=-1, ub=3)
+    m.minimize(x**4 - 3 * x**2 + x + dm.exp(0.5 * y) - y)
+    m.subject_to(x + y >= 0.5)
+    return m
+
+
+def _small():
+    """Terms of 1e-3, whose band is that much smaller again."""
+    m = dm.Model("small")
+    x = m.continuous("x", lb=0, ub=1)
+    y = m.continuous("y", lb=0, ub=4)
+    m.minimize(1e-3 * dm.sin(3 * x) + 1e-3 * (y - 1.7) ** 2)
+    m.subject_to(x + y >= 1)
+    return m
+
+
+def _wide():
+    m = dm.Model("wide")
+    x = m.continuous("x", lb=0, ub=100)
+    n = m.integer("n", lb=0, ub=60)
+    m.minimize((x - 37.3) ** 4 / 1e2 + dm.exp(0.1 * n) - 3 * n)
+    m.subject_to(x + n >= 50)
+    return m
+
+
+@pytest.mark.parametrize("build", [_smooth, _small, _wide], ids=lambda f: f.__name__[1:])
+def test_refined_rows_stay_below_the_scaling_warning(build, monkeypatch):
+    """A row held the band of its segment, or the rounding error of a sample, next to 1: a
+    ratio of 5.8e11 on ``_smooth``, 1.0e11 on ``_small`` and 1.1e15 on ``_wide``, with a
+    warning each round that the caller could do nothing about."""
+    import warnings
+
+    from discopt._rust import model_to_repr
+    from discopt.solver import _SCALING_WARN_THRESHOLD
+
+    solve = dm.Model.solve
+    ratios = []
+
+    def spy(self, *args, **kwargs):
+        if any(v.name.startswith("_n2p") for v in self._variables):
+            found = model_to_repr(self, getattr(self, "_builder", None)).scaling_diagnostics()
+            ratios.append(found["worst_row_dynamic_range"])
+        return solve(self, *args, **kwargs)
+
+    best = build().solve(time_limit=30)
+    assert best.status == "optimal"
+    monkeypatch.setattr(dm.Model, "solve", spy)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        r = dm.nonlinear_to_pwl(build()).solve(time_limit=60, gap_tolerance=1e-3)
+    assert ratios, "no transformed model was solved"
+    assert max(ratios) < _SCALING_WARN_THRESHOLD, ratios
+    assert not [w for w in caught if "Badly scaled" in str(w.message)]
+    # Still a relaxation, and still closed.
+    assert r.gap_certified
+    slack = 1e-6 * max(1.0, abs(best.objective))
+    assert r.bound <= best.objective + slack
+    assert r.objective >= best.bound - slack
+    assert r.objective == pytest.approx(best.objective, rel=1e-3, abs=1e-6)

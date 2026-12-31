@@ -13610,8 +13610,16 @@ class Model:
         # above: the pass leaves those alone, but its own quick look does not write rows as
         # cones and closed 59 bounds of ``ndcc12persp`` in 1 s of its 10.
         _setup_clock.checkpoint("the declared-box check")
+        # #3001: a model ``solve_model`` will refuse for an opaque function skips the phases
+        # below. Each failed on the function with a log line of its own, ahead of the refusal.
+        from discopt.solver import _opaque_function_names, _opaque_refusal_ahead
+
+        _refusal_ahead = (
+            _crate_res is None and solver in (None, "bb") and _opaque_refusal_ahead(self)
+        )
         if (
             _crate_res is None
+            and not _refusal_ahead
             and not _convex_already
             and _x0_flat is None
             and _warm_start_state is None
@@ -13640,6 +13648,7 @@ class Model:
         _fbbt_refuted = False
         if (
             _crate_res is None
+            and not _refusal_ahead
             and _x0_flat is None
             and _warm_start_state is None
             and solver in (None, "bb")
@@ -13662,6 +13671,7 @@ class Model:
             _crate_res is None
             and _early_seed is None
             and not _fbbt_refuted
+            and not _refusal_ahead
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
@@ -13754,6 +13764,7 @@ class Model:
         _pre_setup_ok = (
             _crate_res is None
             and not _fbbt_refuted
+            and not _refusal_ahead
             and _early_seed is None
             and _x0_flat is None
             and _warm_start_state is None
@@ -14665,6 +14676,24 @@ class Model:
                     self.name,
                     result.status,
                 )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
+            and (_opaque := _opaque_function_names(self))
+        ):
+            # #3000: the relaxation layer sees no expression in an opaque function, so the
+            # epigraph advice below cannot help it.
+            _logging.getLogger("discopt.solver").warning(
+                "No valid dual bound was produced for model %r (status=%s): it calls %s, "
+                "which discopt evaluates without a relaxation. The result cannot be "
+                "certified globally optimal. The function written in dm.* operations would "
+                "give the relaxation something to bound.",
+                self.name,
+                result.status,
+                ", ".join(_opaque),
+            )
         elif (
             isinstance(result, SolveResult)
             and result.bound is None

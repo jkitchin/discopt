@@ -118,6 +118,8 @@ from discopt.solvers._dfo_common import (
     build_oracle,
     glce_merit,
     glce_merit_scalar,
+    local_nlp_options,
+    no_bound_stats,
     reported_objective,
 )
 
@@ -138,6 +140,9 @@ _MIN_CENTER_VERTEX_DISTANCE = 3.0**-34
 #: behaviour to ~6 variables). Warn, never refuse — refusing a legal problem
 #: would overreach.
 _DIMENSION_WARN_THRESHOLD = 10
+
+#: ``SolveResult.algorithm_route`` of every solve here.
+_ROUTE = "direct: DIRECT sampling search, no bound"
 
 
 @dataclass
@@ -865,7 +870,7 @@ def _refine_locally(
         result = _solve_continuous(
             model,
             time_limit,
-            None,
+            local_nlp_options(model),
             _time.perf_counter(),
             nlp_solver,
             initial_point=np.asarray(start, dtype=np.float64),
@@ -1153,7 +1158,8 @@ def solve_direct(
             wall_time=wall,
             node_count=stats.rectangles,
             gap_certified=False,
-            solver_stats=stats.as_dict(),
+            solver_stats={**stats.as_dict(), **no_bound_stats("direct")},
+            algorithm_route=_ROUTE,
         )
 
     hit_deadline = time.perf_counter() >= deadline and stats.evals < max_evals
@@ -1171,7 +1177,8 @@ def solve_direct(
         wall_time=wall,
         node_count=stats.rectangles,
         gap_certified=False,
-        solver_stats=stats.as_dict(),
+        solver_stats={**stats.as_dict(), **no_bound_stats("direct")},
+        algorithm_route=_ROUTE,
     )
 
 

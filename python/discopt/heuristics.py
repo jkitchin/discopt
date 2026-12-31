@@ -578,6 +578,18 @@ def _block_box(model, lb: np.ndarray, ub: np.ndarray) -> tuple[np.ndarray, np.nd
     return block_hulls(lb, ub, np.array([v.size for v in model._variables], dtype=np.int64))
 
 
+def _opaque_functions_reason(model) -> Optional[str]:
+    """Why a heuristic over the Rust form of *model* declines, or ``None``.
+
+    The Rust expression graph has no node for a ``dm.custom`` / ``dm.external`` function, so
+    the conversion raises. That is a property of the model and not a failure: it used to be
+    logged as one on every solve of such a model (#3001)."""
+    from discopt.solver import _opaque_function_names
+
+    names = _opaque_function_names(model)
+    return f"{names[0]} is opaque: it has no Rust form" if names else None
+
+
 def nl_dive(
     model,
     *,
@@ -607,6 +619,8 @@ def nl_dive(
     are unused.
     """
     run = _Run(model, "nl_dive", start, time_limit, deterministic, options, need_start=False)
+    if (why := _opaque_functions_reason(model)) is not None:
+        return run.declined(why)
     from discopt._relax.primal_heuristics import _is_nlp_feasible
     from discopt._repr_cache import readonly_model_repr
 
@@ -1017,6 +1031,8 @@ def lp_dive(
             **options,
         )
     run = _Run(model, "lp_dive", start, time_limit, deterministic, options, need_start=False)
+    if (why := _opaque_functions_reason(model)) is not None:
+        return run.declined(why)
     from discopt import _lp_dive
     from discopt._optional_highs import highs_available
     from discopt._relax.primal_heuristics import _is_nlp_feasible
@@ -1879,6 +1895,8 @@ def locks(
     if run.options:
         run.close()
         raise TypeError(f"locks: unknown options {sorted(run.options)}")
+    if (why := _opaque_functions_reason(model)) is not None:
+        return run.declined(why)
     st: dict = {}
     try:
         out = lh.locks(
