@@ -33767,3 +33767,46 @@ A lot-sizing model (300 columns, 60 binary, 165 rows) whose first right side is 
 *Falsified: the stop as a proof (review of #3023).* The first version tested the ray over what the search had left of its box, and called the model infeasible when the search over the wider rows stopped too. An incumbent takes points off that box that are no better, and the engine's incumbent may be one that the check refuses (a row of integers only, missed by 2^-20). So a model with a point was called infeasible. The box as it was before does not repair it alone: cuts may be separated over the smaller box, and a restart has it, and them, for its model. Hence the proof outside of the engine. On 4,000 variants of the reviewer's model (one equality row over 12 binaries), with the optimum by enumeration, the first version was wrong on 219. Now 8,000 have the right optimum. 6,000 random models with a planted point have no wrong verdict, value or bound either, but the stop is rare among them. A plain LP does not give the ray: it ends as `Numerical` where the rows are empty by about their tolerances.
 
 *Still open*, all the same before and after. 3 of the 800 have no proof. In one, a row of integers only is missed by 1e-7: the engine takes the point, and the check, which allows such a row nothing, does not. In another the LP has points at 1e10 that the rounding of its rows lets in. The third, moved off by 1e-4, ends `unresolved` with a point that the check takes and no bound. And on one model moved off by 1e-6 the answer is 904.12 at the root, where HiGHS has 1031.90: each is a point within the tolerances of its solver, and which of them counts is a matter of 1e-6.
+
+## 306. Dropping the nonlinear rows that the root box implies: measured, not built (2026-12-31)
+
+**Status: falsified as a general step. Nothing of it is in the code.** `presolve/shrink.rs` drops a *linear* row that the stored box implies (`drop_implied_rows`) and leaves nonlinear ones in place. The question was whether nonlinear ones should go too.
+
+**Hypothesis.** A nonlinear row that every point of the root box satisfies cuts off nothing, and still costs columns, rows and envelopes in each node's relaxation. Without it the search is as strong and cheaper. Kill criterion, set before the run: stop if neither nodes nor time improve over the models that have such rows.
+
+**How many there are.** A count over the 1,610 `.nl` files of MINLPLib, of which 1,291 have nonlinear rows. The kinds overlap; 209 models have a duplicate, an implied row after propagation, or an exact combination.
+
+- *Duplicate or scaled copy of another row*: 13 models, 16,837 rows, nearly all in seven `ringpack` models and `kissing2`.
+- *Implied by the declared bounds*: 47 models, 1,859 rows.
+- *Implied by the box after FBBT*: 176 models, 52,770 rows; at least a tenth of the nonlinear rows in 103 of them. This is the kind that was tested.
+- *Exact combination of other equalities*: 3 models, 4,542 rows; with products of a variable and a linear equality as well, 52 models, 9,108 rows, mostly `crudeoil` and `wastewater`.
+- *The pooling `stp` models have none of these.* Their equalities are dependent only in the rank of the Jacobian, and that does not prove that a row can go.
+
+Not covered: one row each of `hadamard_9` and `pedigree_sim2000` was too large to expand, and the products reached their size limit on four `torsion` models.
+
+**What was tried.** On `776b13478`, in `search_spatial`, just before `build_spatial_spec`: evaluate each nonlinear row over the root box by interval arithmetic, and leave it out of the model that the search relaxes if its enclosure is inside its right side to 1e-7. The search never leaves that box, so nothing is lost, and points are still checked against the whole model. One binary ran both arms, chosen by a variable of the experiment. The 176 models, 60 s, one thread, 3 at a time, the arms next to each other and their order alternated.
+
+117 of the 176 still had such a row when the search began. In the others the presolve had already removed them (`crudeoil_lee4_05`: 612 of 760 in the file, 0 at the search), and the two arms are one program.
+
+**One run each, 117 models.** Optimal: 38 with the rows, 36 without. No crash, and no optimum off its reference in either arm. Of the 36 that both proved:
+
+- `gastrans582*` (16): 5.2 times the nodes and 1.19 times the time without the rows (geometric means). None took fewer nodes, 14 took more.
+- the others (20): 1.10 times the nodes and 0.98 times the time. 4 took fewer nodes, 12 the same, 4 more.
+
+**Three runs each, 39 models**: those that both arms proved and that took over 0.5 s, the two that were lost, and the open ones whose bound had moved most. Load 3.7 to 10.5.
+
+- `gastrans582*` (16 proved in both arms): 5.5 times the nodes, and 281 s becomes 373 s in total. Beyond two standard deviations, 4 are faster and 9 slower.
+- the others (12 proved in both arms): 1.32 times the nodes, and 102 s becomes 111 s. 5 are faster and 4 slower.
+- *Proofs lost in all three runs*: `gastrans135` (256 nodes, 18 s) and `gastrans582_warm31_95` (16 nodes, 27 s) reach the limit.
+- *Worse in all three*: `nvs05` 711 to 5,157 nodes; the bound of `carton7` 173 to 178 becomes 113 to 153, of `powerflow0030r` 530.9 becomes 489.9, and of `kan_peaks_h1_n5` -31.4 becomes -32.0.
+- *Better in all three*: `feedtray2` 1.7 to 0.7 s; the bounds of `powerflow0014r` 7900.8 to 8045.1, `transswitch0009r` 3656 to 3782, `ghg_3veh` 3.20 to 3.39, `carton9` 101.7 to at least 113.3, and `orth_d3m6` 0.009 to 0.033. None of these five was proved.
+
+**A single run misled.** From the first pass alone `carton7` was reported as clearly better without the rows. It is worse in all three repeats. `gams05` was reported as better too, and is only in some of its repeats (367 or 540, where it has 367 with the rows). Both statements are withdrawn.
+
+**Why it probably fails.** A row that is redundant for the *model* need not be for its *relaxation*: its envelopes tie the same products and lifted columns that other rows use, and they get tighter as the box is split. That fits the node counts, but it was not tested on its own.
+
+**Conclusion: keep the rows.** The test "implied by the box" does not tell the rows that help the relaxation from those that do not, and the gains are on single models. The linear case in `shrink.rs` is another matter and stays: a linear row that the box implies is implied for the linear relaxation also.
+
+**What would reopen it.** A test on the relaxation in place of the box, such as a row whose removal leaves the root bound and the lifted columns of other rows as they are, stated before the run and measured with repeats on these 39 models. The bounds of `powerflow0014r` and `transswitch0009r` are where to look first. The other kinds in the count were not tried: copies are safe to drop and sit in one family, and combinations of equalities need a proof for each row.
+
+*Commands.* `DISCOPT_MILP_THREADS=1 discopt-solver -q <model>.nl time_limit=60`, with the experiment's `DISCOPT_DROP_IMPLIED_NL=0|1`. The patch, the count and the logs stay in the scratchpad.
