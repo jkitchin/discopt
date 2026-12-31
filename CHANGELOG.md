@@ -51,6 +51,11 @@ The release procedure that produces these entries is documented in
   nothing said which node it became: `NodeLineage.birth(k)`, its parent and side, is the same for both. A split can be at a column
   that stands for a term of the model: `ctx.column_names` names every column, and the `batch` and `created` fields of the JSON
   protocol have the text of the split in `branch`.
+- **The statistics of a solve count what the Rust solver did (#3012).** `mip_count`, `subnlp_calls` and `pounce_time` read 0 on
+  the default routes although MILPs and NLPs were solved; they now have the counts and the time of the Rust solver, with
+  `rust/nlp_solves`, `rust/nlp_iterations` and, for a MILP, `lp/iters` and `lp/driver_nodes` in `solver_stats`. What it does not
+  count is `None` or has no key: `subnlp_feasible`, and the pivots of a nonconvex search. `rust_time` of `solver="rust"` was 0 as
+  well. `solver="mip-nlp"` names its route in `algorithm_route`, and the documentation of `root_bound` says what it is on each route.
 
 ## [0.19.0] - 2026-12-30
 

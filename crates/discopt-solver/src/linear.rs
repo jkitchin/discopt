@@ -1318,6 +1318,7 @@ impl Milp {
             run.hooks.points,
             run.hooks.cuts,
         )
+        .tallied(&options)
     }
 }
 

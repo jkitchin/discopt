@@ -16238,6 +16238,16 @@ def _declare_route(name: str) -> None:
     _ROUTE_NAME.append(name)
 
 
+def _mip_nlp_route(method: str, result: SolveResult) -> str:
+    """``algorithm_route`` of ``solver="mip-nlp"``: the method, and its master where one tree
+    is the whole search and its engine is known."""
+    trace = result.mip_nlp_trace or {}
+    master = trace.get("milp_backend")
+    ran = trace.get("selected_strategy") or method
+    route = f"mip-nlp/{ran}: decomposition into MILP masters and NLPs"
+    return route if master is None else f"{route} (master={master})"
+
+
 def _stamp_layer_timing(fn: _F) -> _F:
     """Stamp the layer profile onto whatever ``SolveResult`` the solve produced.
 
@@ -18696,11 +18706,15 @@ def solve_model(
                 stacklevel=2,
             )
         _route_elapsed = time.perf_counter() - _route_t0
-        # #1059: record WHY this algorithm ran. Only set on the auto-route, so an
-        # explicit solver="mip-nlp" leaves the field None (the caller already
-        # knows what they asked for) and the field reads as "the router chose
-        # this" wherever it is populated.
-        if _auto_route_reason is not None and _mip_nlp_result is not None:
+        # #1059: record WHY this algorithm ran.
+        if _mip_nlp_result is None:
+            pass  # the auto-route raised
+        elif _auto_route_reason is None:
+            # #3012: a solve that was asked for by name says what ran, as those of the other
+            # ``solver=`` names do.
+            if _mip_nlp_result.algorithm_route is None:
+                _mip_nlp_result.algorithm_route = _mip_nlp_route(mip_nlp_method, _mip_nlp_result)
+        else:
             # #2301: where the method resolved the request to a concrete master
             # (``lp_nlp_bb`` maps ``"auto"`` to ``"simplex"``) and traced it, that
             # is the engine that ran; name it.
@@ -40636,14 +40650,16 @@ def _solve_rust(
     bridge = _debug_bridge(debug, work, options)
     repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
     before = time.perf_counter() - t_start
-    with _debug_silenced(), _refusing_after_a_callback():
+    did: dict[str, Any] = {}
+    with _crate_running(did), _debug_silenced(), _refusing_after_a_callback():
         raw = solve_model(repr_, **options)
     if bridge is not None:
         bridge.absorb(raw["debug"])
         t_start += raw["debug"]["held"]
     if cut_callback is not None:
         _refuse_excluding_cut(raw["cuts"])
-    result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    wall = time.perf_counter() - t_start
+    result = _rust_result(model, raw, did, wall_time=wall, start=start)
     _crate_root(model, raw, result, before)
     if cut_callback is not None:
         _report_cuts(result, raw["cuts"])
@@ -41434,10 +41450,11 @@ def _ask_crate(
         options["on_cut"] = on_cut(work)
     bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
+    did: dict[str, Any] = {}
     try:
         # The crate has its own deadline and can end holding a point or a bound, so the
         # set-up's clock (#2921) must not interrupt the Python it calls back.
-        with _setup_clock.setup_clock(None), _timing.charge("rust"):
+        with _setup_clock.setup_clock(None), _crate_running(did):
             with _debug_silenced():  # a heuristic that it calls back is not the solve
                 raw = getattr(_rust, kind.entry)(repr_, **options)
     except ValueError as exc:  # how the crate refuses a model
@@ -41464,7 +41481,8 @@ def _ask_crate(
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
         with _setup_clock.setup_clock(None):
-            result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
+            wall = time.perf_counter() - t0
+            result = _rust_result(model, raw, did, wall_time=wall, start=start)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
@@ -41997,14 +42015,34 @@ def _linear_duals_at(model: Model, x_flat: np.ndarray, time_left: float) -> tupl
     )
 
 
+@contextlib.contextmanager
+def _crate_running(did: dict[str, Any]) -> Iterator[None]:
+    """Charge the crate's call in this block to native code, and its time in POUNCE to that
+    bucket. ``did`` gets the counts of all its searches (``work_of_last_solve_py``), however the
+    call ends (#3012)."""
+    from discopt import _rust
+
+    began = time.perf_counter()
+    with _timing.charge("rust"):
+        try:
+            yield
+        finally:
+            did.update(_rust.work_of_last_solve_py())
+            # Runs on several threads at once add up; the bucket is of this thread's wall.
+            spent = min(did["nlp_time_s"], time.perf_counter() - began)
+            _timing.absorb({"pounce": spent})
+
+
 def _rust_result(
     model: Model,
     raw: Mapping[str, Any],
+    did: Optional[Mapping[str, Any]] = None,
     *,
     wall_time: float,
     start: Optional[np.ndarray] = None,
 ) -> SolveResult:
-    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``.
+    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``, and
+    the counts of what it ``did`` (:func:`_crate_running`), where they were taken.
 
     Its word for the ending is in ``termination``. A status is claimed here only when what
     it needs is there: ``optimal`` and ``unbounded`` a point that passes ``verify_point`` on
@@ -42029,6 +42067,20 @@ def _rust_result(
         "rust/local_calls": raw["local_calls"],
         "rust/rejected_points": raw["rejected_points"],
     }
+    did = did or {}
+    if did:
+        stats["rust/nlp_solves"] = did["nlps"]
+        stats["rust/nlp_iterations"] = did["nlp_iterations"]
+    # A linear model's have the names of the same engine's other route
+    # (``milp_backend="native"``). Else they are those of the MILP engine only: the crate does
+    # not count the pivots of a spatial tree.
+    linear = raw["method"] == "linear"
+    if did and (linear or did["mips"]):
+        iters, nodes = "milp_driver/iters", "milp_driver/nodes"
+        if linear:
+            iters, nodes = "lp/iters", "lp/driver_nodes"
+        stats[iters] = float(did["lp_iterations"])
+        stats[nodes] = float(did["mip_nodes"])
     if raw.get("refuted"):
         # Unless the point only passes by a tolerance, a defect of that method.
         stats["certificate/infeasibility_refuted"] = 1.0
@@ -42052,6 +42104,10 @@ def _rust_result(
     common: dict[str, Any] = dict(
         wall_time=wall_time,
         node_count=int(raw["nodes"]),
+        mip_count=int(did.get("mips", 0)),
+        subnlp_calls=int(raw["local_calls"]),
+        subnlp_feasible=None,  # the crate counts the better points, not the feasible ones
+        subnlp_incumbent_updates=int(raw.get("local_improvements", 0)),
         algorithm_route=f"rust: discopt-solver, {raw['method']}",
         termination=status,
         solver_stats=stats,

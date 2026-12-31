@@ -373,6 +373,7 @@ impl Master<'_, '_> {
         let (l, u) = self.box_of(n);
         debug_assert!(l.iter().chain(&u).all(|v| v.abs() <= INF));
         solve_milp_hooked(matrix, m, n, &cost, &l, &u, &b, c.offset, &options, None)
+            .tallied(&options)
     }
 
     /// Solve the NLP with the integers of `x` and keep its tangents. Whether one is new.
