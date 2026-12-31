@@ -10199,37 +10199,6 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
 
 
-def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
-    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
-
-    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
-    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
-    which honours them. That is the right call, but nothing said it: the route
-    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
-    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
-    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
-    ``optimal`` and certified in 1.6 s on the convex route without the options. A
-    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
-    not have been routed anyway, and for the other options in the list, which
-    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
-    the caller's choice of route.
-    """
-    if "ipopt_options" not in caller_set:
-        return
-    if _convex_minlp_auto_route(model)[0] is None:
-        return
-    import warnings
-
-    warnings.warn(
-        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
-        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
-        "solved by NLP branch-and-bound, which honours them but may not certify the "
-        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
-        "route, or pass solver='mip-nlp' to use it with the options ignored.",
-        stacklevel=3,
-    )
-
-
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
     """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
 
@@ -16063,8 +16032,9 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
 )
 
 
-#: Those of :data:`_GENERIC_PASSTHROUGH_KWARGS` that the default route acts on.
-_DEFAULT_ROUTE_KWARGS: frozenset[str] = frozenset({"obbt_at_root"})
+#: Those of :data:`_GENERIC_PASSTHROUGH_KWARGS` that the default route acts on, with the
+#: value that is the same as leaving them out.
+_DEFAULT_ROUTE_KWARGS: Mapping[str, Any] = {"obbt_at_root": True}
 
 
 def _withhold_local_optimality_certificate(result: SolveResult) -> SolveResult:
@@ -16266,6 +16236,16 @@ _ROUTE_NAME: list[str] = []
 def _declare_route(name: str) -> None:
     """Name the engine the current ``solve_model`` call is about to hand over to."""
     _ROUTE_NAME.append(name)
+
+
+def _mip_nlp_route(method: str, result: SolveResult) -> str:
+    """``algorithm_route`` of ``solver="mip-nlp"``: the method, and its master where one tree
+    is the whole search and its engine is known."""
+    trace = result.mip_nlp_trace or {}
+    master = trace.get("milp_backend")
+    ran = trace.get("selected_strategy") or method
+    route = f"mip-nlp/{ran}: decomposition into MILP masters and NLPs"
+    return route if master is None else f"{route} (master={master})"
 
 
 def _stamp_layer_timing(fn: _F) -> _F:
@@ -18456,7 +18436,6 @@ def solve_model(
                 + ", ".join(_caller_set)
                 + ")"
             )
-            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
         else:
             _spent = _budget_spent_result("the convex-MINLP auto-route")
             if _spent is not None:
@@ -18727,11 +18706,15 @@ def solve_model(
                 stacklevel=2,
             )
         _route_elapsed = time.perf_counter() - _route_t0
-        # #1059: record WHY this algorithm ran. Only set on the auto-route, so an
-        # explicit solver="mip-nlp" leaves the field None (the caller already
-        # knows what they asked for) and the field reads as "the router chose
-        # this" wherever it is populated.
-        if _auto_route_reason is not None and _mip_nlp_result is not None:
+        # #1059: record WHY this algorithm ran.
+        if _mip_nlp_result is None:
+            pass  # the auto-route raised
+        elif _auto_route_reason is None:
+            # #3012: a solve that was asked for by name says what ran, as those of the other
+            # ``solver=`` names do.
+            if _mip_nlp_result.algorithm_route is None:
+                _mip_nlp_result.algorithm_route = _mip_nlp_route(mip_nlp_method, _mip_nlp_result)
+        else:
             # #2301: where the method resolved the request to a concrete master
             # (``lp_nlp_bb`` maps ``"auto"`` to ``"simplex"``) and traced it, that
             # is the engine that ran; name it.
@@ -19233,7 +19216,8 @@ def solve_model(
             sorted(
                 name
                 for name, value in kwargs.items()
-                if name in _GENERIC_PASSTHROUGH_KWARGS - _DEFAULT_ROUTE_KWARGS
+                if name in _GENERIC_PASSTHROUGH_KWARGS
+                and name not in _DEFAULT_ROUTE_KWARGS
                 and value is not None
                 and value is not False
                 and not (isinstance(value, str) and value == "auto")
@@ -21972,7 +21956,7 @@ def solve_model(
         )
     _obbt_known_convex = _root_convexity_known and _root_is_convex
     if (
-        bool(kwargs.get("obbt_at_root", True))
+        bool(kwargs.get("obbt_at_root", _DEFAULT_ROUTE_KWARGS["obbt_at_root"]))
         and model._objective is not None
         and not _obbt_known_convex
         # Skip once the budget is blown (#654): OBBT only shrinks the box, so
@@ -40666,14 +40650,16 @@ def _solve_rust(
     bridge = _debug_bridge(debug, work, options)
     repr_ = _rust.model_to_repr(work, getattr(work, "_builder", None))
     before = time.perf_counter() - t_start
-    with _debug_silenced(), _refusing_after_a_callback():
+    did: dict[str, Any] = {}
+    with _crate_running(did), _debug_silenced(), _refusing_after_a_callback():
         raw = solve_model(repr_, **options)
     if bridge is not None:
         bridge.absorb(raw["debug"])
         t_start += raw["debug"]["held"]
     if cut_callback is not None:
         _refuse_excluding_cut(raw["cuts"])
-    result = _rust_result(model, raw, wall_time=time.perf_counter() - t_start, start=start)
+    wall = time.perf_counter() - t_start
+    result = _rust_result(model, raw, did, wall_time=wall, start=start)
     _crate_root(model, raw, result, before)
     if cut_callback is not None:
         _report_cuts(result, raw["cuts"])
@@ -40802,15 +40788,18 @@ _CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
 _CRATE_TREES = frozenset({"linear", "convex", "logic", "spatial"})
 
 
-def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
-    """Why a call with ``options`` is not one for the crate, or ``None``.
+#: Options with which a caller names an engine, an algorithm or the form that a model's logic
+#: takes: the route is their choice, and no other option moved the solve to it.
+_NAMES_A_ROUTE = frozenset(
+    {"solver", "nlp_bb", "decomposition", "milp_backend", "gdp_method", "highs_options"}
+)
 
-    ``options`` holds what ``Model.solve`` or ``solve_model`` received, by name. One that
-    is not a parameter of ``solve_model`` belongs to another backend or to ``Model.solve``
-    itself; it counts as set unless it is ``None`` or ``False``. A call it declines runs
-    the Python routes that honour the option (the spatial branch and bound by default).
-    """
+
+def _options_not_of_the_crate(options: Mapping[str, Any]) -> list[str]:
+    """The names in ``options`` (as for :func:`_crate_declines`) that are set and that the
+    crate does not honour."""
     params = inspect.signature(solve_model).parameters
+    names = []
     for name, value in options.items():
         if name in _CRATE_HONOURS or value is None:
             continue
@@ -40818,15 +40807,105 @@ def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
             continue
         if name in ("node_callback", "incumbent_callback", "lazy_constraints", "cut_callback"):
             continue  # ``_solve_by_crate`` asks only the classes in ``_CRATE_TREES`` with them
-        default = params[name].default if name in params else False
+        if name in params:
+            default = params[name].default
+        else:
+            default = _DEFAULT_ROUTE_KWARGS.get(name, False)
+            if name in _GENERIC_PASSTHROUGH_KWARGS and isinstance(value, str) and value == "auto":
+                continue  # the default of another solver's option, written out
         if isinstance(value, dict) and not value:
             continue  # an empty dict asks for nothing (#2732)
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
+        names.append(name)
+    return names
+
+
+def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
+    """Why a call with ``options`` is not one for the crate, or ``None``.
+
+    ``options`` holds what ``Model.solve`` or ``solve_model`` received, by name. One that
+    is not a parameter of ``solve_model`` belongs to another backend or to ``Model.solve``
+    itself; it counts as set unless it is ``None`` or ``False``, or the default that
+    :data:`_DEFAULT_ROUTE_KWARGS` has for it (#3015). A call it declines runs the Python
+    routes that honour the option (the spatial branch and bound by default), and
+    :func:`_warn_off_the_crate` says so.
+    """
+    for name in _options_not_of_the_crate(options):
         return f"option {name}"
     if _solver_tuning_is_set():
         return "a tuning in scope"
     return None
+
+
+#: Options that a caller inside the package sets for its user, who did not write them.
+_OPTIONS_OF_OURS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_OPTIONS_OF_OURS", default=frozenset()
+)
+
+
+@contextlib.contextmanager
+def _options_of_ours(names: Iterable[str]) -> Iterator[None]:
+    """A scope whose solves say nothing of the options ``names``: the package set them."""
+    token = _OPTIONS_OF_OURS.set(frozenset(names))
+    try:
+        yield
+    finally:
+        _OPTIONS_OF_OURS.reset(token)
+
+
+def _options_off_the_crate(model: Model, options: Mapping[str, Any]) -> list[str]:
+    """The options of the caller for which ``model`` is not solved by the crate, by name.
+
+    Empty where they change nothing: where one of them names a route
+    (:data:`_NAMES_A_ROUTE`), where the crate has no class for the model or cannot represent
+    it, and in a solve that another solve makes. To be asked before the solve, which may
+    rewrite the model.
+    """
+    from discopt._repr_cache import readonly_model_repr
+
+    if _CRATE_ASKED.get() is not None:
+        return []
+    names = _options_not_of_the_crate(options)
+    if any(name in _NAMES_A_ROUTE for name in names):
+        return []
+    if _solver_tuning_is_set() or "tuning" in names:
+        asks = [ask for ask in _ambient_tuning_asks() if ask not in names]
+        names += asks or ([] if "tuning" in names else ["tuning"])
+    names = [name for name in names if name not in _OPTIONS_OF_OURS.get()]
+    if not names:
+        return []
+    classes = [which for which in _crate_class_of(model) if not _highs_engine_named(which)]
+    if not classes:
+        return []
+    if classes != ["logic"]:  # whose rows are written first
+        try:
+            readonly_model_repr(model)
+        except _NO_RUST_FORM as exc:
+            logger.debug("the Rust solver cannot represent the model: %s", exc)
+            return []
+    return names
+
+
+def _warn_off_the_crate(names: Sequence[str], route: Optional[str]) -> None:
+    """Say that the options ``names`` moved a solve from the crate to ``route`` (#3019).
+
+    The Python routes honour them and are sound, but they are other algorithms: the number
+    of nodes, the bounds, the time and what an open result holds differ, and only
+    ``algorithm_route`` showed it. The same was said of the engine before the crate (#1678).
+    """
+    if not names or (route is not None and route.startswith("rust-")):
+        return
+    import warnings
+
+    where = "on another route" if route is None else f"on the route {route!r}"
+    warnings.warn(
+        f"The Rust solver, which a plain solve() asks first, does not have the option(s) "
+        f"{', '.join(names)}, so this solve ran {where} instead. The number of nodes, the "
+        "bounds and the time can be very different from those of a solve without them.",
+        UserWarning,
+        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+    )
 
 
 def _highs_engine_named(which: str) -> bool:
@@ -41371,10 +41450,11 @@ def _ask_crate(
         options["on_cut"] = on_cut(work)
     bridge = _debug_bridge(debug, work, options)
     asked = time.perf_counter()
+    did: dict[str, Any] = {}
     try:
         # The crate has its own deadline and can end holding a point or a bound, so the
         # set-up's clock (#2921) must not interrupt the Python it calls back.
-        with _setup_clock.setup_clock(None), _timing.charge("rust"):
+        with _setup_clock.setup_clock(None), _crate_running(did):
             with _debug_silenced():  # a heuristic that it calls back is not the solve
                 raw = getattr(_rust, kind.entry)(repr_, **options)
     except ValueError as exc:  # how the crate refuses a model
@@ -41401,7 +41481,8 @@ def _ask_crate(
     try:
         # It often ends at the limit, and reading what it found must not be cut short.
         with _setup_clock.setup_clock(None):
-            result = _rust_result(model, raw, wall_time=time.perf_counter() - t0, start=start)
+            wall = time.perf_counter() - t0
+            result = _rust_result(model, raw, did, wall_time=wall, start=start)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
@@ -41934,14 +42015,34 @@ def _linear_duals_at(model: Model, x_flat: np.ndarray, time_left: float) -> tupl
     )
 
 
+@contextlib.contextmanager
+def _crate_running(did: dict[str, Any]) -> Iterator[None]:
+    """Charge the crate's call in this block to native code, and its time in POUNCE to that
+    bucket. ``did`` gets the counts of all its searches (``work_of_last_solve_py``), however the
+    call ends (#3012)."""
+    from discopt import _rust
+
+    began = time.perf_counter()
+    with _timing.charge("rust"):
+        try:
+            yield
+        finally:
+            did.update(_rust.work_of_last_solve_py())
+            # Runs on several threads at once add up; the bucket is of this thread's wall.
+            spent = min(did["nlp_time_s"], time.perf_counter() - began)
+            _timing.absorb({"pounce": spent})
+
+
 def _rust_result(
     model: Model,
     raw: Mapping[str, Any],
+    did: Optional[Mapping[str, Any]] = None,
     *,
     wall_time: float,
     start: Optional[np.ndarray] = None,
 ) -> SolveResult:
-    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``.
+    """The Rust solver's answer (``solve_model_py``'s dict) for the declared ``model``, and
+    the counts of what it ``did`` (:func:`_crate_running`), where they were taken.
 
     Its word for the ending is in ``termination``. A status is claimed here only when what
     it needs is there: ``optimal`` and ``unbounded`` a point that passes ``verify_point`` on
@@ -41966,6 +42067,20 @@ def _rust_result(
         "rust/local_calls": raw["local_calls"],
         "rust/rejected_points": raw["rejected_points"],
     }
+    did = did or {}
+    if did:
+        stats["rust/nlp_solves"] = did["nlps"]
+        stats["rust/nlp_iterations"] = did["nlp_iterations"]
+    # A linear model's have the names of the same engine's other route
+    # (``milp_backend="native"``). Else they are those of the MILP engine only: the crate does
+    # not count the pivots of a spatial tree.
+    linear = raw["method"] == "linear"
+    if did and (linear or did["mips"]):
+        iters, nodes = "milp_driver/iters", "milp_driver/nodes"
+        if linear:
+            iters, nodes = "lp/iters", "lp/driver_nodes"
+        stats[iters] = float(did["lp_iterations"])
+        stats[nodes] = float(did["mip_nodes"])
     if raw.get("refuted"):
         # Unless the point only passes by a tolerance, a defect of that method.
         stats["certificate/infeasibility_refuted"] = 1.0
@@ -41989,6 +42104,10 @@ def _rust_result(
     common: dict[str, Any] = dict(
         wall_time=wall_time,
         node_count=int(raw["nodes"]),
+        mip_count=int(did.get("mips", 0)),
+        subnlp_calls=int(raw["local_calls"]),
+        subnlp_feasible=None,  # the crate counts the better points, not the feasible ones
+        subnlp_incumbent_updates=int(raw.get("local_improvements", 0)),
         algorithm_route=f"rust: discopt-solver, {raw['method']}",
         termination=status,
         solver_stats=stats,

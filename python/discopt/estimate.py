@@ -581,7 +581,10 @@ def _solve_nlp(
         if start:
             effective_solver_options["initial_solution"] = start
     # solve() returns SolveResult (not streaming iterator) by default
-    result: dm.SolveResult = em.model.solve(**effective_solver_options)  # type: ignore[assignment]
+    from discopt.solver import _options_of_ours
+
+    with _options_of_ours(effective_solver_options.keys() - user_options.keys()):
+        result: dm.SolveResult = em.model.solve(**effective_solver_options)  # type: ignore[assignment]
     return result
 
 

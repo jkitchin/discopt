@@ -31,7 +31,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from .checkpoints import EVENTS, Checkpoint
-from .engine import Control
+from .engine import Control, _var_names
 from .steer import READ_ONLY, STEERING
 
 if TYPE_CHECKING:
@@ -152,9 +152,9 @@ class JsonFrontend:
             "waiting": True,  # for a command, as every event here
         }
         if ctx.batch_lineage is not None:
-            payload["batch"] = ctx.batch_lineage.to_dict()
+            payload["batch"] = ctx.batch_lineage.to_dict(_var_names(ctx))
         if ctx.created is not None:
-            payload["created"] = ctx.created.to_dict()
+            payload["created"] = ctx.created.to_dict(_var_names(ctx))
         return payload
 
     def _result_event(self, res, command: str, req_id: Any) -> dict:

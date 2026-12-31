@@ -78,7 +78,9 @@ def test_highs_milp_route_warns_that_strategy_is_unused(monkeypatch):
 def test_lp_route_warns_that_strategy_is_unused():
     result, ws = _strategy_warnings(lambda: _lp().solve(strategy="best_estimate"))
     assert result.objective == pytest.approx(-4.0)
-    assert len(ws) == 1 and "was not used" in str(ws[0].message)
+    assert len([w for w in ws if "was not used" in str(w.message)]) == 1
+    # #3019: it also moved the solve off the Rust solver, which the other warning says.
+    assert len(ws) == 2 and any("ran on the route" in str(w.message) for w in ws)
 
 
 @pytest.mark.parametrize("strategy", ["depth_first", "best_estimate"])

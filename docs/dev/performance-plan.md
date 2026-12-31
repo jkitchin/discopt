@@ -33833,3 +33833,64 @@ furthest apart were run again in 4 orders. `arki0003` is proved in 4 of 4 reduce
 | bound tighter where both are open | 36 | 21 |
 
 No bound is past the best known value (400 checks). The bound that lost most, of `crudeoil_lee4_08`, is the same in 3 of 4 orders; in the fourth the time was over before the first LP.
+
+## 303. The hull of a convex disjunct was searched as a nonconvex model (2026-12-31, #3014)
+
+`gdp_method="hull"` writes a nonlinear row `g(x) <= 0` of a disjunct as `s g(x / s) <= 0` with `s = (1 - 1e-8) z + 1e-8`. The issue says that the convexity proof has no rule for a perspective. It has one (`Rules::curv` with `s`), and the lowered model as it stands is proven convex. The proof failed one step later. Without its fixed columns the model goes through `exact_sums`, which looks at what the rounding of a factor is worth. In `log(1 + F/10)` that is 5.6e-18 for the 0.1, times the largest `F / s`: 100 / 1e-8 by the ranges of the two, so 5.6e-8. More than 1e-9 gets a column of its own within the function (`rounding 11`), and `s log(1 + F / (10 s) + r)` is not convex in `r` with `s`, for `s r` is a product.
+
+*Entry experiment.* The same models with factors that are floating-point numbers (`F/8`, `F/16`): the hull is proven convex, 9 nodes.
+
+**Now** the size of a quotient of lines in one column each is also read from the rows over the two (`Reader::quotient`). With `F <= 100 z` it is 100 at most, and the rounding is 6e-16. The quotient of two lines in `z` is monotone, so the ends of `z` decide. The arithmetic is exact, and a row counts with a tolerance of 1e-6. Without such a row nothing changes.
+
+| process network of 10 units | nodes | time |
+|---|---|---|
+| big-M, before and now | 9 | 0.3 s |
+| hull before | 443 | 8.6 s |
+| hull now | 5 | 1.3 s |
+
+*Neutral elsewhere.* The 185 `.nl` files of the repository, the command, 4 s, `deterministic=1`: where both builds end by themselves, status, value, bound and nodes are equal to the last digit. The 20 that differ ended at the limit in one or both; the two of them with a proof in one build only have the same nodes with 40 s.
+
+*Tests.* The size of 300 random quotients is compared with points that keep the rows. Eight look-alikes of a perspective (another shift, another scale, a column beside the ratio, the wrong side) are refused, and for each a pair of points shows that it is not convex.
+
+## 304. A better first point of a pooling model, where a local solve has one (2026-12-31, #3013)
+
+A bilinear pooling model often has a weak relaxation, and its root is closed by tightening the box with the value of a point. On the model of the issue the local solve from the middle of the box ends at the local optimum 400. With that value the root bound stays at 1,000, and with the 600 it is 600. The search by linear programs of section 297 (`LocalSearch::by_sides`) ran only where no local solve has a point, and that section leaves a panel for the other case. This is it.
+
+*Entry experiment.* What a better point can give at most: 120 random pooling models (2 to 5 sources, 1 to 3 pools, 2 to 4 products; `p`, `q` and `pq` form), by default and with the best known point as the start. 104 end at the root anyway. The start closes 8 of the other 16. Those took 2 to 46 nodes, and the hard ones are no faster. Then three ways to such a point in one build, on 303 models with 29 not closed at the root: `by_sides` leaves 16, three more local solves 21, ten more 16 at five times the time.
+
+**Now** `by_sides` also runs where the first local solve has a point, for as long as that one took and at least 50 ms. Its point is kept if it is better by 1e-4, relative or absolute below 1. `DISCOPT_SIDES_BESIDE_POINT=0` opts out. No bound comes from it, and every point is judged on the model.
+
+**The panel**, `discopt-solver`, `deterministic=1`, off and on in one build:
+
+| models | limit | proved, off and on | more than one node | nodes, geometric mean over these | fewer, more |
+|---|---|---|---|---|---|
+| 450 random, new seeds | 3,000 nodes | 431, 431 | 36 → 17 | 48.6 → 10.7 | 20, 1 |
+| 60 larger (5 to 9 sources, 2 to 5 pools, 4 to 9 products) | 1,500 nodes | 44, 44 | 10 → 6 | 20.9 → 11.7 | 5, 2 |
+| 185 `.nl` files of the repository | 400 nodes, 10 s | 140, 140 | 54 → 54 | 20.4 → 20.4 | 0, 0 |
+
+- The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
+- On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
+- The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there.
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well.
+- *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
+- *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
+
+## 305. A scheduling MILP that took more nodes than before: the order of the rows, not the engine (2026-12-31, #3018)
+
+The issue: a big-M scheduling MILP proved in 15,437 nodes by c7cf9a8d has no proof after 40,000 in 0.19.0, and with symmetry rows and M = 1e8 it takes 4,069 for 1,202. Its bound equals the optimum from the start, so all nodes look for a schedule.
+
+*Experiment, before a bisection.* c7cf9a8d has no `random_seed`, so the variables and rows of the `.nl` files are shuffled, and both versions get the same files. `nl_spatial`, 40,000 nodes, 200 or 300 s. A run at the limit counts with the nodes it had.
+
+| model | files | nodes, geometric mean, c7cf9a8d and now | ratio, with two standard errors | proved |
+|---|---|---|---|---|
+| tight M, makespan row | 9 orders | 16,717, 10,813 | 0.65 (0.36 to 1.16) | 7, 8 |
+| symmetry rows, M = 1e8 | 8 orders | 4,585, 4,464 | 0.97 (0.27 to 3.47) | 7, 7 |
+| 8 other batch mixes | 3 orders each | 9,671, 11,686 | 1.21 (0.83 to 1.75) | 17, 15 |
+| all | 41 | 9,428, 9,522 | 1.01 (0.71 to 1.43) | 31, 30 |
+
+- The order as written is the one of the nine on which the new version has no proof, and on the other eight it takes fewer nodes. Now 21 files take fewer and 19 more.
+- Within one version the order alone changes the nodes by up to 26 times (c7cf9a8d) and 41 times (now). The 3.4 of the issue is well within that.
+- The values are equal on the 27 files that both prove.
+
+**Nothing was changed, and nothing bisected**: there is no difference on average to look for. What is not excluded is one below 1.4 times, for which 41 files are too few. A change to the search of this class needs several orders of each model, or it measures the order.

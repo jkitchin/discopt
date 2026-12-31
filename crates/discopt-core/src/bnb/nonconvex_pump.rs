@@ -275,7 +275,8 @@ fn project(
     (options.cut_select, options.cmir_cuts) = (false, false);
     options.caller_rechecks_points = true;
     let matrix = SparseCols::from_csc(ptr, idx, val);
-    let found = solve_milp_hooked(matrix, m, n, &cost, &l, &u, &b, 0.0, &options, None);
+    let found =
+        solve_milp_hooked(matrix, m, n, &cost, &l, &u, &b, 0.0, &options, None).tallied(&options);
     if found.status == MilpStatus::Infeasible || !found.obj.is_finite() {
         return None;
     }

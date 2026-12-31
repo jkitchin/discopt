@@ -101,6 +101,8 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::solve_geometric_py, m)?)?;
     #[cfg(feature = "solver")]
+    m.add_function(wrap_pyfunction!(solver_bindings::work_of_last_solve_py, m)?)?;
+    #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(solver_bindings::plainly_nonconvex_py, m)?)?;
     #[cfg(feature = "solver")]
     m.add_function(wrap_pyfunction!(debug_bindings::replay_trace_py, m)?)?;
