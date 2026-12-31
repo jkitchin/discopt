@@ -16,7 +16,7 @@ use discopt_core::bnb::elementary::Elementary;
 use discopt_core::bnb::point_check::takes_several;
 use discopt_core::bnb::spatial_build::Func;
 use discopt_core::bnb::spatial_solve::{Effort, LocalSolver, Paused};
-use discopt_core::clock::Instant;
+use discopt_core::clock::{self, Instant};
 use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
     VarType,
@@ -198,7 +198,9 @@ pub(crate) fn check_options(options: &[(String, String)]) -> Result<(), OptionFa
     let case = NlVariation::default();
     match trial.run(&case, Duration::from_secs(1).into()) {
         Err(why) => Err(OptionFault::Value(why)),
-        Ok((status, _)) if refused(status) => Err(OptionFault::Value(format!("{status:?}"))),
+        Ok((status, _)) if refused(status) && !clock::raised() => {
+            Err(OptionFault::Value(format!("{status:?}")))
+        }
         Ok(_) => Ok(()),
     }
 }
@@ -388,8 +390,9 @@ impl LocalSolver for PounceLocal {
             (status, x) = run(&case);
         }
         assert!(
-            // An `InternalError` can come from the numbers of one case.
-            !refused(status) || status == ApplicationReturnStatus::InternalError,
+            // An `InternalError` can come from the numbers of one case, and a flag that is
+            // up already keeps POUNCE from starting.
+            !refused(status) || status == ApplicationReturnStatus::InternalError || clock::raised(),
             "POUNCE refused the problem it was given: {status:?}"
         );
         // Any other status is fine: the caller checks the last point itself.
@@ -1176,6 +1179,8 @@ impl PounceLocal {
             .nlp
             .variant(case)
             .expect("a case has one entry per variable and row");
+        // Asked at every iteration, on this thread. While it says no the solve is the same.
+        nlp.set_stop_check(clock::raised);
         if let Some(from) = &self.warm {
             let p = nlp.problem_mut();
             p.lambda0.clone_from(&from.rows);
