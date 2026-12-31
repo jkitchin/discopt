@@ -38,6 +38,8 @@ The release procedure that produces these entries is documented in
   whole numbers, and its own test of the gap has no allowance of 1e-9 beside what was asked for.
 - **`max_nodes` is a limit for the whole solve (#3017).** The Rust solver may search a model in more than one form, and each search
   had the full `max_nodes`: up to three times the nodes. They now share it.
+- **A debugger that writes to a buffer writes no colour codes in a notebook (#3011).** `ReplFrontend.color` decides, and
+  `CLICOLOR_FORCE`, which every notebook kernel sets, no longer overrides it. It also says no to `TERM=dumb`.
 
 ## [0.19.0] - 2026-12-30
 

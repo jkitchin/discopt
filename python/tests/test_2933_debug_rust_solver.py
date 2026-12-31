@@ -648,3 +648,33 @@ def test_what_a_frontend_needs_is_read_from_the_session():
         warnings.simplefilter("error")
         quiet = Mine(Program().frontend)
         assert _ncnlp().solve(debug=quiet).status == "optimal"
+
+
+class _Terminal(io.StringIO):
+    """A terminal, as far as ``ReplFrontend`` can see."""
+
+    def isatty(self):
+        return True
+
+
+@pytest.mark.parametrize("force", [None, "1"])
+@pytest.mark.parametrize(
+    "out, term, colors",
+    [(io.StringIO, "xterm", False), (_Terminal, "xterm", True), (_Terminal, "dumb", False)],
+)
+def test_the_frontend_decides_about_colors(monkeypatch, force, out, term, colors):
+    """#3011: ``CLICOLOR_FORCE``, which every notebook kernel sets, put escape codes into a buffer
+    whose ``ReplFrontend.color`` was ``False``."""
+    for name in ("NO_COLOR", "CLICOLOR_FORCE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", term)
+    if force is not None:
+        monkeypatch.setenv("CLICOLOR_FORCE", force)
+    screen = out()
+    frontend = ReplFrontend(script=["continue", "print incumbent", "detach"], out=screen)
+    assert frontend.color is colors
+    r = _ncnlp().solve(debug=debug.DebugSession(frontend))
+    assert r.algorithm_route.startswith("rust-")
+    said = screen.getvalue()
+    assert "print incumbent" in said
+    assert ("\x1b[" in said) is colors

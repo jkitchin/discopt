@@ -5,7 +5,7 @@
 //! `Model.solve`: a debugger is attached to a thread, only the main one is interrupted by
 //! Ctrl-C, and a notebook asks for input only there.
 
-use discopt_solver::debug::paint::Depth;
+use discopt_solver::debug::paint::{Choice, Depth};
 use discopt_solver::debug::{replay, Debug, Guide, Report, Screen, Stand, Talk};
 use numpy::PyArray1;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
@@ -64,6 +64,7 @@ impl Calls {
 pub(crate) struct Bridge {
     by: Arc<PyObject>,
     kind: String,
+    /// The frontend's own decision: it knows what it writes to (#3011).
     color: bool,
     on_error: bool,
     goes_on: bool,
@@ -115,7 +116,15 @@ impl Bridge {
         };
         let mut how = match self.kind.as_str() {
             "terminal" => Debug::at_the_terminal(),
-            "screen" => Debug::on(python(), Depth::of(Default::default(), self.color)),
+            "screen" => {
+                // Not a question to the environment any more: `CLICOLOR_FORCE`, which every
+                // notebook kernel sets, is about this process's own output.
+                let color = match self.color {
+                    true => Choice::Always,
+                    false => Choice::Never,
+                };
+                Debug::on(python(), Depth::of(color, true))
+            }
             "json" => Debug::over(python()),
             "guide" => Debug::by(python()),
             _ => Debug::quiet(),
