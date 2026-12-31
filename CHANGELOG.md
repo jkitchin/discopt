@@ -15,6 +15,8 @@ The release procedure that produces these entries is documented in
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.
+- **An AMPL external function in a `.nl` file is refused by name (#3031).** `from_nl` and the Pyomo plugin said
+  `unexpected expression line: 'f0 2'`. The message now says that external functions are not supported and which one is called.
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
   flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
   the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.

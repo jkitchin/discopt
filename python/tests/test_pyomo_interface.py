@@ -668,5 +668,28 @@ def test_warmstart_keeps_its_point_where_nothing_better_is_found(opt, monkeypatc
     assert pyo.value(m.obj) >= 5 + 3 + 0.25 - 1e-6
 
 
+# -- #3031: an AMPL external function is refused by its name ---------------------
+
+
+def test_external_function_is_refused_with_a_reason(opt, tmp_path):
+    import discopt.modeling as dm
+
+    m = pyo.ConcreteModel()
+    m.x = pyo.Var(bounds=(0, 10))
+    m.prop = pyo.ExternalFunction(function=lambda x: x**2)
+    m.c = pyo.Constraint(expr=m.prop(m.x) == 4)
+    m.obj = pyo.Objective(expr=m.x)
+
+    res = opt.solve(m)
+    assert res.solver.termination_condition == pyo.TerminationCondition.error
+    assert "AMPL external functions are not supported" in str(res.solver.message)
+
+    nl = tmp_path / "external.nl"
+    m.write(str(nl))
+    assert "\nf0 " in nl.read_text(), "Pyomo wrote no call of the function"
+    with pytest.raises(ValueError, match="AMPL external functions are not supported"):
+        dm.from_nl(str(nl))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
