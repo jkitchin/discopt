@@ -237,6 +237,26 @@ directly; always re-export from org.
       `discopt-wheel.json`; commit the rename. (v0.12.0 did this in the release commit;
       the step was missing from this list.)
 
+### Rust crates
+
+`discopt-core`, `discopt-solver` and `oximo-discopt` go to crates.io with the release (§10). They have
+versions of their own, in `crates/*/Cargo.toml`, not the version of the wheel.
+
+- [ ] Look at what is published: `curl -s -H "User-Agent: discopt-release" https://crates.io/api/v1/crates/discopt-core`
+      (without a `User-Agent` every crate looks unpublished), and the same for the other two.
+- [ ] Bump each crate that changed since its last publication. Before 1.0 a breaking change is a minor
+      bump (`0.2.0` -> `0.3.0`), and anything else a patch.
+- [ ] A crate whose dependency got a new minor version changes too: `discopt-solver` names the version
+      of `discopt-core`, and `oximo-discopt` that of `discopt-solver`. Update these, then `Cargo.lock`
+      (`cargo check --workspace`).
+- [ ] First publication only: the READMEs become the pages on crates.io and cannot be changed without a
+      new version. Replace "not on crates.io" and the `git = ` dependency in
+      `crates/oximo-discopt/README.md` and `docs/oximo.md` by `oximo-discopt = "0.1"`, and
+      `cargo install --path crates/discopt-solver` by `cargo install discopt-solver` in `README.md`,
+      `crates/discopt-solver/README.md` and `docs/discopt_solver.md`.
+- [ ] `cargo package -p discopt-core -p discopt-solver -p oximo-discopt` -- each crate builds from its
+      package alone. CI's `Rust crates package` job runs the same.
+
 ## 9. Review and merge
 
 - [ ] Open a PR from `release/vX.Y.Z` -> `main`, titled `release: vX.Y.Z`.
@@ -259,6 +279,19 @@ directly; always re-export from org.
       hand:
       `curl -s -H "User-Agent: <you>" https://pypi.org/pypi/discopt/X.Y.Z/json | python -c "import json,sys; [print(u['filename']) for u in json.load(sys.stdin)['urls']]"`
 - [ ] In a clean virtualenv: `pip install discopt==X.Y.Z` then `python -c "import discopt; print(discopt.__version__)"`. Do this on the **oldest** supported Python, not the newest -- an ABI gap shows up there first.
+
+- [ ] Publish the crates, from the tag and only after PyPI has the wheels. **This cannot be undone**: a
+      version can be yanked, but neither removed nor uploaded again. In this order, since each needs the
+      one before (`cargo login` first, with a token that may publish new crates and updates; leave out a
+      crate whose version did not change):
+      ```bash
+      git checkout vX.Y.Z && git status --short   # prints nothing
+      cargo publish -p discopt-core
+      cargo publish -p discopt-solver
+      cargo publish -p oximo-discopt
+      ```
+- [ ] In an empty directory outside the repository: `cargo install discopt-solver`, then solve a `.nl`
+      file with it. Check that https://docs.rs/discopt-solver built.
 
 ## 11. GitHub Release
 
