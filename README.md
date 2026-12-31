@@ -195,6 +195,14 @@ HiGHS (C++ simplex) and scipy remain faster on the LP/MILP classes, as expected 
 mature production codes; discopt's value on these classes is that they are reachable
 from the same model object as the MINLP path.
 
+**Against other solvers.** On the 1,225 MINLPLib models of
+[GEKKO-bench](https://github.com/BYU-PRISM/GEKKO-bench), 30 s and one core each, discopt finds
+the best-known solution of 987 and proves 829 optimal, SCIP 913 and 718. CPOPT, GEKKO's fastest
+solver on continuous models, is faster there and proves nothing. The rules, the tables and the
+limits of the comparison are in
+[discopt_benchmarks/GEKKO_BENCH.md](discopt_benchmarks/GEKKO_BENCH.md); the comparison with SCIP
+and BARON on all of MINLPLib is in [docs/comparison.md](docs/comparison.md).
+
 See the benchmark notebooks for full scaling plots and details:
 - [Benchmarks by Problem Class](docs/notebooks/benchmarks_by_class.ipynb) -- LP, QP, MILP, MIQP, NLP, MINLP
 - [NLP Backend Comparison](docs/notebooks/ipm_vs_ipopt.ipynb) -- POUNCE vs Ipopt
@@ -513,17 +521,25 @@ plugin.
 | [**pydex**](https://github.com/salvadorgarciamunoz/pydex) | Optimal experiment design over a candidate grid: D/A/E/V-optimal, CVaR and pseudo-Bayesian criteria, continuous or apportioned to exact designs. It takes a *simulator* -- any Python function, a scipy ODE integration, or a Pyomo.DAE model -- and gets sensitivities by finite differences or the implicit function theorem, so it applies where there is no closed-form algebraic response. The OED problem itself is formulated in Pyomo, so any Pyomo-accessible solver can solve it. (This is [salvadorgarciamunoz/pydex](https://github.com/salvadorgarciamunoz/pydex), a fork of [the original](https://github.com/KennedyPutraKusumo/pydex) by Kusumo et al.) |
 | [**Pyomo parmest**](https://pyomo.readthedocs.io/en/stable/explanation/analysis/parmest/index.html) | Parameter estimation for Pyomo models with bootstrap and likelihood-ratio confidence regions. |
 
-**Global and MINLP solvers.** These are what discopt is validated and benchmarked
-against; see [Benchmarks](#benchmarks) above.
+**Open-source solvers.** These are what discopt is validated and benchmarked against; see
+[Benchmarks](#benchmarks) above, and
+[discopt_benchmarks/GEKKO_BENCH.md](discopt_benchmarks/GEKKO_BENCH.md) for SCIP and the solvers
+of GEKKO on 1,225 MINLPLib models.
+
+| Project | Notes |
+|---|---|
+| [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. Several of discopt's MINLP primal heuristics, its symmetry reductions and its dual-proof analysis are derived from SCIP 10.0.2; see [Third-party code](#third-party-code). |
+| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt uses it as the fallback for models it classifies as *pure* LP/MILP when its Rust engine gives no answer (or as the engine outright with `DISCOPT_LP_ENGINE=highs`), and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
+| [**Couenne**](https://github.com/coin-or/Couenne) | COIN-OR's spatial branch-and-bound global solver for nonconvex MINLPs, built on factorable reformulation and McCormick envelopes -- the same relaxation machinery discopt's `_relax/` layer implements. |
+| [**Alpine.jl**](https://github.com/lanl-ansi/Alpine.jl) | Julia/JuMP global solver built on adaptive multivariate partitioning -- the same AMP idea behind discopt's `solver="amp"`. |
+| [**EAGO.jl**](https://github.com/PSORLab/EAGO.jl) | Julia global and robust optimization with McCormick relaxations and an extensible B&B. |
+| [**GEKKO**](https://github.com/BYU-PRISM/GEKKO) | Python package (MIT) for optimization and dynamic systems, with its own solvers in the wheel: **EOPT** (LP to MINLP, built on the open-source [GEKKO-RS](https://github.com/abe-mart/gekko-rust), MIT or Apache-2.0), **CPOPT** (LP to MINLP, fast local solutions), **APOPT** and **BPOPT**, next to an Ipopt build. All are free to use, but not all are open source: CPOPT, APOPT and BPOPT come as compiled binaries, and [GEKKO's paper](https://doi.org/10.3390/pr6080106) (2018) says that its back end is not open source. |
+
+**Commercial global solver.**
 
 | Project | Notes |
 |---|---|
 | [**BARON**](https://minlp.com/baron-solver) | The reference commercial global MINLP solver, and the one discopt's standard head-to-head panel compares against (run through GAMS, since the AMPL binary ships demo-licensed). |
-| [**SCIP**](https://github.com/scipopt/scip) | Open-source (Apache-2.0) constraint-integer programming with spatial B&B. It reads `.nl` directly, so it is the one external global solver that runs inside discopt's own benchmark harness. Several of discopt's MINLP primal heuristics, its symmetry reductions and its dual-proof analysis are derived from SCIP 10.0.2; see [Third-party code](#third-party-code). |
-| [**Couenne**](https://github.com/coin-or/Couenne) | COIN-OR's spatial branch-and-bound global solver for nonconvex MINLPs, built on factorable reformulation and McCormick envelopes -- the same relaxation machinery discopt's `_relax/` layer implements. |
-| [**HiGHS**](https://github.com/ERGO-Code/HiGHS) | High-performance LP/MIP/QP. discopt uses it as the fallback for models it classifies as *pure* LP/MILP when its Rust engine gives no answer (or as the engine outright with `DISCOPT_LP_ENGINE=highs`), and verifies the certificate itself; its own Rust simplex drives the MINLP node LPs. Much of discopt's Rust MILP engine (LU factorization, presolve, cut separators, search, heuristics) is translated from or derived from HiGHS; see [Third-party code](#third-party-code). |
-| [**Alpine.jl**](https://github.com/lanl-ansi/Alpine.jl) | Julia/JuMP global solver built on adaptive multivariate partitioning -- the same AMP idea behind discopt's `solver="amp"`. |
-| [**EAGO.jl**](https://github.com/PSORLab/EAGO.jl) | Julia global and robust optimization with McCormick relaxations and an extensible B&B. |
 
 **NLP and automatic differentiation.**
 
