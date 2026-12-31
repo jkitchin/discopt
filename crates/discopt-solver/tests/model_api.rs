@@ -1638,3 +1638,136 @@ fn a_point_past_the_lp_infinity_is_no_box() {
     assert!(s.objective.unwrap() < 1e-6, "{s:?}");
     near(&s, y, 0.3);
 }
+
+/// 20 sources feed 3 demands, and the demands take `over` more than there is. Every source
+/// runs in one of two modes, and the modes share two resources, so that the relaxation is
+/// fractional in many of them. With the variables of the flows, source by source, and those of
+/// the modes.
+fn short_of_supply(over: f64, sense: ObjectiveSense) -> (Model, Vec<Var>) {
+    let mut state = 0x2f6e_2b1bu64;
+    let mut from = |low: u64, high: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (low + state % (high - low + 1)) as f64
+    };
+    let mut m = Model::new();
+    let (sources, demands) = (20, 3);
+    let (mut flows, mut modes, mut cost) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut taken, mut supply) = (vec![Vec::new(); demands], 0.0);
+    for _ in 0..sources {
+        let most = from(20, 80);
+        supply += most;
+        let modes_of: Vec<_> = (0..2)
+            .map(|_| m.add_var(Binary, 0.0, 1.0).unwrap())
+            .collect();
+        let flows_of: Vec<_> = (0..demands)
+            .map(|_| m.add_var(Continuous, 0.0, INF).unwrap())
+            .collect();
+        for (t, &x) in flows_of.iter().enumerate() {
+            taken[t].push(1.0 * x);
+            cost.push(from(1, 9) * x);
+        }
+        cost.extend(modes_of.iter().map(|&z| from(10, 40) * z));
+        let on = modes_of.iter().map(|&z| 1.0 * z).sum::<Expr>();
+        let out = flows_of.iter().map(|&x| 1.0 * x).sum::<Expr>();
+        m.add_constraint(-INF, out - most * on.clone(), 0.0)
+            .unwrap();
+        m.add_constraint(1.0, on, 1.0).unwrap();
+        flows.extend(flows_of);
+        modes.extend(modes_of);
+    }
+    for (t, terms) in taken.into_iter().enumerate() {
+        let part = (supply / 3.0).floor();
+        let part = if t == 0 {
+            supply - 2.0 * part + over
+        } else {
+            part
+        };
+        m.add_constraint(part, terms.into_iter().sum::<Expr>(), part)
+            .unwrap();
+    }
+    for _ in 0..2 {
+        let uses: Vec<f64> = modes.iter().map(|_| from(1, 30)).collect();
+        let most = (0.45 * uses.iter().sum::<f64>()).floor();
+        let used = modes.iter().zip(&uses).map(|(&z, &r)| r * z).sum::<Expr>();
+        m.add_constraint(-INF, used, most).unwrap();
+    }
+    let cost = cost.into_iter().sum::<Expr>();
+    let cost = if sense == Maximize { -1.0 * cost } else { cost };
+    m.set_objective(sense, cost).unwrap();
+    flows.extend(modes);
+    (m, flows)
+}
+
+/// #3021: rows without a point that have one within their tolerances, or nearly so. The
+/// heuristics find nothing and no node was closed before its integers were all set, so that
+/// the search went through the whole tree: 10,000 nodes and more.
+#[test]
+fn a_model_at_the_edge_of_feasibility_ends_at_the_root() {
+    use SolveStatus::{Infeasible, Optimal};
+    let whole = short_of_supply(0.0, Minimize).0.solve().unwrap();
+    assert_eq!(whole.status, Optimal);
+    let mut ended = 0;
+    // The tolerances take up to about 3e-4. What they may miss is no reason for a claim.
+    for (over, status) in [
+        (1e-5, Optimal),
+        (1e-4, Optimal),
+        (6e-4, Infeasible),
+        (1.3e-3, Infeasible),
+        (5e-3, Infeasible),
+        (1.0, Infeasible),
+    ] {
+        let mut m = short_of_supply(over, Minimize).0;
+        m.set_option("max_nodes", 200).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, status, "{over}: {s:?}");
+        assert!(s.nodes <= 50, "{over}: {s:?}");
+        if status == Optimal {
+            let (v, w) = (s.objective.unwrap(), whole.objective.unwrap());
+            assert!((v - w).abs() <= 1e-3 * w, "{over}: {v} {w}");
+            assert!(s.bound.unwrap() <= v, "{over}: {s:?}");
+        }
+        ended += 1;
+    }
+    assert_eq!(ended, 6);
+}
+
+/// #3021: the check takes the start, by the size of its row, and the engine does not. The
+/// search went on as without a start, and the start came back at its end, "optimal" with a
+/// value below what the search had proved.
+#[test]
+fn a_start_that_only_the_check_takes_counts_in_the_search() {
+    let mut read = 0;
+    for sense in [Minimize, Maximize] {
+        let (m, vars) = short_of_supply(0.0, sense);
+        let whole = m.solve().unwrap();
+        let start: Vec<_> = (vars.iter())
+            .map(|&v| (v, whole.value(v).unwrap()))
+            .collect();
+        for over in [2e-6, 2e-5, 6e-5] {
+            let (mut m, vars) = short_of_supply(over, sense);
+            let start: Vec<_> = vars.iter().zip(&start).map(|(&v, s)| (v, s.1)).collect();
+            m.set_start(&start).unwrap();
+            m.set_option("max_nodes", 200).unwrap();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let kept = lines.clone();
+            m.set_log(Some(Log::new(move |line: &str| {
+                kept.lock().unwrap().push(line.to_string());
+            })));
+            let s = m.solve().unwrap();
+            let lines = lines.lock().unwrap().join("\n");
+            assert_eq!(s.status, SolveStatus::Optimal, "{over}: {s:?}");
+            assert!(s.nodes <= 50, "{over}: {s:?}\n{lines}");
+            let (v, b) = (s.objective.unwrap(), s.bound.unwrap());
+            let (v, b, w) = match sense {
+                Minimize => (v, b, whole.objective.unwrap()),
+                Maximize => (-v, -b, -whole.objective.unwrap()),
+            };
+            assert!(v <= w + 1e-9 * w && v >= w - 1e-3 * w, "{over}: {v} {w}");
+            assert!(b <= v && s.gap().unwrap() <= 1.01e-4, "{over}: {s:?}");
+            read += 1;
+        }
+    }
+    assert_eq!(read, 6);
+}

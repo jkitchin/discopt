@@ -9,9 +9,9 @@ use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
-    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, HookedNode,
-    MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpResult,
-    MilpStatus, MilpStop,
+    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, stop_without_exact_point,
+    takes_seed, with_root_basis, HookedNode, MilpLazyHook, MilpLazyVerdict, MilpNodeHook,
+    MilpNodeVerdict, MilpOptions, MilpResult, MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -35,7 +35,7 @@ use discopt_core::presolve::extract_linear_rows;
 use discopt_core::presolve::obbt::extract_linear_coeffs;
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
@@ -475,7 +475,18 @@ struct Run<'a> {
     max_nodes: usize,
     time: Option<Duration>,
     seed: Option<Vec<f64>>,
+    /// Only points of a lower cost are looked for.
+    cutoff: Option<f64>,
     hooks: Asked<'a>,
+}
+
+/// The search for a point that is better than one the engine does not hold.
+#[derive(Clone, Copy)]
+struct Aim {
+    /// Its objective, as the model has it.
+    held: f64,
+    /// The cost that a point of use is below.
+    below: f64,
 }
 
 /// Rounds of the caller's cuts at one node, and rows they may add.
@@ -815,9 +826,15 @@ impl Milp {
         if let (Some(_), Some(first)) = (&best, &opts.first_point) {
             first.note();
         }
-        let seed = best.as_ref().map(|p| p.x.clone());
+        let mut seed = best.as_ref().map(|p| p.x.clone());
+        let aim: Rc<Cell<Option<Aim>>> = Rc::default();
         if hooks.points.is_some() {
             best = None; // the engine asks about it first
+        } else if let Some(p) = best.as_ref().filter(|p| !self.takes(&p.x)) {
+            // The check allows a row more than the engine does, by the size of its terms, and
+            // the engine would search as if there were no start (#3021).
+            aim.set(Some(self.aim(p, opts)));
+            seed = None;
         }
         // The flag is read with the deadline ([`discopt_core::clock`]).
         let monitor = Rc::new(RefCell::new(Monitor::new(&SolveOptions {
@@ -826,11 +843,14 @@ impl Milp {
         })));
         let sign = self.sign;
         let first = opts.first_point.clone();
+        let aimed = aim.clone();
         let told = move |nodes, open, bound, best: Option<f64>| {
             if let (Some(_), Some(first)) = (best, &first) {
                 first.note();
             }
-            let best = best.map(|v| sign * v);
+            let aim = aimed.get();
+            let best = best.map(|v| sign * v).or(aim.map(|a| a.held));
+            let bound = aim.map_or(bound, |a| a.below.min(bound));
             monitor.borrow_mut().step(nodes, open, sign * bound, best);
         };
         let mut stop = MilpStop::None;
@@ -843,10 +863,11 @@ impl Milp {
             let tree = debug::tree();
             let run = Run {
                 seed,
+                cutoff: aim.get().map(|a| a.below),
                 hooks,
                 ..self.whole(opts.max_nodes, left(deadline))
             };
-            let r = match &opts.memory {
+            let search = || match &opts.memory {
                 None => self.run(run, opts),
                 Some(memory) => {
                     let start = memory.basis().map(|b| self.started(model, &b));
@@ -860,16 +881,35 @@ impl Milp {
                     r
                 }
             };
+            let mut r = if hooks.points.is_none() && hooks.cuts.is_none() {
+                stop_without_exact_point(search)
+            } else {
+                search()
+            };
+            if r.stop == MilpStop::NoExactPoint && r.status != MilpStatus::Optimal {
+                let point = r.obj.is_finite().then(|| check.check(&r.x).ok()).flatten();
+                answer.solutions += usize::from(best.is_none() && point.is_some());
+                best = self.better(best, point);
+                aim.set(best.as_ref().map(|p| self.aim(p, opts)));
+                r = self.within_tolerance(&mut check, r.nodes, aim.get(), opts, deadline);
+            }
+            // Above it nothing is searched, so nothing is proved.
+            let most = aim.get().map_or(f64::INFINITY, |a| a.below);
             drop((listening, tree));
             // The engine may finish before its tree.
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
             answer.nodes = r.nodes;
             stop = r.stop;
             infeasible = r.status == MilpStatus::Infeasible;
-            answer.infeasible_how = r.infeasible_provenance();
-            if !infeasible {
-                bound = r.bound;
-                answer.root_bound = r.proved_root_bound().map(|v| self.sign * v);
+            if infeasible && aim.get().is_some() {
+                // Nothing is better than the point there is.
+                (infeasible, bound) = (false, most);
+            } else if infeasible {
+                answer.infeasible_how = r.infeasible_provenance();
+            } else {
+                bound = r.bound.min(most);
+                let root = r.proved_root_bound().map(|v| self.sign * v.min(most));
+                answer.root_bound = root;
                 answer.root_at = r.root_at;
                 let held = r.obj.is_finite() && r.x.len() >= self.n_struct;
                 if held && r.status != MilpStatus::Unbounded {
@@ -950,6 +990,91 @@ impl Milp {
             }),
             (a, b) => a.or(b),
         }
+    }
+
+    /// What is left to look for with `p` at hand: what is not better by more than the gap is of
+    /// no use.
+    fn aim(&self, p: &CheckedPoint, opts: &SolveOptions) -> Aim {
+        let value = self.sign * p.objective;
+        Aim {
+            held: p.objective,
+            below: value - opts.abs_gap.max(opts.rel_gap * value.abs()),
+        }
+    }
+
+    /// The search of a problem without a point that may have one within the tolerances of its
+    /// rows (#3021), after `nodes` of it: over rows as wide as the check lets a point miss
+    /// them. Every point of the problem is in it, so its bound and its verdict hold for the
+    /// problem. Where the check has more to say against its point, the search as it was.
+    fn within_tolerance(
+        &self,
+        check: &mut PointCheck,
+        mut nodes: usize,
+        aim: Option<Aim>,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> MilpResult {
+        let run = |l, u, nodes| {
+            let most = opts.max_nodes.saturating_sub(nodes);
+            let whole = self.whole(most, left(deadline));
+            let run = Run {
+                l,
+                u,
+                cutoff: aim.map(|a| a.below),
+                ..whole
+            };
+            self.run(run, opts)
+        };
+        let (l, u) = self.widened();
+        let mut r = stop_without_exact_point(|| run(&l, &u, nodes));
+        let held = |r: &MilpResult| r.obj.is_finite() && r.status != MilpStatus::Unbounded;
+        if r.stop == MilpStop::NoExactPoint && r.status != MilpStatus::Optimal {
+            if held(&r) && check.check(&r.x).is_ok() {
+                // A point past them that the check takes: no claim then.
+                nodes += r.nodes;
+                r = run(&l, &u, nodes);
+            } else {
+                // Not even there.
+                (r.status, r.stop) = (MilpStatus::Infeasible, MilpStop::None);
+            }
+        }
+        if held(&r) && r.status != MilpStatus::Infeasible && check.check(&r.x).is_err() {
+            nodes += r.nodes;
+            r = run(&self.l, &self.u, nodes);
+        }
+        r.nodes += nodes;
+        r
+    }
+
+    /// The box with the slack of every row wider by what [`PointCheck`] lets a point miss the
+    /// row by, less a tenth for the engine's own rounding: `1e-6` of the right side, and no
+    /// more than a move of `1e-4` in a continuous variable makes up for.
+    fn widened(&self) -> (Vec<f64>, Vec<f64>) {
+        let mut largest = vec![0.0f64; self.m];
+        let mut integer = vec![false; self.n];
+        self.integer.iter().for_each(|&j| integer[j] = true);
+        for j in (0..self.n_struct).filter(|&j| !integer[j]) {
+            let (rows, vals) = self.a.col(j);
+            for (&i, v) in rows.iter().zip(vals) {
+                largest[i] = largest[i].max(v.abs());
+            }
+        }
+        let (mut l, mut u) = (self.l.clone(), self.u.clone());
+        for (i, (b, largest)) in self.b.iter().zip(largest).enumerate() {
+            let j = self.n_struct + i;
+            let room = 0.9 * (1e-6 * b.abs().max(1.0)).min(1e-4 * largest);
+            l[j] -= room;
+            if u[j] < INF {
+                u[j] += room;
+            }
+        }
+        (l, u)
+    }
+
+    /// Whether the engine takes `x` for its first incumbent.
+    fn takes(&self, x: &[f64]) -> bool {
+        let (c, l, u, b) = (&self.c, &self.l, &self.u, &self.b);
+        takes_seed(x, &self.integer, &self.a, self.m, self.n, c, l, u, b)
     }
 
     /// The box with every integer fixed at its rounded value in `x`.
@@ -1183,6 +1308,7 @@ impl Milp {
             max_nodes,
             time,
             seed: None,
+            cutoff: None,
             hooks: Asked::default(),
         }
     }
@@ -1236,7 +1362,7 @@ impl Milp {
             sb_max_cands: 6,
             sb_node_budget: 48,
             initial_incumbent: run.seed,
-            objective_cutoff: None,
+            objective_cutoff: run.cutoff,
             // As many as `Model.solve()` gives its callback.
             node_hook_rounds: match run.hooks.cuts {
                 Some(_) => HOOK_ROUNDS,
