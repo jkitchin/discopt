@@ -10,6 +10,12 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
+  flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
+  the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.
+
 ## [0.19.0] - 2026-12-30
 
 ### Added

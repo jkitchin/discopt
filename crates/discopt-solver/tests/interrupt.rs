@@ -39,19 +39,21 @@ fn covering(kind: VarType, squares: f64) -> Model {
 #[test]
 fn a_flag_stops_the_root() {
     let cases = [
-        (VarType::Continuous, 0.0),
-        (VarType::Binary, 0.0),
-        (VarType::Continuous, 1.0),
-        (VarType::Continuous, -0.5),
+        (VarType::Continuous, 0.0, 100),
+        (VarType::Binary, 0.0, 100),
+        (VarType::Continuous, 1.0, 100),
+        // Inside the one NLP that solves it, which used to go on to its end.
+        (VarType::Continuous, 1.0, 400),
+        (VarType::Continuous, -0.5, 100),
     ];
-    for (kind, squares) in cases {
+    for (kind, squares, after) in cases {
         let mut m = covering(kind, squares);
         let flag = Arc::new(AtomicBool::new(false));
         m.set_interrupt(Some(Arc::clone(&flag)));
         let raised = std::thread::spawn({
             let flag = Arc::clone(&flag);
             move || {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(after));
                 flag.store(true, Ordering::Relaxed);
                 Instant::now()
             }
