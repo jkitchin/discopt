@@ -9,9 +9,9 @@ use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
-    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, stop_without_exact_point,
-    takes_seed, with_root_basis, HookedNode, MilpLazyHook, MilpLazyVerdict, MilpNodeHook,
-    MilpNodeVerdict, MilpOptions, MilpResult, MilpStatus, MilpStop,
+    lp_has_no_point, lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked,
+    stop_without_exact_point, takes_seed, with_root_basis, HookedNode, MilpLazyHook,
+    MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpResult, MilpStatus, MilpStop,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -1005,7 +1005,8 @@ impl Milp {
     /// The search of a problem without a point that may have one within the tolerances of its
     /// rows (#3021), after `nodes` of it: over rows as wide as the check lets a point miss
     /// them. Every point of the problem is in it, so its bound and its verdict hold for the
-    /// problem. Where the check has more to say against its point, the search as it was.
+    /// problem. Where the check has more to say against its point, or nothing is proved, the
+    /// search as it was.
     fn within_tolerance(
         &self,
         check: &mut PointCheck,
@@ -1028,22 +1029,54 @@ impl Milp {
         let (l, u) = self.widened();
         let mut r = stop_without_exact_point(|| run(&l, &u, nodes));
         let held = |r: &MilpResult| r.obj.is_finite() && r.status != MilpStatus::Unbounded;
+        let mut refused = held(&r) && check.check(&r.x).is_err();
         if r.stop == MilpStop::NoExactPoint && r.status != MilpStatus::Optimal {
-            if held(&r) && check.check(&r.x).is_ok() {
+            if held(&r) && !refused {
                 // A point past them that the check takes: no claim then.
                 nodes += r.nodes;
                 r = run(&l, &u, nodes);
-            } else {
-                // Not even there.
+                refused = held(&r) && check.check(&r.x).is_err();
+            } else if self.has_no_point(&l, &u, deadline) {
+                // Not even there, by a proof of its own and not by the engine's word: what the
+                // engine leaves out for being no better than a point that the check refuses
+                // is no reason to call the problem infeasible (#3023).
                 (r.status, r.stop) = (MilpStatus::Infeasible, MilpStop::None);
+                refused = false;
+            } else {
+                refused = true;
             }
         }
-        if held(&r) && r.status != MilpStatus::Infeasible && check.check(&r.x).is_err() {
+        if refused {
             nodes += r.nodes;
             r = run(&self.l, &self.u, nodes);
         }
         r.nodes += nodes;
         r
+    }
+
+    /// Whether the rows have no point in the box `l`, `u`, with the integers relaxed. The duals
+    /// of the least that the rows are missed by, all together, are the ray, and it is checked on
+    /// the rows and the box: an LP that is empty by no more than the tolerances ends without one.
+    fn has_no_point(&self, l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
+        let (a, m, n, b) = (&self.a, self.m, self.n, &self.b);
+        let (mut starts, mut rows, mut vals) = (vec![0], Vec::new(), Vec::new());
+        for j in 0..n {
+            let (r, v) = a.col(j);
+            rows.extend_from_slice(r);
+            vals.extend_from_slice(v);
+            starts.push(rows.len());
+        }
+        for i in 0..2 * m {
+            rows.push(i % m);
+            vals.push(if i < m { 1.0 } else { -1.0 });
+            starts.push(rows.len());
+        }
+        let with = |side: &[f64], miss: f64| [side, &vec![miss; 2 * m]].concat();
+        let (c, low, high) = (with(&vec![0.0; n], 1.0), with(l, 0.0), with(u, INF));
+        let elastic = SparseCols::from_csc(starts, rows, vals);
+        let options = lp_options(VERTEX_TOL, VERTEX_PIVOTS, deadline, false);
+        let r = solve_cold(elastic, m, n + 2 * m, &c, &low, &high, b, &options);
+        r.status == LpStatus::Optimal && lp_has_no_point(&r.dual, a, m, n, l, u, b)
     }
 
     /// The box with the slack of every row wider by what [`PointCheck`] lets a point miss the

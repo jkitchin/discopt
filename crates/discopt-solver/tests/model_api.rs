@@ -1771,3 +1771,72 @@ fn a_start_that_only_the_check_takes_counts_in_the_search() {
     }
     assert_eq!(read, 6);
 }
+
+/// `x` over 12 binaries with one equality row, and the best cost of a point that meets the row
+/// exactly, by enumeration. Every number is a small multiple of 2^-20, so the sums are exact.
+fn one_row_of_binaries(row: [f64; 12], cost: [f64; 12], point: [f64; 12]) -> (Model, f64) {
+    let dot = |c: &[f64; 12], x: &[f64; 12]| c.iter().zip(x).map(|(c, x)| c * x).sum::<f64>();
+    let b = dot(&row, &point);
+    let best = (0..1u32 << 12)
+        .map(|k| std::array::from_fn(|j| f64::from(k >> j & 1)))
+        .filter(|x| dot(&row, x) == b)
+        .map(|x| dot(&cost, &x))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut m = Model::new();
+    let x: Vec<_> = (0..12)
+        .map(|_| m.add_var(Binary, 0.0, 1.0).unwrap())
+        .collect();
+    let sum = |c: [f64; 12]| c.iter().zip(&x).map(|(c, x)| *c * *x).sum::<Expr>();
+    m.add_constraint(b, sum(row), b).unwrap();
+    m.set_objective(Maximize, sum(cost)).unwrap();
+    (m, best)
+}
+
+/// #3023: a row of integers only, with a point that meets it exactly. The engine holds a point
+/// that misses it by 2^-20, which the check does not take. What is left of the box without the
+/// points that are no better says nothing about the row, and the model was called infeasible.
+/// The model of the review first, then others like it.
+#[test]
+fn a_row_of_integers_with_a_point_is_not_infeasible() {
+    let e = 2f64.powi(-20);
+    let row = [
+        [-4.0, 0.0, 7.0, 1.0, -1.0, 8.0],
+        [-6.0, 5.0 + e, 9.0, 2.0 + 2.0 * e, -4.0, -3.0],
+    ];
+    let cost = [
+        [-15.0, -10.0, 2.0, -1.0, -7.0, -17.0],
+        [-4.0, -7.0, -9.0, 1.0, 0.0, -1.0],
+    ];
+    let point = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 1.0];
+    let mut state = 0x2f6e_2b1bu64;
+    let mut below = |k: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % k
+    };
+    let mut ran = 0;
+    for k in 0..200 {
+        let flat = |a: [[f64; 6]; 2]| -> [f64; 12] { a.concat().try_into().unwrap() };
+        let (mut row, mut cost) = (flat(row), flat(cost));
+        if k > 0 {
+            for _ in 0..below(4) {
+                let off = e * below(4) as f64;
+                row[below(12) as usize] = below(19) as f64 - 9.0 + off;
+            }
+            for _ in 0..below(5) {
+                cost[below(12) as usize] = below(35) as f64 - 17.0;
+            }
+        }
+        let (m, best) = one_row_of_binaries(row, cost, point);
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal, "{k}: {s:?}");
+        let v = s.objective.unwrap();
+        assert!(
+            (v - best).abs() <= 1.1e-4 * best.abs().max(1.0),
+            "{k}: {v} {best}"
+        );
+        ran += usize::from(k > 0 || best == -5.0);
+    }
+    assert_eq!(ran, 200);
+}

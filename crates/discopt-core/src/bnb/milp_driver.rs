@@ -959,8 +959,8 @@ fn tol_robust_sided_enabled() -> bool {
 /// it also closed nodes that branching settles, and MIPLIB `23588` took 1866 nodes instead
 /// of 1515. That is where
 /// - the relaxed optimum is integral and fails verification, or
-/// - the exact rows have no point in the whole box of the search, by the ray of the node's
-///   own LP (#3021). Every node below has none either, and the search went through all of
+/// - the exact rows have no point in the whole box that the search was asked about, by the ray
+///   of the node's own LP (#3021). Every node below has none either, and the search went through all of
 ///   them: a lot-sizing model with 60 binaries whose demand passes its capacity by 1.5e-4 in
 ///   1634 took 14,000 nodes in 15 s and had no answer. HiGHS calls it infeasible at the root.
 ///   A model whose root LP has a point never gets here.
@@ -1020,6 +1020,22 @@ pub fn lp_proven_infeasible(
     } else {
         verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
     }
+}
+
+/// Whether the ray that came with an infeasible LP proves that no point meets the rows exactly
+/// in the box, with the margin for its own rounding. [`lp_proven_infeasible`] asks for more: no
+/// point within the tolerances of the rows either.
+#[allow(clippy::too_many_arguments)]
+pub fn lp_has_no_point(
+    y: &[f64],
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
 }
 
 /// Per-row acceptance tolerance: how far row `i`'s structural residual may be off
@@ -7331,8 +7347,9 @@ thread_local! {
 /// the search goes through all of it, with an incumbent too: a model of 40 binaries whose
 /// demand passes its supply by 1e-4 in 1000 had no point after 30,000 nodes, and takes 1
 /// with the demand met. The caller solves the problem over rows as wide as its own test of a
-/// point allows. The proof that there is no point is a verified ray on the rows `f` was
-/// given, not on those that presolve left.
+/// point allows. The stop rests on a ray over the rows `f` was given, not over those that
+/// presolve left. A caller that calls its problem infeasible proves it with
+/// [`lp_has_no_point`] first.
 ///
 /// Off with `DISCOPT_MILP_TOL_ROBUST_ABS=0`.
 pub fn stop_without_exact_point<T>(f: impl FnOnce() -> T) -> T {
@@ -7346,9 +7363,12 @@ pub fn stop_without_exact_point<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether [`node_lp`] is to look for the case of [`stop_without_exact_point`].
+/// Whether [`node_lp`] is to look for the case of [`stop_without_exact_point`]. Not after a
+/// restart: its model has the box that an incumbent left and cuts for rows.
 fn asks_for_exact_point() -> bool {
-    !in_sub_mip() && NO_EXACT_POINT.with(|c| c.get()) == Some(false)
+    !in_sub_mip()
+        && RESTART_NEST.with(|d| d.get()) == 0
+        && NO_EXACT_POINT.with(|c| c.get()) == Some(false)
 }
 
 /// Whether a search under [`stop_without_exact_point`] stops now.
@@ -15333,6 +15353,8 @@ fn solve_milp_node_search(
                 c_w: &c_w,
                 l_w: &l_w,
                 u_w: &u_w,
+                l_asked: l,
+                u_asked: u,
                 scaling,
                 sc,
                 sb,
@@ -17140,6 +17162,11 @@ struct NodeCtx<'a> {
     c_w: &'a [f64],
     l_w: &'a [f64],
     u_w: &'a [f64],
+    /// The box that the search was asked about, one entry per column of its model. `l_w` and
+    /// `u_w` are what is left of it: reduced costs cut points off that are no better than the
+    /// incumbent or the cutoff.
+    l_asked: &'a [f64],
+    u_asked: &'a [f64],
     /// Equilibration for the working matrix (shared across the batch), or `None`
     /// when it is well-conditioned. When `Some`, the node LP is solved on the
     /// pre-scaled `csc`/`sc`/`sb` and the solution is unscaled before use.
@@ -17341,6 +17368,23 @@ fn farkas_box_infeasible(ctx: &NodeCtx<'_>, y_scaled: &[f64], l: &[f64], u: &[f6
     }
     let zero = vec![0.0; ctx.m_w];
     farkas_robust_csc(&y, ctx.csc_rc, ctx.b_w, &zero, l, u, ctx.m_w, ctx.n_w)
+}
+
+/// Whether the ray `y_scaled` of a node's LP shows that the model of the search has no point at
+/// all (#3021): over the box it was asked about and without the cuts. The box of the node, or
+/// what the search has left of the whole one, and a cut separated there may only hold for points
+/// that are better than the incumbent.
+fn no_point_at_all(ctx: &NodeCtx<'_>, y_scaled: &[f64]) -> bool {
+    let mut y = y_scaled.to_vec();
+    let (rows, cols) = (ctx.n_orig_rows, ctx.n_orig_cols);
+    if y.len() < rows || ctx.l_asked.len() != cols {
+        return false;
+    }
+    y[rows..].fill(0.0);
+    // The slack of a cut reads no other row, so its side does not count.
+    let side = |asked: &[f64], w: &[f64]| [asked, &w[cols..ctx.n_w]].concat();
+    let (l, u) = (side(ctx.l_asked, ctx.l_w), side(ctx.u_asked, ctx.u_w));
+    farkas_box_infeasible(ctx, &y, &l, &u)
 }
 
 /// The node box with each row's own slack (its singleton column past the
@@ -18222,10 +18266,7 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             // it at the absolute tolerance. A fractional one is branched as before,
             // unless branching can settle nothing (#3021): the ray of the node's exact LP
             // may hold over the whole box of the search, and then no node has a point.
-            let hopeless = || {
-                let (l, u) = (&ctx.l_w[..ctx.n_w], &ctx.u_w[..ctx.n_w]);
-                farkas_box_infeasible(ctx, &sol.dual, l, u)
-            };
+            let hopeless = || no_point_at_all(ctx, &sol.dual);
             let stuck = || {
                 let mut x = alt.x.clone();
                 if let Some(s) = ctx.scaling {
