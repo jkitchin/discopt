@@ -352,6 +352,10 @@ pub struct PresolveStats {
     /// Every reduction applied up to then is complete, so the result is a valid, less
     /// reduced problem.
     pub deadline_stopped: bool,
+    /// Costs within their rounding error of 0, but not 0, that a substitution put on a column
+    /// without a bound on the side where they get better: the reduced problem may be unbounded
+    /// where the original is not.
+    pub noise_costs: usize,
     /// The lists of the columns' rows did not hold any more (`Work::lists_hold`), and the
     /// problem is returned as it came.
     pub lists_broken: bool,
@@ -1397,7 +1401,10 @@ struct Work {
     /// [`Self::propagate`] then records no implied bounds, which can rest on each other,
     /// and [`Self::move_cost`] leaves no cost that is only rounding.
     exact: bool,
-    /// Per column, the most that its cost can be off by rounding, if [`Self::exact`].
+    /// Whether the relaxation is proven to have a finite optimum: [`Self::move_cost`] then
+    /// leaves no cost that is only rounding where the column has no bound to stop it.
+    bounded: bool,
+    /// Per column, the most that its cost can be off by rounding.
     cost_err: Vec<f64>,
     /// Per column: held by constraints the rows do not show ([`presolve_locked`]). Such a
     /// column is never eliminated by a substitution, and no rule whose argument moves it
@@ -1490,6 +1497,7 @@ impl Work {
             probing_dual_fix: false,
             dual_implied_eq: false,
             exact: false,
+            bounded: false,
             cost_err: vec![0.0; f.n],
             forcing_cols_on: false,
             zero_cost_singletons_on: false,
@@ -1954,18 +1962,27 @@ impl Work {
 
     /// Add `by`, which is `share` times the cost of the substituted column `s`, to the
     /// cost of `x_k`. Costs that cancel leave a rest of about `1e-16`, and one on a column
-    /// without a bound makes the reduced problem unbounded. `solve_presolved` then solves
-    /// the original problem; for a caller of [`presolve_exact`] a cost that is within its
-    /// rounding error of zero is zero.
+    /// without a bound makes the reduced problem unbounded, or endless where the column was
+    /// found to be integral: `min -0.2 a + b - 6 d`, `0.1 a + 3 d + e = 10.05` was split at
+    /// `a = 0, -1, -2, ...`, each better than the last by `1e-15`. Such a cost cannot be told
+    /// from a true one that is as small, which makes the problem unbounded. So it is dropped
+    /// only where the caller has proven that it is not ([`Self::bounded`]), and else counted
+    /// for a caller that can. For one of [`presolve_exact`] every such cost is zero.
     fn move_cost(&mut self, s: usize, k: usize, by: f64, share: f64) {
         let old = self.c[k];
         self.c[k] += by;
-        if self.exact {
-            self.cost_err[k] += 4.0 * f64::EPSILON * (old.abs() + by.abs());
-            self.cost_err[k] += self.cost_err[s] * share.abs();
-            if self.c[k].abs() <= self.cost_err[k] {
-                self.c[k] = 0.0;
-            }
+        self.cost_err[k] += 4.0 * f64::EPSILON * (old.abs() + by.abs());
+        self.cost_err[k] += self.cost_err[s] * share.abs();
+        if self.c[k] == 0.0 || self.c[k].abs() > self.cost_err[k] {
+            return;
+        }
+        let open = match self.c[k] < 0.0 {
+            true => self.u[k] == INF,
+            false => self.l[k] == -INF,
+        };
+        self.stats.noise_costs += usize::from(open);
+        if self.exact || (self.bounded && open) {
+            self.c[k] = 0.0;
         }
     }
 
@@ -8303,6 +8320,7 @@ pub fn presolve_until(
         sparsify,
         deadline,
         None,
+        false,
     )
 }
 
@@ -8339,7 +8357,7 @@ pub fn presolve_exact(
         presolve_dual_implied_eq_enabled(),
         None,
         None,
-        true,
+        (true, false),
     )
 }
 
@@ -8354,6 +8372,10 @@ pub fn presolve_exact(
 /// constraint on it could not be written on one column any more. So a locked column is
 /// either kept, `x = col_scale x' + col_offset`, or fixed at a value every feasible point
 /// has ([`Presolved::column_map`]). HiGHS's dual-fix probing is off: it counts row locks.
+///
+/// `bounded` says that the relaxation of `f` is proven to have a finite optimum. A cost that
+/// is only rounding is then dropped where the column has no bound to stop it
+/// ([`PresolveStats::noise_costs`]).
 #[allow(clippy::too_many_arguments)]
 pub fn presolve_locked(
     f: &RowForm,
@@ -8363,6 +8385,7 @@ pub fn presolve_locked(
     sparsify: bool,
     deadline: Option<crate::clock::Instant>,
     locked: Option<&[bool]>,
+    bounded: bool,
 ) -> Presolved {
     presolve_impl_locked(
         f,
@@ -8377,7 +8400,7 @@ pub fn presolve_locked(
         presolve_dual_implied_eq_enabled(),
         None,
         locked,
-        false,
+        (false, bounded),
     )
 }
 
@@ -8787,7 +8810,7 @@ fn presolve_impl(
         dual_implied_eq,
         doubletons_first,
         None,
-        false,
+        (false, false),
     )
 }
 
@@ -8805,10 +8828,10 @@ fn presolve_impl_locked(
     dual_implied_eq: bool,
     doubletons_first: Option<bool>,
     locked: Option<&[bool]>,
-    exact: bool,
+    (exact, bounded): (bool, bool),
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
-    w.exact = exact;
+    (w.exact, w.bounded) = (exact, bounded);
     if let Some(k) = locked {
         assert_eq!(k.len(), f.n, "locked columns of another model");
         w.locked.copy_from_slice(k);
@@ -15445,6 +15468,41 @@ mod tests {
                 pick[k] = pick[k - 1] + 1;
             }
         }
+    }
+
+    /// `min -0.2 a + b - 6 d` with `0.1 a + 3 d + e = 10.05`: the cost of `a` or `d` is the row
+    /// times -2, and substituting the other leaves 8.9e-16 of it. It goes only where the caller
+    /// has a proof that nothing goes down for ever by it, and a true cost stays in any case.
+    #[test]
+    fn a_cost_of_rounding_goes_where_the_relaxation_is_bounded() {
+        let form = |c_a: f64| RowForm {
+            n: 4,
+            rows: vec![(vec![0, 2, 3], vec![0.1, 3.0, 1.0])],
+            lo: vec![10.05],
+            up: vec![10.05],
+            c: vec![c_a, 1.0, -6.0, 0.0],
+            l: vec![-INF, 0.0, -INF, -2.0],
+            u: vec![INF, 1.0, INF, INF],
+            is_int: vec![false, true, false, false],
+        };
+        let presolved =
+            |f: &RowForm, bounded| presolve_locked(f, 1e-6, 20, true, true, None, None, bounded);
+        let least = |p: &Presolved| {
+            let sizes = p.form.c.iter().map(|c| c.abs()).filter(|c| *c > 0.0);
+            sizes.fold(INF, f64::min)
+        };
+        let tied = form(-0.2);
+        let p = presolved(&tied, false);
+        assert!(p.stats.noise_costs > 0 && least(&p) < 1e-14, "{:?}", p.form);
+        let p = presolved(&tied, true);
+        assert!(p.stats.noise_costs > 0 && least(&p) > 1e-3, "{:?}", p.form);
+        // A cost that is not rounding, however small it is.
+        let p = presolved(&form(-0.2 + 1e-12), true);
+        assert!(
+            p.stats.noise_costs == 0 && least(&p) < 1e-10,
+            "{:?}",
+            p.form
+        );
     }
 
     /// The fuzzer's model (`discopt_benchmarks/scripts/oximo_fuzz`, `wide` 12175) in which an

@@ -37,6 +37,7 @@ pub mod persistent;
 pub mod presolve;
 pub mod primal;
 pub mod project;
+pub mod recession;
 pub mod refine;
 pub mod regularized_lu;
 pub mod scaled_problem;

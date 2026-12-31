@@ -1375,6 +1375,7 @@ pub(super) mod e2e {
             max_work: None,
             work_size: 0,
             nodes_before: 0,
+            boundless_nodes: usize::MAX,
         };
         let mut res = E2eResult {
             ran: true,

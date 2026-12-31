@@ -621,7 +621,7 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
-fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
+pub(crate) fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
     let given = opts.start.as_deref().and_then(|s| {
         let mut check = PointCheck::new(model).ok()?;
         check.check(s).ok()

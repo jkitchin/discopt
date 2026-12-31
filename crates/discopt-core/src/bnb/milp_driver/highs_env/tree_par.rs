@@ -612,7 +612,9 @@ fn coordinate(
         .saturating_sub(nodes);
     let stop = if closed || unbounded {
         None
-    } else if node_room < t as i64 {
+    } else if node_room < t as i64
+        || (lower == f64::NEG_INFINITY && nodes.max(0) as usize >= lim.boundless_nodes)
+    {
         Some(Stop::Nodes)
     } else if lim.max_open_nodes.is_some_and(|k| active > k as i64) {
         Some(Stop::OpenNodes)

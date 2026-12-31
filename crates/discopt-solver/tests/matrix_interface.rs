@@ -620,7 +620,8 @@ fn a_cost_that_nearly_cancels_does_not_run_for_ever() {
     }
 }
 
-/// Two more of that kind, which the MILP engine hands on to the search of nonlinear models.
+/// Two more of that kind, which the MILP engine handed on to the search of nonlinear models, and
+/// two that have an optimum, by the last digits of their numbers. Exact arithmetic tells which.
 #[test]
 fn a_search_after_the_lp_does_not_run_for_ever_either() {
     let open = |lo, hi| (VarType::Continuous, lo, hi);
@@ -642,17 +643,190 @@ fn a_search_after_the_lp_does_not_run_for_ever_either() {
         ],
         costs: vec![8.0, 0.1, -4.0, -0.9, -2.0],
     };
-    for model in [three, five] {
+    let ended = Dense {
+        vars: vec![FREE, FREE, open(-0.5, INF)],
+        rows: vec![
+            (-3.0, vec![3.0, -1.0, 1.0], INF),
+            (-INF, vec![-2.0, 0.1, 0.0], 1.1),
+        ],
+        costs: vec![1.5, -0.32999999999999996, 0.3],
+    };
+    let equation = Dense {
+        vars: vec![FREE, FREE, FREE, open(0.0, INF), open(0.0, 4.5)],
+        rows: vec![
+            (-3.55, vec![-2.0, 3.0, 0.1, 0.0, 0.0], -3.55),
+            (-2.0, vec![1.0, 0.0, 0.0, 3.0, 0.0], INF),
+            (-INF, vec![0.0, -2.0, -0.3, 0.0, 0.1], 5.25),
+        ],
+        costs: vec![-0.7, 4.1, 0.37, 2.0999999999999996, -0.1],
+    };
+    let models = [
+        (three, None),
+        (five, None),
+        (ended, Some(-1.23)),
+        (equation, Some(-9.135)),
+    ];
+    for (model, best) in models {
         let mut m = model.model();
         m.set_option("max_nodes", INF).unwrap();
         m.set_option("time_limit", 20.0).unwrap();
         for s in [m.solve().unwrap(), m.solve_lp().unwrap().outcome] {
             assert!(s.nodes <= 200, "{} nodes", s.nodes);
-            assert_eq!(s.status, SolveStatus::Unresolved);
+            let Some(best) = best else {
+                assert_eq!(s.status, SolveStatus::Unbounded);
+                continue;
+            };
+            assert_eq!(s.status, SolveStatus::Optimal);
+            assert!(near(s.objective.unwrap(), best, 1e-6), "{s:?}");
+            assert!(near(s.bound.unwrap(), best, 1e-6), "{s:?}");
         }
-        // A limit of the caller's is named as one.
-        m.set_option("max_nodes", 20.0).unwrap();
+        // A limit of the caller's is named as one. `m` keeps its proof.
+        let mut m = model.model();
+        m.set_option("max_nodes", 1.0).unwrap();
         assert_eq!(m.solve().unwrap().status, SolveStatus::NodeLimit);
+    }
+}
+
+/// A model that never finished: 30 seconds and 510,000 nodes, all with the same objective but for
+/// `1e-15`, and no bound. Presolve puts a cost on `a` that is only rounding, and `a` is integral.
+#[test]
+fn a_cost_of_rounding_on_an_integer_does_not_run_for_ever() {
+    let mut m = Model::new();
+    let a = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+    let b = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+    let c = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+    let d = m.add_var(VarType::Continuous, -INF, INF).unwrap();
+    let e = m.add_var(VarType::Continuous, -2.0, INF).unwrap();
+    m.add_constraint(10.05, 0.1 * a + 3.0 * d + 1.0 * e, 10.05)
+        .unwrap();
+    let cost = -0.2 * a + 1.0 * b - 4.5 * c - 6.0 * d;
+    m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+    m.set_option("time_limit", 20.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    assert!(near(s.objective.unwrap(), -28.6, 1e-6), "{s:?}");
+    assert!(near(s.bound.unwrap(), -28.6, 1e-6), "{s:?}");
+    assert!(s.nodes <= 100, "{} nodes", s.nodes);
+}
+
+/// Models whose costs are their rows times a number, but for the last digit. The rounding of the
+/// decimals decides whether there is an optimum, as told here by exact arithmetic. Each ran until
+/// its time was over.
+#[test]
+fn a_mixed_model_that_ties_but_for_rounding_has_an_answer() {
+    let open = |lo, hi| (VarType::Continuous, lo, hi);
+    let whole = |lo, hi| (VarType::Integer, lo, hi);
+    let bounded = [
+        (
+            Dense {
+                vars: vec![whole(4.0, INF), open(-INF, 7.0)],
+                rows: vec![(-INF, vec![0.7, 0.1], 4.499999999999999)],
+                costs: vec![-2.0999999999999996, -0.30000000000000004],
+            },
+            -13.5,
+        ),
+        (
+            Dense {
+                vars: vec![
+                    whole(-8.0, INF),
+                    open(-2.5, -2.5),
+                    whole(-INF, INF),
+                    open(-4.5, -1.5),
+                ],
+                rows: vec![
+                    (-INF, vec![0.1, 0.0, 0.7, 0.0], 1.4999999999999996),
+                    (-8.0, vec![0.0, 3.0, 0.0, 0.2], -8.0),
+                ],
+                costs: vec![
+                    -0.06999999999999999,
+                    2.0999999999999996,
+                    -0.48999999999999994,
+                    0.13999999999999999,
+                ],
+            },
+            -6.65,
+        ),
+    ];
+    for (model, best) in bounded {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+        assert!(near(s.objective.unwrap(), best, 1e-4), "{s:?}");
+        assert!(near(s.bound.unwrap(), best, 1e-4), "{s:?}");
+        assert!(s.nodes <= 5000, "{} nodes", s.nodes);
+    }
+    let without_end = [
+        Dense {
+            vars: vec![
+                FREE,
+                open(1.5, INF),
+                whole(-INF, INF),
+                FREE,
+                open(-3.0, -2.0),
+            ],
+            rows: vec![
+                (-0.45000000000000007, vec![0.2, 0.0, 0.1, 0.1, 0.0], INF),
+                (0.09999999999999998, vec![0.0, 3.0, 1.0, 0.0, 0.2], INF),
+            ],
+            costs: vec![
+                0.13999999999999999,
+                2.0999999999999996,
+                0.7699999999999999,
+                0.06999999999999999,
+                0.13999999999999999,
+            ],
+        },
+        // One dive goes down for ever.
+        Dense {
+            vars: vec![
+                open(-INF, 1.0),
+                open(-1.0, INF),
+                open(-3.0, INF),
+                whole(-INF, INF),
+            ],
+            rows: vec![
+                (-8.1, vec![0.2, 0.0, -0.3, 3.0], -8.1),
+                (-INF, vec![0.7, 0.7, 0.0, 0.0], -0.7),
+            ],
+            costs: vec![-0.35, -0.48999999999999994, -0.21, 2.0999999999999996],
+        },
+    ];
+    for model in without_end {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+        assert!(s.nodes <= 5000, "{} nodes", s.nodes);
+    }
+}
+
+/// Three equations over 30 binaries that no tree this small settles. The engine stops a node or
+/// so before the limit, and that was taken for a limit of its own: a second search began, with as
+/// many nodes again.
+#[test]
+fn a_node_limit_is_one_for_the_whole_solve() {
+    let mut dice = Dice(0x51);
+    let n = 30;
+    let rows = (0..3).map(|_| {
+        let row: Vec<f64> = (0..n).map(|_| dice.within(0, 99)).collect();
+        let half = (row.iter().sum::<f64>() / 2.0).floor();
+        (half, row, half)
+    });
+    let model = Dense {
+        rows: rows.collect(),
+        vars: vec![(VarType::Binary, 0.0, 1.0); n],
+        costs: vec![1.0; n],
+    };
+    let mut m = model.model();
+    m.set_option("deterministic", 1.0).unwrap();
+    for limit in [50.0, 200.0] {
+        m.set_option("max_nodes", limit).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::NodeLimit, "{s:?}");
+        assert!(s.nodes as f64 <= limit, "{} of {limit}", s.nodes);
     }
 }
 

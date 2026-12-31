@@ -39,6 +39,7 @@ use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
+use crate::lp::simplex::recession::Program;
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::scaling::MAX_LINE_RANGE;
 use crate::lp::simplex::sparse::SparseCols;
@@ -7017,6 +7018,49 @@ thread_local! {
     static WATCHED_ROOT: std::cell::RefCell<Option<WatchedRoot>> = const { std::cell::RefCell::new(None) };
 }
 
+/// What a MILP search does where the relaxation gives it no lower bound.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum WithoutBound {
+    /// It goes on.
+    GoOn,
+    /// It stops after so many nodes, as at a node limit. An integer column without bounds and a
+    /// cost that goes down for ever keep a search busy for as long as it may run, and it proves
+    /// nothing by that. The caller can look for the direction that has no end.
+    StopAfter(usize),
+    /// It takes the model as it is, without presolve, and proves the bounds of its nodes in exact
+    /// arithmetic where floating point does not. Where a cost ties with the rows but for
+    /// rounding, no other bound may exist.
+    Prove,
+}
+
+thread_local! {
+    static WITHOUT_BOUND: std::cell::Cell<WithoutBound> =
+        const { std::cell::Cell::new(WithoutBound::GoOn) };
+}
+
+/// Ends what [`without_bound`] began.
+#[must_use = "it holds only while this lives"]
+pub struct WithoutBoundGuard(WithoutBound);
+
+impl Drop for WithoutBoundGuard {
+    fn drop(&mut self) {
+        WITHOUT_BOUND.set(self.0);
+    }
+}
+
+/// Have the MILP searches of this thread do `what` where they have no lower bound.
+pub fn without_bound(what: WithoutBound) -> WithoutBoundGuard {
+    WithoutBoundGuard(WITHOUT_BOUND.replace(what))
+}
+
+/// What [`without_bound`] asks of this search. A heuristic's has no part in it.
+fn asked_without_bound() -> WithoutBound {
+    match in_sub_mip() {
+        true => WithoutBound::GoOn,
+        false => WITHOUT_BOUND.get(),
+    }
+}
+
 /// What [`with_root_basis`] saw.
 pub struct RootBasisReport {
     /// The status of each input column in the first root LP's basis, -1 where presolve had
@@ -8148,7 +8192,21 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
             .then(|| basic_mask(basis, ctx.n_w))
             .flatten(),
     };
-    ns_ladder(&d, y, l, u)
+    ns_ladder(&d, y, l, u).or_else(|| {
+        let program = Program {
+            a: ctx.csc_rc,
+            m: ctx.m_w,
+            n: ctx.n_w,
+            c: ctx.c_w,
+            l,
+            u,
+            b: ctx.b_w,
+        };
+        let deadline = ctx.simplex.deadline;
+        (ctx.exact_bounds)
+            .then(|| program.exact_bound(basis, deadline))
+            .flatten()
+    })
 }
 
 /// A proven lower bound on `min cx, A x = b, l <= x <= u` from its optimal solve `r`, by the
@@ -9466,6 +9524,9 @@ fn solve_presolved(
     reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
     use crate::bnb::milp_presolve::presolve_locked;
+    if asked_without_bound() == WithoutBound::Prove {
+        return None;
+    }
     assert_implied_subset(opts);
     let ns = opts.n_struct.min(n);
     let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
@@ -9483,7 +9544,7 @@ fn solve_presolved(
     // reset zeroed a phase recorded here, so a presolve that spent the whole budget
     // read as 0 ms in `DISCOPT_PROFILE` (measured: nsrand-ipx, 17 s of presolve, no
     // `MilpPresolve` line). Recorded after the search, with the presolve counters.
-    let mut p = {
+    let presolved = |bounded: bool| {
         presolve_locked(
             &rf,
             PRESOLVE_FEASTOL,
@@ -9494,8 +9555,29 @@ fn solve_presolved(
                 .filter(|t| t.is_finite() && *t >= 0.0)
                 .map(|t| t0 + std::time::Duration::from_secs_f64(t)),
             locked.as_deref(),
+            bounded,
         )
     };
+    // Only so is a cost that is rounding told from one as small that has no end.
+    let relaxation_is_bounded = || {
+        let left = clock_from(opts, t0).time_limit_s.filter(|t| t.is_finite());
+        let end = left.map(std::time::Duration::from_secs_f64);
+        let end = end.and_then(|t| crate::clock::Instant::now().checked_add(t));
+        Program {
+            a: csc,
+            m,
+            n,
+            c,
+            l,
+            u,
+            b,
+        }
+        .is_bounded(end)
+    };
+    let mut p = presolved(false);
+    if p.stats.noise_costs > 0 && !p.infeasible && !in_sub_mip() && relaxation_is_bounded() {
+        p = presolved(true);
+    }
     let presolve_dur = presolve_t0.elapsed();
     // Diagnostic: write the reduced problem as free MPS, so another solver's presolve can
     // show what is left to remove (gap plan §12.36).
@@ -15313,6 +15395,7 @@ fn solve_milp_node_search(
                 opts,
                 simplex: &node_simplex,
                 sb_active,
+                exact_bounds: asked_without_bound() == WithoutBound::Prove,
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
                 prune_above: None,
                 improve_dive: improve_batch,
@@ -15460,6 +15543,10 @@ fn solve_milp_node_search(
                     max_work: opts.max_work,
                     work_size: m + n,
                     nodes_before: tm.stats().total_nodes,
+                    boundless_nodes: match asked_without_bound() {
+                        WithoutBound::StopAfter(nodes) => nodes,
+                        _ => usize::MAX,
+                    },
                     submip: in_sub_mip(),
                     iters_before: lp_iters as i64,
                     root_solves,
@@ -17147,6 +17234,8 @@ struct NodeCtx<'a> {
     /// so a single dense, degenerate relaxation cannot overrun the time budget.
     simplex: &'a SimplexOptions,
     sb_active: bool,
+    /// [`WithoutBound::Prove`].
+    exact_bounds: bool,
     /// Incumbent value at batch start (for the strong-branch prunable check).
     inc_snapshot: Option<f64>,
     /// The cutoff a node LP stopped at `simplex.objective_bound` must be proved

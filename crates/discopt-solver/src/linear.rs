@@ -9,9 +9,9 @@ use crate::separate::Hooks;
 use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
-    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, HookedNode,
-    MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpResult,
-    MilpStatus, MilpStop,
+    lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked, with_root_basis, without_bound,
+    HookedNode, MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions,
+    MilpResult, MilpStatus, MilpStop, WithoutBound,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -30,6 +30,7 @@ use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::gomory::GomoryCut;
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
+use discopt_core::lp::simplex::recession::{End, Program};
 use discopt_core::lp::simplex::{
     start_from_statuses, LpSolve, LpStatus, SimplexOptions, SparseCols,
 };
@@ -68,6 +69,8 @@ const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
 /// Nodes for the feasible point an unbounded answer needs.
 const POINT_NODES: usize = 2000;
+/// Nodes of a search without any bound before it is asked whether the objective has an end.
+const BOUNDLESS_NODES: usize = 1000;
 /// A component of a ray below this is noise of the LP that found it.
 const RAY_NOISE: f64 = 1e-9;
 /// A row that a ray moves by less than this share of its terms is taken to stay where it is.
@@ -518,6 +521,7 @@ struct Milp {
 }
 
 /// What one engine run is given besides the problem.
+#[derive(Clone)]
 struct Run<'a> {
     c: &'a [f64],
     l: &'a [f64],
@@ -927,6 +931,7 @@ impl Milp {
             monitor.borrow_mut().step(nodes, open, sign * bound, best);
         };
         let mut stop = MilpStop::None;
+        let mut no_end = false;
         let mut bound = f64::NEG_INFINITY;
         let mut infeasible = self.empty;
         if !infeasible {
@@ -939,16 +944,16 @@ impl Milp {
                 hooks,
                 ..self.whole(self.most_nodes(opts, hooks), left(deadline))
             };
-            let r = match &opts.memory {
-                None => self.run(run, opts),
+            let (r, endless) = match &opts.memory {
+                None => self.searched(run, opts, deadline),
                 Some(memory) => {
                     let start = memory.basis().map(|b| self.started(model, &b));
-                    let (r, root) = with_root_basis(start, || self.run(run, opts));
+                    let (r, root) = with_root_basis(start, || self.searched(run, opts, deadline));
                     if root.used {
                         memory.basis_used();
                     }
                     if let Some(found) = root.found {
-                        memory.keep_basis(self.named(model, &found, &r.x));
+                        memory.keep_basis(self.named(model, &found, &r.0.x));
                     }
                     r
                 }
@@ -958,6 +963,7 @@ impl Milp {
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
             answer.nodes = r.nodes;
             stop = r.stop;
+            no_end = endless;
             infeasible = r.status == MilpStatus::Infeasible;
             answer.infeasible_how = r.infeasible_provenance();
             if !infeasible {
@@ -1004,7 +1010,11 @@ impl Milp {
         } else {
             match stop {
                 MilpStop::Time => SolveStatus::TimeLimit,
-                MilpStop::Nodes if answer.nodes < opts.max_nodes => SolveStatus::Unresolved,
+                // The engine stops up to a round before its limit: its nodes do not tell whose
+                // limit it was.
+                MilpStop::Nodes if no_end || self.most_nodes(opts, hooks) < opts.max_nodes => {
+                    SolveStatus::Unresolved
+                }
                 MilpStop::Nodes | MilpStop::OpenNodes => SolveStatus::NodeLimit,
                 MilpStop::Interrupted => SolveStatus::Interrupted,
                 _ => SolveStatus::Unresolved,
@@ -1014,7 +1024,7 @@ impl Milp {
             && !infeasible
             && bound == f64::NEG_INFINITY
             && hooks.points.is_none()
-            && self.endless(opts, deadline)
+            && (no_end || self.endless(opts, deadline))
         {
             if best.is_none() {
                 best = self.any_point(&mut check, opts, deadline);
@@ -1128,7 +1138,22 @@ impl Milp {
             },
             opts,
         );
-        r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u, deadline)
+        let found = r.obj < 0.0 && r.x.len() >= self.n_struct;
+        found && self.is_ray(&r.x, &l, &u, deadline)
+            || self.is_endless_by_rounding(&l, &u, deadline)
+    }
+
+    /// The same where the direction improves the objective by less than an LP in floating point
+    /// can see.
+    fn is_endless_by_rounding(&self, l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
+        let End::Ray(ray) = self.program().solved_end(deadline) else {
+            return false;
+        };
+        let mut d = vec![BigRational::zero(); self.n_struct];
+        for (j, v) in ray.into_iter().filter(|(j, _)| *j < self.n_struct) {
+            d[j] = v;
+        }
+        self.keeps_everything(&d, l, u)
     }
 
     /// Any point the model accepts.
@@ -1288,6 +1313,19 @@ impl Milp {
             })
     }
 
+    /// The relaxation.
+    fn program(&self) -> Program<'_> {
+        Program {
+            a: &self.a,
+            m: self.m,
+            n: self.n,
+            c: &self.c,
+            l: &self.l,
+            u: &self.u,
+            b: &self.b,
+        }
+    }
+
     /// This problem as it is, under a node and a time limit.
     fn whole(&self, max_nodes: usize, time: Option<Duration>) -> Run<'_> {
         Run {
@@ -1302,6 +1340,55 @@ impl Milp {
             seed: None,
             hooks: Asked::default(),
         }
+    }
+
+    /// [`Self::run`] of the whole model, and whether it ended because the objective has no end
+    /// ([`Self::endless`]). A search with an integer that has no bound can split it for ever on
+    /// the way there, each point better than the last by a rounding.
+    fn searched(
+        &self,
+        run: Run,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> (MilpResult, bool) {
+        let sides = self.l.iter().zip(&self.u).take(self.n_struct);
+        let open = sides.into_iter().any(|(l, u)| *l <= -INF || *u >= INF);
+        // Without an integer the next node is the same LP again.
+        let nodes = match run.integer.is_empty() {
+            true => 1,
+            false => BOUNDLESS_NODES,
+        };
+        if !open || run.hooks.points.is_some() || run.max_nodes <= nodes {
+            return (self.run(run, opts), false);
+        }
+        let mut first = {
+            let _stop = without_bound(WithoutBound::StopAfter(nodes));
+            self.run(run.clone(), opts)
+        };
+        if first.stop != MilpStop::Nodes || first.nodes >= run.max_nodes {
+            return (first, false);
+        }
+        if self.endless(opts, deadline) {
+            return (first, true);
+        }
+        let _prove = without_bound(match self.program().solved_end(deadline) {
+            End::Bounded => WithoutBound::Prove,
+            _ => WithoutBound::GoOn,
+        });
+        let held = first.obj.is_finite() && first.x.len() >= self.n_struct;
+        first.x.truncate(self.n_struct);
+        let mut second = self.run(
+            Run {
+                max_nodes: run.max_nodes - first.nodes,
+                time: left(deadline),
+                seed: held.then_some(first.x).or(run.seed),
+                ..run
+            },
+            opts,
+        );
+        second.nodes += first.nodes;
+        second.lp_iters += first.lp_iters;
+        (second, false)
     }
 
     fn run(&self, run: Run, opts: &SolveOptions) -> MilpResult {

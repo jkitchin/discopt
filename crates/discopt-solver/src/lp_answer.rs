@@ -275,8 +275,13 @@ impl Model {
             };
             let Some((vertex, ending)) = solved else {
                 let left = |t: Duration| t.saturating_sub(begun.elapsed());
+                let time_limit = opts.time_limit.map(left);
+                // `solve` would make its program and its checks before it looks at the clock.
+                if time_limit == Some(Duration::ZERO) {
+                    return Ok(crate::unstarted(model, opts));
+                }
                 let opts = SolveOptions {
-                    time_limit: opts.time_limit.map(left),
+                    time_limit,
                     ..opts.clone()
                 };
                 return crate::solve(model, &opts);
