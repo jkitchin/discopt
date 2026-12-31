@@ -484,6 +484,8 @@ pub(crate) fn by_faces(
         }
     };
     let (mut least, mut nodes, mut local) = (f64::INFINITY, 0, [0; 3]);
+    // A face is a part of the box, also one that has a single point and needs no search.
+    let mut parts = 0;
     // The rest of the time is for a search of the box.
     let half = opts.time_limit.map(|t| clock::budget(t / 2));
     for (k, &(j, end)) in own.faces.iter().enumerate() {
@@ -505,6 +507,7 @@ pub(crate) fn by_faces(
         let s = solve(&face, &inner).ok()?;
         drop(part);
         nodes += s.nodes;
+        parts += s.nodes.max(1);
         let more = [s.local_calls, s.local_improvements, s.local_iterations];
         (local.iter_mut().zip(more)).for_each(|(sum, n)| *sum += n);
         if s.bound_contradicted {
@@ -548,7 +551,7 @@ pub(crate) fn by_faces(
         bound: Some(sign * value.map_or(bound, |v| v.min(bound))),
         solutions: usize::from(best.is_some()),
         x: best.map(|p| p.x),
-        nodes,
+        nodes: parts,
         rejected_points: 0,
         local_calls: local[0],
         local_improvements: local[1],
@@ -818,6 +821,17 @@ mod tests {
             closed >= 50 && negative >= 20,
             "{closed} closed, {negative} negative"
         );
+    }
+
+    /// `-x^2` over `[-1, 1]` has two faces, a point each: the box was split, and says so.
+    #[test]
+    fn a_face_with_one_point_counts_as_a_node() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, -1.0, 1.0).unwrap();
+        m.set_objective(Minimize, -1.0 * x * x).unwrap();
+        let s = crate::solve(&whole(&m), &SolveOptions::default()).unwrap();
+        assert_eq!((s.status, s.nodes), (SolveStatus::Optimal, 2));
+        assert_eq!(s.objective, Some(-1.0));
     }
 
     /// Without the faces the tree splits the ray on which the least value 0 is taken.

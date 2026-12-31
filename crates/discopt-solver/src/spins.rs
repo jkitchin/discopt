@@ -548,6 +548,7 @@ mod tests {
         let terms = of_signs(&polynomial(40, 6000, &[4], 23));
         let spins = Spins::of(&terms).unwrap();
         let soon = Instant::now().checked_add(std::time::Duration::from_millis(50));
-        assert!(spins.search(i32::MAX, 0, 2, soon).is_none());
+        let threads = if threads_available() { 2 } else { 1 };
+        assert!(spins.search(i32::MAX, 0, threads, soon).is_none());
     }
 }

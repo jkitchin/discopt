@@ -1161,9 +1161,11 @@ mod tests {
         let split = Plan::within(&steps.others, 8, 1 << (widest - 3)).unwrap();
         assert!(whole.parts.len() == 1 && split.parts.len() > 2);
         assert!(split.cells > whole.cells);
+        // WASI starts no thread, and `eliminated` asks for none there.
+        let threads: &[usize] = if threads_available() { &[1, 3] } else { &[1] };
         let mut looked = 0;
         for plan in [&whole, &split] {
-            for threads in [1, 3] {
+            for &threads in threads {
                 for (value, x) in [
                     steps.solve::<i16>(plan, threads, None).unwrap(),
                     steps.solve::<i32>(plan, threads, None).unwrap(),
@@ -1177,7 +1179,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(looked, 12);
+        assert_eq!(looked, 6 * threads.len());
     }
 
     /// What is taken and what is not: 1e9 entries of tables over at most 23 variables, whose
