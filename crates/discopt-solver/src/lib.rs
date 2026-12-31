@@ -70,6 +70,7 @@ mod routes;
 mod separate;
 mod shares;
 mod shrink;
+mod spins;
 mod structure;
 mod surrogate;
 mod symmetry;

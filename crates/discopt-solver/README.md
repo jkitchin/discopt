@@ -50,6 +50,10 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.
+- Polynomials over 0/1 variables without constraints (QUBO, max-cut, spin glasses and higher
+  degrees) solved exactly and in whole numbers where their structure allows it: by eliminating
+  the variables where few of them meet at a time, and by fixing signs where nearly all meet
+  and there are at most 64.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

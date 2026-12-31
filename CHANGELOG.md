@@ -18,6 +18,13 @@ The release procedure that produces these entries is documented in
   `sporttournament40` to `50`, which no solver listed there has closed, are proved in 2 s to 2 minutes. Of the 112 MINLPLib
   models of this kind 71 are proved in 10 s on one thread, 65 before, and none is lost.
 
+- **Dense polynomials over 0/1 variables are solved exactly too.** Where nearly all of up to 64 variables meet in products and none
+  is held by a constraint, elimination is hopeless and the general search has weak bounds. The Rust solver now writes such a model
+  in variables of -1 and 1 and fixes them one by one, with the sum of the remaining coefficients as the bound. It estimates the
+  work first and takes the cheaper of the two methods, or neither. Of 24 random dense models of degree 2 to 4 with 25 to 60
+  variables, 17 are proved in 10 s on one thread, 6 before. Of MINLPLib's `autocorr_bern*`, `35-35fix` and `40-40`, which no solver
+  listed there has closed, take 1.4 s on one thread and 4 s on four.
+
 ### Fixed
 
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a

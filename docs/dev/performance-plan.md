@@ -33774,4 +33774,39 @@ One run each, on 4 cores of which another program used two. The optima are MINLP
 
 **Two files, one problem.** `ndcc14persp` and `ndcc16persp` are `ndcc14` and `ndcc16` with the delay row of each arc in its perspective form. All 252 and 318 linear rows and all bounds are equal, and on each arc both forms allow the same flows and delays, with the switch on and off. Gurobi has closed the plain files, at 110.3275823 and 112.0714830. Their points satisfy the perspective files to 4e-10 and are better than the best ones listed there (111.26974 and 113.5459483), so those two are closed as well, by Gurobi's bound and not by one of ours. They are not in the count below. `pooling_sppa0stp` looks like a third (`pooling_sppa0pq` is closed at the same value); its rows were not compared.
 
-That makes 9 open models with a proof, 6 of them from the solver itself.
+That makes 9 open models with a proof, 6 of them from the solver itself. Section 303 has nine more.
+
+## 303. Dense 0/1 polynomials: fixing signs (2026-12-31)
+
+*Hypothesis.* Where nearly all variables of a 0/1 polynomial meet, elimination takes 2^n and the linear relaxation of the products is worthless (`autocorr_bern50-50` after 10 s: bound -6177600 and a point worth 0, where the optimum is -168296). In variables of -1 and 1 the bound `constant - sum of |other coefficients|` costs a few additions per monomial and rises by itself as fixed variables merge monomials.
+
+*Entry experiment*, a program in C on the real files: it reproduces the known optima of 9 closed `autocorr_bern` models. On the 40-variable one nothing is cut before place 26, and then the tree ends within 4 places, about 2^(0.65 n) nodes. It proves five models that no solver listed has closed. A second program with another order, without the reversal symmetry, and on polynomials expanded separately and compared term by term has the same five values:
+
+| model | optimum | best bound listed | nodes | second program, 4 threads |
+|---|---|---|---|---|
+| `autocorr_bern35-35fix` | -41068 | -71355.8 | 6.2e6 | 0.2 s |
+| `autocorr_bern40-40` | -68064 | -78364.8 | 7.1e7 | 2.7 s |
+| `autocorr_bern45-45` | -112916 | -142414.8 | 5.5e8 | 28 s |
+| `autocorr_bern50-38` | -233432 | -270364.0 | 6.1e9 | 216 s |
+| `autocorr_bern50-50` | -168296 | -246094.1 | 5.3e9 | 422 s |
+
+The last two and part of the third shared the machine with a build. The models with both numbers equal are *not* the low-autocorrelation problem whose optima are published up to length 66: they have more quartic terms, and their optima are not its optima.
+
+**Now** `spins.rs` is asked where elimination refuses or would take over a second, and the cheaper one runs. It orders the variables by their weight in the monomials already touched, fixes one variable for each independent flip of signs that changes no monomial (the kernel of a matrix over GF(2)), starts from the point of a tabu search, estimates its work by 400 random dives (Knuth 1975) against half of the time left, and shares the first 12 places out over the threads. At most 64 variables, whole numbers of 32 bits, no switch: the answer is exact, and the point's value is asserted.
+
+*Panel*, 10 s, one thread, elimination alone against both:
+
+| models | proved before | now | lost | values that differ |
+|---|---|---|---|---|
+| 24 random dense ones (degree 2 to 4, 25 to 60 variables, coefficients to 20) | 6 | 17 | 0 | 0 |
+| 112 of MINLPLib without constraints, all 0/1 | 71 | 72 | 0 | 0 |
+
+The gain is on the random models, so it is not one of a benchmark. All 13 values of theirs that come from fixing signs were confirmed by the second program. In 60 s `autocorr_bern40-40` takes 4.1 s on four threads, and `40-30` 4.8 s on one, where elimination took 17 s. No model of the 112 became slower by 0.3 s.
+
+*Falsified on the way*, all on the 40-variable model: packing frustrated triangles into the bound cuts the nodes 32-fold and takes 7 times as long; exact minima of the part not yet fixed (Russian dolls) save a quarter of the nodes for 72 s of preparation; bounds from the quadratic form of each lag are better at the root and hardly move when variables are fixed.
+
+*Not solved*: 55 variables would take about an hour and 60 most of a day. That needs a bound that cuts before two thirds of the variables are fixed.
+
+**`hadamard_6` to `hadamard_9`: proved, and not for the solver.** The objective is the determinant of a 0/1 matrix. A search over its rows, with the determinant of their Gram matrix as the bound, proves 9, 32, 56 and 144 in under 40 s. These are the long known maximal determinants (OEIS A003432). The method fits nothing else, so it stays out.
+
+Open models with a proof: 18, of which 8 come from the solver itself, and 11 have no proof elsewhere that is known here.

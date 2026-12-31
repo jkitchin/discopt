@@ -828,7 +828,8 @@ pub enum SolveMethod {
     Convex,
     /// A [`LocalSolver`] alone ([`first_point`]).
     Local,
-    /// Elimination, for a polynomial over 0/1 variables (the `discopt-solver` crate).
+    /// Elimination or fixing signs, for a polynomial over 0/1 variables without constraints
+    /// (the `discopt-solver` crate).
     Boolean,
     /// DIRECT, which evaluates points only (the `discopt-solver` crate).
     Direct,

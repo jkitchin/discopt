@@ -15,6 +15,7 @@
 //! threads fill one, and the choices are kept for a part of the order at a time ([`Plan`]).
 
 use crate::poly::{exact, Poly};
+use crate::spins;
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock;
@@ -53,7 +54,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let case = Case::of(model)?;
     let (terms, scale) = integers(&case.objective)?;
-    let choice = least(&terms, deadline, opts.tree_threads())?;
+    let Least { choice, nodes, how } = least(&terms, deadline, opts.tree_threads())?;
     let mut value = BigRational::zero();
     for (vars, &c) in &terms {
         if vars.iter().all(|v| choice.get(v) == Some(&true)) {
@@ -78,7 +79,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
     let bound = sign * bound.min(sign * point.objective);
     if let Some(log) = &opts.log {
         log.line(&format!(
-            "solved by elimination: objective {:.9e}",
+            "solved by {how}: objective {:.9e}",
             point.objective
         ));
     }
@@ -88,7 +89,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
         objective: Some(point.objective),
         x: Some(point.x),
         bound: Some(bound),
-        nodes: 0,
+        nodes: usize::try_from(nodes).unwrap_or(usize::MAX),
         rejected_points: 0,
         local_calls: 0,
         local_improvements: 0,
@@ -223,7 +224,7 @@ pub(crate) fn flattened(p: Poly, binary: &dyn Fn(usize) -> bool) -> Poly {
 }
 
 /// Coefficients by set of variables, in increasing order.
-type Terms = BTreeMap<Vec<usize>, i64>;
+pub(crate) type Terms = BTreeMap<Vec<usize>, i64>;
 
 /// `p` times a whole number that makes its coefficients whole, and that number.
 fn integers(p: &Poly) -> Option<(Terms, BigRational)> {
@@ -279,8 +280,56 @@ struct Table<T> {
 /// The variables in the order they go, and with whom each met when it did.
 type Order = Vec<(usize, Vec<usize>)>;
 
-/// An optimal 0/1 value of each variable, or `None` when it would take too much.
-fn least(terms: &Terms, deadline: Option<Instant>, threads: usize) -> Option<HashMap<usize, bool>> {
+/// An optimal 0/1 value of each variable, and what found it.
+struct Least {
+    choice: HashMap<usize, bool>,
+    nodes: u64,
+    how: &'static str,
+}
+
+/// By elimination or, where that would take too much or longer, by [`spins`]. `None` when
+/// both would take too much.
+fn least(terms: &Terms, deadline: Option<Instant>, threads: usize) -> Option<Least> {
+    let by_signs = |other: Option<f64>| {
+        let found = spins::least(terms, deadline, threads, other)?;
+        Some(Least {
+            choice: found.choice,
+            nodes: found.nodes,
+            how: "fixing signs",
+        })
+    };
+    let mut seconds = None;
+    let choice = eliminated(terms, deadline, threads, &mut |own| {
+        seconds = Some(own);
+        // The other one takes a moment to say what it needs.
+        own < 1.0
+    });
+    if let Some(choice) = choice {
+        return Some(Least {
+            choice,
+            nodes: 0,
+            how: "elimination",
+        });
+    }
+    by_signs(seconds).or_else(|| {
+        seconds?;
+        let choice = eliminated(terms, deadline, threads, &mut |_| true)?;
+        Some(Least {
+            choice,
+            nodes: 0,
+            how: "elimination",
+        })
+    })
+}
+
+/// An optimal 0/1 value of each variable by elimination, or `None` when it would take too
+/// much or `go` refuses the seconds that it would take.
+fn eliminated(
+    terms: &Terms,
+    deadline: Option<Instant>,
+    threads: usize,
+    go: &mut dyn FnMut(f64) -> bool,
+) -> Option<HashMap<usize, bool>> {
     let mut meets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for vars in terms.keys() {
         for &v in vars {
@@ -321,7 +370,8 @@ fn least(terms: &Terms, deadline: Option<Instant>, threads: usize) -> Option<Has
         false => 1,
     };
     let rate = CELLS_PER_SECOND * threads as f64;
-    if left.is_some_and(|t| plan.cells as f64 / rate > 0.5 * t) {
+    let seconds = plan.cells as f64 / rate;
+    if left.is_some_and(|t| seconds > 0.5 * t) || !go(seconds) {
         return None;
     }
     let (best, x) = match bytes {
@@ -1114,7 +1164,7 @@ mod tests {
             *terms.entry(vec![i.min(j), i.max(j)]).or_default() += 2;
         }
         assert!(unchanged_by_flipping(&terms));
-        let x = least(&terms, None, 1).unwrap();
+        let x = least(&terms, None, 1).unwrap().choice;
         let cut = (0..n).filter(|&i| x[&i] != x[&((i + 1) % n)]).count();
         assert_eq!((x.len(), cut), (n, n - 1));
         *terms.get_mut(&vec![0]).unwrap() += 1;
