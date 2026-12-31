@@ -614,15 +614,17 @@ fn coordinate(
         None
     } else if node_room < t as i64 {
         Some(Stop::Nodes)
+    } else if lower == f64::NEG_INFINITY && nodes.max(0) as usize >= lim.boundless_nodes {
+        Some(Stop::NoBound)
     } else if lim.max_open_nodes.is_some_and(|k| active > k as i64) {
         Some(Stop::OpenNodes)
     } else {
-        // A worker out of its node share only waits for the next one; a worker with no
+        // A worker out of its node share only waits for the next one, and whether the tree has a
+        // bound is asked above, of all of them; a worker with no
         // incumbent at the stall guard is overruled by one that holds a point.
-        slots
-            .iter()
-            .filter_map(|s| s.stop)
-            .find(|s| !(*s == Stop::Nodes || (*s == Stop::Stall && best.is_some())))
+        slots.iter().filter_map(|s| s.stop).find(|s| {
+            !(matches!(s, Stop::Nodes | Stop::NoBound) || (*s == Stop::Stall && best.is_some()))
+        })
     };
     if closed || unbounded || stop.is_some() {
         order.done = true;

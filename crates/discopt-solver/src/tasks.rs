@@ -31,9 +31,9 @@ const LOCAL_MAX: Duration = Duration::from_secs(5);
 /// minimised or maximised.
 #[derive(Clone, Debug)]
 pub struct Multipliers {
-    model: u64,
-    by_constraint: Vec<Option<f64>>,
-    by_variable: Vec<Option<f64>>,
+    pub(crate) model: u64,
+    pub(crate) by_constraint: Vec<Option<f64>>,
+    pub(crate) by_variable: Vec<Option<f64>>,
 }
 
 impl Multipliers {
@@ -131,6 +131,17 @@ impl Model {
                 .multipliers_at(&x[..model.n_vars], &model, time),
         };
         let (rows, reduced) = found.ok_or(ModelError::NoPoint)?;
+        Ok(self.by_slot(&places, rows, reduced))
+    }
+
+    /// The duals of the rows and the reduced costs of the columns that this model became, as
+    /// those of its constraints and variables.
+    pub(crate) fn by_slot(
+        &self,
+        places: &Places,
+        rows: Vec<f64>,
+        reduced: Vec<f64>,
+    ) -> Multipliers {
         let mut out = Multipliers {
             model: self.id,
             by_constraint: vec![None; self.constraints.len()],
@@ -144,7 +155,7 @@ impl Model {
         for (&slot, d) in places.columns.iter().zip(reduced) {
             out.by_variable[slot] = self.vars[slot].and(Some(d));
         }
-        Ok(out)
+        out
     }
 
     /// How the solution of `at`, an outcome of this model as it is now, moves with a side

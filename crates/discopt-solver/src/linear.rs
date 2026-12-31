@@ -10,8 +10,9 @@ use discopt_core::bnb::branching::BranchRule;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::milp_driver::{
     lp_has_no_point, lp_proven_infeasible, lp_safe_bound, solve_milp_node_hooked,
-    stop_without_exact_point, takes_seed, with_root_basis, HookedNode, MilpLazyHook,
+    stop_without_exact_point, takes_seed, with_root_basis, without_bound, HookedNode, MilpLazyHook,
     MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpResult, MilpStatus, MilpStop,
+    WithoutBound,
 };
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::pool::SelectionStrategy;
@@ -30,7 +31,10 @@ use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::gomory::GomoryCut;
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
-use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
+use discopt_core::lp::simplex::recession::{End, Program};
+use discopt_core::lp::simplex::{
+    start_from_statuses, LpSolve, LpStatus, SimplexOptions, SparseCols,
+};
 use discopt_core::presolve::extract_linear_rows;
 use discopt_core::presolve::obbt::extract_linear_coeffs;
 use num_rational::BigRational;
@@ -44,9 +48,11 @@ use std::time::Duration;
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;
 const VERTEX_PIVOTS: usize = 100_000;
+/// Most nodes for a linear model without integers.
+pub(crate) const LP_NODES: usize = 100;
 /// The bound of a variable that was given none (`DEFAULT_VARIABLE_BOUND` in Python). One below
 /// it was written, and the LP that ignores it can be unbounded where the model is not.
-const OPEN_SIDE: f64 = 9.999e19;
+pub(crate) const OPEN_SIDE: f64 = 9.999e19;
 /// Seconds the root cuts may take: half of the time limit and at most this, and half of
 /// that while there is no feasible point. An hour's limit is for the search.
 const ROOT_CUT_TIME_MAX: f64 = 10.0;
@@ -56,7 +62,7 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
-const INT_TOL: f64 = 1e-5;
+pub(crate) const INT_TOL: f64 = 1e-5;
 /// Nodes, and share of the time limit, for completing a start.
 const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
@@ -65,6 +71,8 @@ const START_SHARE: f64 = 0.1;
 const OTHERS_NODES: usize = 10;
 /// Nodes for the feasible point an unbounded answer needs.
 const POINT_NODES: usize = 2000;
+/// Nodes of a search without any bound before it is asked whether the objective has an end.
+const BOUNDLESS_NODES: usize = 1000;
 /// A component of a ray below this is noise of the LP that found it.
 const RAY_NOISE: f64 = 1e-9;
 /// A row that a ray moves by less than this share of its terms is taken to stay where it is.
@@ -270,12 +278,39 @@ pub struct Vertex {
     pub pivots: usize,
 }
 
+/// What the simplex method ended on beside its [`Vertex`], by variable and by constraint of the
+/// model.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    /// Where each variable stands in the optimal basis, a code of
+    /// [`Basis`](discopt_core::lp::basis::Basis). Empty without an optimum.
+    pub(crate) columns: Vec<i8>,
+    /// Where the slack of each constraint stands.
+    pub(crate) rows: Vec<i8>,
+    /// The direction that was proved to improve the objective without end.
+    pub(crate) ray: Option<Vec<f64>>,
+    /// Multipliers of the constraints that prove that there is no solution, up to their
+    /// common sign.
+    pub(crate) farkas: Option<Vec<f64>>,
+    /// The basis by name, for the next solve.
+    pub(crate) by_name: Option<RootBasis>,
+}
+
 /// Solve a linear program by the simplex method, to a vertex and its duals.
 ///
 /// `Ok(None)` for a model that is not one, and where a check fails: of the point against the
 /// model, of the bound of the duals against the gaps of `opts`, or of the ray of an unbounded
 /// one. [`crate::solve`] has other ways to go on. A start in `opts` is not used.
 pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>, BuildRefusal> {
+    Ok(solve_lp_from(model, opts, None)?.map(|(vertex, _)| vertex))
+}
+
+/// [`solve_lp`] from the basis `start`, with what else it ended on.
+pub(crate) fn solve_lp_from(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    start: Option<&RootBasis>,
+) -> Result<Option<(Vertex, Ending)>, BuildRefusal> {
     let _scope = opts.scope();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
@@ -292,9 +327,24 @@ pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>
     };
     let _watching = clock::watch(opts.interrupt.clone());
     let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
-    let found = lp.vertex(&mut check, opts, deadline);
-    if let Some(found) = &found {
-        debug::at_once("linear", model, &found.solution);
+    let start = start.map(|b| lp.started(model, b));
+    let mut found = lp.vertex(&mut check, opts, deadline, start.as_deref());
+    if let Some((vertex, ending)) = &mut found {
+        debug::at_once("linear", model, &vertex.solution);
+        if let (Some(x), false) = (&vertex.solution.x, ending.columns.is_empty()) {
+            let statuses: Vec<i8> = (ending.columns.iter())
+                .chain(
+                    ending
+                        .rows
+                        .iter()
+                        .zip(&lp.kept)
+                        .filter(|r| *r.1)
+                        .map(|r| r.0),
+                )
+                .copied()
+                .collect();
+            ending.by_name = Some(lp.named(model, &statuses, x));
+        }
     }
     Ok(found)
 }
@@ -436,6 +486,13 @@ fn exact(v: f64) -> BigRational {
     BigRational::from_float(v).expect("a finite number")
 }
 
+/// The floating-point numbers nearest to `v`, if it has such.
+fn rounded(v: &[BigRational]) -> Option<Vec<f64>> {
+    (v.iter())
+        .map(|v| v.to_f64().filter(|v| v.is_finite()))
+        .collect()
+}
+
 /// Whether `objective` is within the gap `opts` asks for of `bound`.
 ///
 /// It is the test that stops the MILP engine, and the one `Model.solve()` judges the answer by
@@ -480,6 +537,7 @@ struct Milp {
 }
 
 /// What one engine run is given besides the problem.
+#[derive(Clone)]
 struct Run<'a> {
     c: &'a [f64],
     l: &'a [f64],
@@ -703,19 +761,28 @@ impl Milp {
             let priced: f64 = rows.iter().zip(vals).map(|(&i, a)| y[i] * a).sum();
             self.c[j] - priced
         });
-        let mut y = y.iter();
-        let mut next = || *y.next().expect("one per row");
-        let rows = (self.kept.iter()).map(|&kept| if kept { next() } else { 0.0 });
-        (rows.collect(), reduced.collect())
+        (self.by_constraint(y, 0.0), reduced.collect())
     }
 
-    /// The LP that this is without integers, solved to a vertex; `None` where a check fails.
+    /// `rows`, one per row here, by the constraints of the model; `other` for one that reads no
+    /// variable.
+    fn by_constraint<T: Copy>(&self, rows: &[T], other: T) -> Vec<T> {
+        let mut rows = rows.iter();
+        let mut next = || *rows.next().expect("one per row");
+        (self.kept.iter())
+            .map(|&kept| if kept { next() } else { other })
+            .collect()
+    }
+
+    /// The LP that this is without integers, solved to a vertex from the statuses `start`;
+    /// `None` where a check fails.
     fn vertex(
         &self,
         check: &mut PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
-    ) -> Option<Vertex> {
+        start: Option<&[i8]>,
+    ) -> Option<(Vertex, Ending)> {
         if self.empty {
             return None;
         }
@@ -724,8 +791,33 @@ impl Milp {
         let l: Vec<f64> = self.l.iter().map(|v| far(v, -INF)).collect();
         let u: Vec<f64> = self.u.iter().map(|v| far(v, INF)).collect();
         let options = lp_options(VERTEX_TOL, VERTEX_PIVOTS, deadline, false);
-        let a = self.a.clone();
-        let r = solve_cold(a, self.m, self.n, &self.c, &l, &u, &self.b, &options);
+        let (a, m, n, c, b) = (&self.a, self.m, self.n, &self.c, &self.b);
+        let mut pivots = 0;
+        let start = start.and_then(|s| start_from_statuses(a, m, n, &l, &u, s));
+        if let Some(start) = start {
+            let r = solve_lp_warm_csc(a.clone(), m, n, c, &l, &u, b, Some(&start), &options);
+            pivots = r.iters;
+            let found = self.judged(r, check, opts, deadline, (&l, &u));
+            if found.is_some() {
+                return found;
+            }
+        }
+        let r = solve_cold(a.clone(), m, n, c, &l, &u, b, &options);
+        let mut found = self.judged(r, check, opts, deadline, (&l, &u))?;
+        found.0.pivots += pivots;
+        Some(found)
+    }
+
+    /// `r`, an answer of the simplex method in the box `l`, `u`, if it stands.
+    fn judged(
+        &self,
+        r: LpSolve,
+        check: &mut PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+        (l, u): (&[f64], &[f64]),
+    ) -> Option<(Vertex, Ending)> {
+        let mut ending = Ending::default();
         let mut found = Vertex {
             solution: self.nothing_yet(),
             rows: Vec::new(),
@@ -736,11 +828,11 @@ impl Milp {
         match r.status {
             LpStatus::Optimal if r.dual.len() == self.m => {
                 let (a, m, n) = (&self.a, self.m, self.n);
-                let bound = lp_safe_bound(&r, a, m, n, &self.c, &l, &u, &self.b)?;
+                let bound = lp_safe_bound(&r, a, m, n, &self.c, l, u, &self.b)?;
                 let bound = bound + self.constant;
                 // The vertex may stand a rounding outside its box, which the declared model does
                 // not forgive where a row holds only for that (#2927).
-                let sides = l.iter().zip(&u);
+                let sides = l.iter().zip(u);
                 let x: Vec<f64> = (r.x.iter().zip(sides))
                     .map(|(x, (l, u))| x.max(*l).min(*u))
                     .collect();
@@ -757,31 +849,37 @@ impl Milp {
                 answer.x = Some(point.x);
                 answer.solutions = 1;
                 (found.rows, found.reduced) = self.of_the_model(&r.dual);
+                // A basis with a column missing is none.
+                if r.basis.basic_vars.len() == m && r.basis.col_status.len() == n {
+                    let (columns, rows) = r.basis.col_status.split_at(self.n_struct);
+                    ending.columns = columns.to_vec();
+                    ending.rows = self.by_constraint(rows, BASIC);
+                }
             }
             LpStatus::Infeasible => {
                 // What the simplex gives is a candidate.
-                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, &l, &u, &self.b) {
+                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, l, u, &self.b) {
                     return None;
                 }
                 answer.status = SolveStatus::Infeasible;
                 answer.infeasible_how = Some("farkas-simplex");
+                ending.farkas = Some(self.by_constraint(&r.dual, 0.0));
             }
             LpStatus::Unbounded if r.ray.len() >= self.n_struct => {
-                let side = |v: f64| if v.abs() >= INF { v.signum() } else { 0.0 };
-                let l: Vec<f64> = l.into_iter().map(side).collect();
-                let u: Vec<f64> = u.into_iter().map(side).collect();
-                if !self.is_ray(&r.ray, &l, &u, deadline) {
-                    return None;
-                }
+                let side = |v: &f64| if v.abs() >= INF { v.signum() } else { 0.0 };
+                let l: Vec<f64> = l.iter().map(side).collect();
+                let u: Vec<f64> = u.iter().map(side).collect();
+                let ray = self.ray_near(&r.ray, &l, &u, deadline)?;
                 let point = self.any_point(check, opts, deadline)?;
                 answer.status = SolveStatus::Unbounded;
                 answer.objective = Some(point.objective);
                 answer.x = Some(point.x);
                 answer.solutions = 1;
+                ending.ray = rounded(&ray);
             }
             _ => return None,
         }
-        Some(found)
+        Some((found, ending))
     }
 
     fn nothing_yet(&self) -> Solution {
@@ -826,7 +924,7 @@ impl Milp {
         }
         // A kept basis starts the engine's root, and rows written on demand need its search.
         if self.integer.is_empty() && hooks.points.is_none() && opts.memory.is_none() {
-            if let Some(found) = self.vertex(&mut check, opts, deadline) {
+            if let Some((found, _)) = self.vertex(&mut check, opts, deadline, None) {
                 if let (Some(_), Some(first)) = (&found.solution.x, &opts.first_point) {
                     first.note();
                 }
@@ -869,6 +967,7 @@ impl Milp {
             monitor.borrow_mut().step(nodes, open, sign * bound, best);
         };
         let mut stop = MilpStop::None;
+        let mut no_end = false;
         let mut bound = f64::NEG_INFINITY;
         let mut infeasible = self.empty;
         // The engine with the integers of a point fixed, for the values of the other variables.
@@ -894,23 +993,23 @@ impl Milp {
                 seed,
                 cutoff: aim.get().map(|a| a.below),
                 hooks,
-                ..self.whole(opts.max_nodes, left(deadline))
+                ..self.whole(self.most_nodes(opts, hooks), left(deadline))
             };
             let search = || match &opts.memory {
-                None => self.run(run, opts),
+                None => self.searched(run, opts, deadline),
                 Some(memory) => {
                     let start = memory.basis().map(|b| self.started(model, &b));
-                    let (r, root) = with_root_basis(start, || self.run(run, opts));
+                    let (r, root) = with_root_basis(start, || self.searched(run, opts, deadline));
                     if root.used {
                         memory.basis_used();
                     }
                     if let Some(found) = root.found {
-                        memory.keep_basis(self.named(model, &found, &r.x));
+                        memory.keep_basis(self.named(model, &found, &r.0.x));
                     }
                     r
                 }
             };
-            let mut r = if hooks.points.is_none() && hooks.cuts.is_none() {
+            let (mut r, mut endless) = if hooks.points.is_none() && hooks.cuts.is_none() {
                 stop_without_exact_point(search)
             } else {
                 search()
@@ -920,7 +1019,8 @@ impl Milp {
                 answer.solutions += usize::from(best.is_none() && point.is_some());
                 best = self.better(best, point);
                 aim.set(best.as_ref().map(|p| self.aim(p, opts)));
-                r = self.within_tolerance(&mut check, r.nodes, aim.get(), opts, deadline);
+                (r, endless) =
+                    self.within_tolerance(&mut check, r.nodes, aim.get(), opts, deadline);
             }
             // Above it nothing is searched, so nothing is proved.
             let most = aim.get().map_or(f64::INFINITY, |a| a.below);
@@ -929,6 +1029,7 @@ impl Milp {
             told(r.nodes, 0, r.bound, r.obj.is_finite().then_some(r.obj));
             answer.nodes = r.nodes;
             stop = r.stop;
+            no_end = endless;
             infeasible = r.status == MilpStatus::Infeasible;
             if infeasible && aim.get().is_some() {
                 // Nothing is better than the point there is.
@@ -976,6 +1077,11 @@ impl Milp {
         } else {
             match stop {
                 MilpStop::Time => SolveStatus::TimeLimit,
+                // The engine stops up to a round before its limit: its nodes do not tell whose
+                // limit it was.
+                MilpStop::Nodes if self.most_nodes(opts, hooks) < opts.max_nodes => {
+                    SolveStatus::Unresolved
+                }
                 MilpStop::Nodes | MilpStop::OpenNodes => SolveStatus::NodeLimit,
                 MilpStop::Interrupted => SolveStatus::Interrupted,
                 _ => SolveStatus::Unresolved,
@@ -985,7 +1091,7 @@ impl Milp {
             && !infeasible
             && bound == f64::NEG_INFINITY
             && hooks.points.is_none()
-            && self.endless(opts, deadline)
+            && (no_end || self.endless(opts, deadline))
         {
             if best.is_none() {
                 best = self.any_point(&mut check, opts, deadline);
@@ -1004,6 +1110,16 @@ impl Milp {
             answer.bound = Some(self.sign * value.map_or(bound, |v| v.min(bound)));
         }
         Ok(answer)
+    }
+
+    /// The nodes that the engine may take. Without an integer there is nothing to split, and it
+    /// would solve the root for ever where the LP has no bound that rounding leaves standing: a
+    /// cost that nearly cancels along a direction without an end.
+    fn most_nodes(&self, opts: &SolveOptions, hooks: Asked) -> usize {
+        match self.integer.is_empty() && hooks.points.is_none() {
+            true => opts.max_nodes.min(LP_NODES),
+            false => opts.max_nodes,
+        }
     }
 
     /// A point with the integers of `p` that keeps the rows and is worth as much, where `p` moved
@@ -1071,9 +1187,12 @@ impl Milp {
         aim: Option<Aim>,
         opts: &SolveOptions,
         deadline: Option<Instant>,
-    ) -> MilpResult {
+    ) -> (MilpResult, bool) {
+        // The wider rows are open on the same sides, so an objective without an end has none
+        // over them either, and the other way round.
         let run = |l, u, nodes| {
-            let most = opts.max_nodes.saturating_sub(nodes);
+            let most = self.most_nodes(opts, Asked::default());
+            let most = most.saturating_sub(nodes);
             let whole = self.whole(most, left(deadline));
             let run = Run {
                 l,
@@ -1081,17 +1200,17 @@ impl Milp {
                 cutoff: aim.map(|a| a.below),
                 ..whole
             };
-            self.run(run, opts)
+            self.searched(run, opts, deadline)
         };
         let (l, u) = self.widened();
-        let mut r = stop_without_exact_point(|| run(&l, &u, nodes));
+        let (mut r, mut endless) = stop_without_exact_point(|| run(&l, &u, nodes));
         let held = |r: &MilpResult| r.obj.is_finite() && r.status != MilpStatus::Unbounded;
         let mut refused = held(&r) && check.check(&r.x).is_err();
         if r.stop == MilpStop::NoExactPoint && r.status != MilpStatus::Optimal {
             if held(&r) && !refused {
                 // A point past them that the check takes: no claim then.
                 nodes += r.nodes;
-                r = run(&l, &u, nodes);
+                (r, endless) = run(&l, &u, nodes);
                 refused = held(&r) && check.check(&r.x).is_err();
             } else if self.has_no_point(&l, &u, deadline) {
                 // Not even there, by a proof of its own and not by the engine's word: what the
@@ -1105,10 +1224,10 @@ impl Milp {
         }
         if refused {
             nodes += r.nodes;
-            r = run(&self.l, &self.u, nodes);
+            (r, endless) = run(&self.l, &self.u, nodes);
         }
         r.nodes += nodes;
-        r
+        (r, endless)
     }
 
     /// Whether the rows have no point in the box `l`, `u`, with the integers relaxed. The duals
@@ -1239,7 +1358,22 @@ impl Milp {
             },
             opts,
         );
-        r.obj < 0.0 && r.x.len() >= self.n_struct && self.is_ray(&r.x, &l, &u, deadline)
+        let found = r.obj < 0.0 && r.x.len() >= self.n_struct;
+        found && self.is_ray(&r.x, &l, &u, deadline)
+            || self.is_endless_by_rounding(&l, &u, deadline)
+    }
+
+    /// The same where the direction improves the objective by less than an LP in floating point
+    /// can see.
+    fn is_endless_by_rounding(&self, l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
+        let End::Ray(ray) = self.program().solved_end(deadline) else {
+            return false;
+        };
+        let mut d = vec![BigRational::zero(); self.n_struct];
+        for (j, v) in ray.into_iter().filter(|(j, _)| *j < self.n_struct) {
+            d[j] = v;
+        }
+        self.keeps_everything(&d, l, u)
     }
 
     /// Any point the model accepts.
@@ -1255,31 +1389,44 @@ impl Milp {
         check.check(&r.x).ok()
     }
 
-    /// Whether a direction near `d` has negative cost and keeps every row and bound,
-    /// exactly. The LP's rounding is removed by trying small denominators, and then by
-    /// [`Self::on_its_rows`].
+    /// Whether [`Self::ray_near`] finds a direction.
     fn is_ray(&self, d: &[f64], l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
+        self.ray_near(d, l, u, deadline).is_some()
+    }
+
+    /// A direction near `d` that has negative cost and keeps every row and bound, exactly.
+    /// The LP's rounding is removed by trying small denominators, and then by
+    /// [`Self::on_its_rows`].
+    fn ray_near(
+        &self,
+        d: &[f64],
+        l: &[f64],
+        u: &[f64],
+        deadline: Option<Instant>,
+    ) -> Option<Vec<BigRational>> {
         let d = &d[..self.n_struct];
         if d.iter().any(|v| !v.is_finite()) {
-            return false;
+            return None;
         }
         let kept = |v: &&f64| **v > RAY_NOISE;
         let sizes: Vec<f64> = d.iter().map(|v| v.abs()).collect();
-        let Some(least) = sizes.iter().filter(kept).copied().reduce(f64::min) else {
-            return false;
-        };
+        let least = sizes.iter().filter(kept).copied().reduce(f64::min)?;
         let most = sizes.iter().copied().fold(0.0, f64::max);
-        let whole = [least, most].iter().any(|&unit| {
-            (1..=12).any(|q| {
+        let whole = [least, most].iter().find_map(|&unit| {
+            (1..=12).find_map(|q| {
                 let q = f64::from(q);
                 let near: Vec<f64> = d.iter().map(|v| (v / unit * q).round()).collect();
-                near.iter().all(|v| v.is_finite())
-                    && self.keeps_everything(&near.into_iter().map(exact).collect::<Vec<_>>(), l, u)
+                if near.iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                let near: Vec<_> = near.into_iter().map(exact).collect();
+                self.keeps_everything(&near, l, u).then_some(near)
             })
         });
-        whole
-            || (self.on_its_rows(d, deadline))
-                .is_some_and(|near| self.keeps_everything(&near, l, u))
+        whole.or_else(|| {
+            let near = self.on_its_rows(d, deadline)?;
+            self.keeps_everything(&near, l, u).then_some(near)
+        })
     }
 
     /// The direction near `d` that keeps exactly, as equations, the rows that `d` keeps so but
@@ -1386,6 +1533,19 @@ impl Milp {
             })
     }
 
+    /// The relaxation.
+    fn program(&self) -> Program<'_> {
+        Program {
+            a: &self.a,
+            m: self.m,
+            n: self.n,
+            c: &self.c,
+            l: &self.l,
+            u: &self.u,
+            b: &self.b,
+        }
+    }
+
     /// This problem as it is, under a node and a time limit.
     fn whole(&self, max_nodes: usize, time: Option<Duration>) -> Run<'_> {
         Run {
@@ -1401,6 +1561,57 @@ impl Milp {
             cutoff: None,
             hooks: Asked::default(),
         }
+    }
+
+    /// [`Self::run`] of the whole model, and whether it ended because the objective has no end
+    /// ([`Self::endless`]). A search with an integer that has no bound can split it for ever on
+    /// the way there, each point better than the last by a rounding.
+    fn searched(
+        &self,
+        run: Run,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+    ) -> (MilpResult, bool) {
+        let sides = self.l.iter().zip(&self.u).take(self.n_struct);
+        let open = sides.into_iter().any(|(l, u)| *l <= -INF || *u >= INF);
+        // Without an integer the next node is the same LP again.
+        let nodes = match run.integer.is_empty() {
+            true => 1,
+            false => BOUNDLESS_NODES,
+        };
+        if !open || run.hooks.points.is_some() || run.max_nodes <= nodes {
+            return (self.run(run, opts), false);
+        }
+        let mut first = {
+            let _stop = without_bound(WithoutBound::StopAfter(nodes));
+            self.run(run.clone(), opts)
+        };
+        // A node limit is not that stop, though the engine may reach it a node early.
+        if first.stop != MilpStop::NoBound {
+            return (first, false);
+        }
+        if self.endless(opts, deadline) {
+            return (first, true);
+        }
+        let _prove = without_bound(match self.program().solved_end(deadline) {
+            End::Bounded => WithoutBound::Prove,
+            _ => WithoutBound::GoOn,
+        });
+        let held = first.obj.is_finite() && first.x.len() >= self.n_struct;
+        first.x.truncate(self.n_struct);
+        let mut second = self.run(
+            Run {
+                max_nodes: run.max_nodes.saturating_sub(first.nodes),
+                time: left(deadline),
+                seed: held.then_some(first.x).or(run.seed),
+                ..run
+            },
+            opts,
+        );
+        second.nodes += first.nodes;
+        second.lp_iters += first.lp_iters;
+        second.bound = second.bound.max(first.bound);
+        (second, false)
     }
 
     fn run(&self, run: Run, opts: &SolveOptions) -> MilpResult {

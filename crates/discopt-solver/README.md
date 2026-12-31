@@ -43,6 +43,12 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   with a side or a bound (`sensitivity`), the best few solutions (`solve_pool`), a local solve that
   claims nothing (`solve_local`), and a smallest set of constraints that has no solution
   (`infeasible_subsystem`).
+- A whole LP, MILP or QP from sparse arrays (`Model::from_arrays`), a block of rows in the same form
+  (`add_rows`), and the model that presolve leaves, as arrays again (`presolve`).
+- For a linear program, its basis out and in (`solve_lp`, `set_basis`), the rays that prove it unbounded
+  or infeasible, the rows and columns of its tableau (`Tableau`), and how far each cost, bound and side
+  can go before the basis changes (`Ranging`).
+- Several objectives by priority and weight, each with a tolerance (`solve_objectives`).
 - Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, outer approximation
   over several trees for convex models (`solve_outer_approximation`) and as a search for
   points of any model (`solve_outer_point`), and two searches for functions known by values

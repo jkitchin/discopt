@@ -247,6 +247,13 @@ where
         a.num_col += 1;
     }
     let nb = a.num_col as usize;
+    if m == 0 {
+        // The factorization reads the links of a first row.
+        return Some(BasisCompletion {
+            dropped: (0..nb).collect(),
+            rows: Vec::new(),
+        });
+    }
     let mut f = HFactor::setup(
         &a,
         a.num_col,
@@ -1282,6 +1289,8 @@ mod tests {
         narrow[0] = narrow[1].clone();
         assert_eq!(done(&narrow), (1, 5));
         assert_eq!(done(&[]), (0, m));
+        let none = complete_basis(0, [[], []].iter().map(|c: &[_; 0]| c.iter().copied()));
+        assert_eq!(none.unwrap().dropped, [0, 1]);
     }
 
     /// A singular basis is refused (`Singular`), not completed with logicals.
