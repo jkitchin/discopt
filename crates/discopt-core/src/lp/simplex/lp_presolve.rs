@@ -1880,6 +1880,9 @@ pub fn solve_equality_presolved(
         let a = sp.col(j).1[0];
         col_status[j] = match st {
             BASIC => BASIC,
+            // A free variable with one entry and no cost serves as a slack too (#3020). It has
+            // no upper bound to stand at: the engines read `AT_LOWER` as its 0.
+            _ if l[j] <= -INF && u[j] >= INF => AT_LOWER,
             AT_LOWER if a > 0.0 => AT_UPPER,
             AT_LOWER => AT_LOWER,
             _ if a > 0.0 => AT_LOWER,
@@ -2769,6 +2772,31 @@ mod tests {
         {
             assert_ne!(sol.status, LpStatus::Infeasible);
         }
+    }
+
+    /// `y` is free, costs nothing and is in one row, so it is taken for that row's slack. Not
+    /// basic it stood at an upper bound it does not have, and its value was 1e20 (#3020).
+    #[test]
+    fn a_free_column_taken_for_a_slack_has_no_upper_bound() {
+        // -4 p - 3 q + 4 z in [4, 6] by two rows, and 2 x1 + p + 3 q + 4 y >= 1, over
+        // x1, x2, x3, x4, p, q, y, z and three slacks.
+        let mut dense = [[0.0; 11]; 3];
+        for (row, slack) in [(0, -1.0), (1, 1.0)] {
+            (dense[row][4], dense[row][5], dense[row][7]) = (-4.0, -3.0, 4.0);
+            dense[row][8 + row] = slack;
+        }
+        dense[2] = [2.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0, 0.0, 0.0, 0.0, -1.0];
+        let a = SparseCols::from_dense(&dense.concat(), 3, 11);
+        let c = [5.0, 2.0, 3.0, 2.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let l = [
+            -1.0, -1.0, -2.0, -1.0, -1.0, -4.0, -INF, -4.0, 0.0, 0.0, 0.0,
+        ];
+        let u = [1.0, 2.0, -1.0, -1.0, 6.0, 3.0, INF, 3.0, INF, INF, INF];
+        let b = [4.0, 6.0, 1.0];
+        let (sol, _) = solve_equality_presolved(&a, 3, 11, &c, &l, &u, &b, &opts(), &opts())
+            .expect("presolve applies");
+        assert_eq!(sol.status, LpStatus::Optimal);
+        assert!(sol.x.iter().all(|v| v.abs() < 100.0), "{:?}", sol.x);
     }
 
     #[test]

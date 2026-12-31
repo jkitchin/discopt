@@ -49,12 +49,15 @@ mod linear;
 mod logic;
 mod logic_oa;
 mod lots;
+mod lp_answer;
+mod matrix;
 mod model;
 mod moments;
 mod nl;
 mod nodes;
 #[cfg(test)]
 mod nodes_tests;
+mod objectives;
 mod once;
 mod outer;
 mod outer_point;
@@ -62,8 +65,11 @@ mod pieces;
 mod piecewise;
 mod poly;
 mod pounce_local;
+mod presolved;
 mod pricing;
 mod products;
+mod program;
+mod ranging;
 mod relaxation;
 mod rewrite;
 mod routes;
@@ -73,6 +79,7 @@ mod shrink;
 mod structure;
 mod surrogate;
 mod symmetry;
+mod tableau;
 mod tables;
 mod tasks;
 mod through;
@@ -105,9 +112,12 @@ pub use files::ModelFile;
 pub use formula::Formula;
 pub use geometric::solve_geometric;
 pub use linear::{solve_lp, Vertex};
+pub use lp_answer::{Basis, BasisStatus, DualRay, LpAnswer, PrimalRay};
+pub use matrix::{Compressed, ModelArrays};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use nodes::{watch_nodes, NodeDone, Watching};
+pub use objectives::Objective;
 pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
@@ -115,15 +125,18 @@ pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use poly::plainly_nonconvex;
 pub use pounce_local::{Duals, LocalRun, PounceLocal};
+pub use presolved::PresolvedModel;
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
 };
+pub use ranging::{Range, RangeEnd, Ranging};
 pub use relaxation::{solve_relaxation, RelaxationOptions};
 pub use routes::RouteOracle;
 pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
+pub use tableau::{Member, Tableau};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 pub use verdict::{solve_judged, Caller, Judge, JudgedAnswer, OnNode, Row, SoFar, Verdict};
 
@@ -610,7 +623,7 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
 }
 
 /// The answer when the time ran out first: the caller's start, if it is a point.
-fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
+pub(crate) fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
     let given = opts.start.as_deref().and_then(|s| {
         let mut check = PointCheck::new(model).ok()?;
         check.check(s).ok()
@@ -880,8 +893,20 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     // The LP engine could not decide. The others solve the model with POUNCE and an LP
     // of their own.
     let sense = model.objective_sense;
+    // Here too there is nothing to split at without an integer.
+    let whole = |v: &VarInfo| v.var_type != VarType::Continuous;
+    let few = linear::is_linear(model) && !model.variables.iter().any(whole);
     Ok(then_search(first, opts, started, sense, |rest| {
-        search_nonlinear(model, rest)
+        if !few || rest.max_nodes <= linear::LP_NODES {
+            return search_nonlinear(model, rest);
+        }
+        let mut few = rest.clone();
+        few.max_nodes = linear::LP_NODES;
+        let mut answer = search_nonlinear(model, &few)?;
+        if answer.status == SolveStatus::NodeLimit {
+            answer.status = SolveStatus::Unresolved; // not the caller's limit
+        }
+        Ok(answer)
     }))
 }
 

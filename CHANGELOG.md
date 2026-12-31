@@ -10,8 +10,31 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **The Rust library speaks matrices (#3020).** `Model::from_arrays` takes a whole LP, MILP or QP as sparse arrays, nine times
+  as fast as an expression per row on 200,000 rows with 2 million entries (49 against 453 ms), and `Model::add_rows` a block of
+  rows. `Model::presolve` gives the model that presolve leaves in the same form, with the names of what is left and the way back
+  for a point. `Model::solve_lp` gives, beside the solution of a linear program, its basis (`Model::set_basis` starts from one),
+  the rays that prove it unbounded or infeasible, the rows and columns of its tableau, and the range over which the basis stays
+  optimal for every cost, bound and side. `Model::solve_objectives` takes several objectives by priority and weight. The page
+  of `discopt-solver` lists the HiGHS call that each one stands for.
+
 ### Fixed
 
+- **A MILP is no longer certified at a wrong optimum after coefficient strengthening.** Presolve could leave a coefficient of
+  1.4e-16 where the exact one is 0, and a later rule read it as a real one and fixed an integer variable at the wrong bound. The
+  point was feasible, so no check objected: -9.04 for an optimum of -9.875 on seven variables. Such a rest is now removed.
+- **A linear model whose costs tie with its rows but for rounding no longer runs until the time limit.** Where the cost nearly
+  cancels along an open direction, the last digit of the data decides whether there is an optimum, and arithmetic in floating
+  point can prove neither that nor "unbounded". An LP was solved again node after node, 381,805 of them in 3 s on two variables,
+  and a MILP split an integer for ever, each point better than the last by 1e-15: 510,000 nodes in 30 s on five variables, now 1.
+  Presolve made some of these itself, from a model with a clear optimum. An LP without a bound after its first node and a MILP
+  after 1,000 nodes are now decided in exact arithmetic, by a direction or by a bound for each node. Of 1,000 LPs made to tie, 27
+  had no answer and all have one now; of 6,000 MILPs, 2 have none, for other reasons.
+- **A free variable of an LP is not put at 1e20.** Presolve can take a free column without a cost for the slack of its equation,
+  and gave it the upper bound that it does not have when the solution was mapped back.
+- **A start basis for an LP without rows no longer panics.**
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
   flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
   the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.

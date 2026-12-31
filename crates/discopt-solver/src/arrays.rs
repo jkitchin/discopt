@@ -393,7 +393,7 @@ impl Model {
         let all = body.iter().map(|e| (lower, e.clone().into(), upper));
         Ok(Array {
             shape: body.shape.clone(),
-            items: self.add_rows(all)?,
+            items: self.add_each(all)?,
         })
     }
 }
