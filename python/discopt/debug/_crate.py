@@ -93,6 +93,8 @@ class Bridge:
         #: the solver's refusal of a model.
         self.error: Optional[BaseException] = None
         self._names: list[str] = []
+        #: What the columns stand for that the search has behind them.
+        self._own: list[str] = []
 
     # ── a person at a prompt ──
 
@@ -138,6 +140,7 @@ class Bridge:
         self,
         event: str,
         names: Optional[list[str]],
+        own: Optional[list[str]],
         lo: Optional[np.ndarray],
         hi: Optional[np.ndarray],
         point: Optional[np.ndarray],
@@ -147,8 +150,17 @@ class Bridge:
         with _kept(self):
             if names is not None:
                 self._names = names
+            if own is not None:
+                self._own = own
             ctx = context(
-                json.loads(event), self._names, lo, hi, point, console.run, model=self.model
+                json.loads(event),
+                self._names,
+                lo,
+                hi,
+                point,
+                console.run,
+                model=self.model,
+                own=self._own,
             )
             return not self.session.on_checkpoint(ctx)
 
@@ -242,12 +254,14 @@ def context(
     run: Any,
     *,
     model: Any = None,
+    own: Sequence[str] = (),
 ) -> DebugContext:
     """The context of a pause of the Rust solver, from its event.
 
     Its nodes come one at a time, so a batch has one. ``names`` are the columns of the boxes
     and points: the search may run on another form of the declared model, with columns of its
-    own (``extra["path"]`` says which). Values and bounds have the sign of the model, also for
+    own (``extra["path"]`` says which). ``own`` are what the columns stand for that the search
+    has behind these, for terms of the model. Values and bounds have the sign of the model, also for
     a maximization.
     """
     node = event.get("node") or {}
@@ -278,6 +292,7 @@ def context(
         created=_lineage(event["created"]) if event.get("created") else None,
         model=model,
         names=names,
+        column_names=[*names, *own],
         command=command,
         extra=extra,
     )

@@ -47,6 +47,10 @@ The release procedure that produces these entries is documented in
   a convex MINLP, which named two routes that did not run.
 - **A debugger that writes to a buffer writes no colour codes in a notebook (#3011).** `ReplFrontend.color` decides, and
   `CLICOLOR_FORCE`, which every notebook kernel sets, no longer overrides it. It also says no to `TERM=dumb`.
+- **A program can rebuild the tree of the Rust solver from the debugger (#3010).** A child in `ctx.created` has no number yet, and
+  nothing said which node it became: `NodeLineage.birth(k)`, its parent and side, is the same for both. A split can be at a column
+  that stands for a term of the model: `ctx.column_names` names every column, and the `batch` and `created` fields of the JSON
+  protocol have the text of the split in `branch`.
 
 ## [0.19.0] - 2026-12-30
 

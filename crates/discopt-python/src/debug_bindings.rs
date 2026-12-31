@@ -252,6 +252,7 @@ fn ask_guide(py: Python<'_>, by: &PyObject, stand: Stand, console: Console) -> P
     let of = (
         stand.event,
         stand.names,
+        stand.own,
         lo.map(array),
         hi.map(array),
         stand.point.map(array),
