@@ -326,7 +326,7 @@ pub(super) fn eligible(env: &HighsEnv<'_, '_>) -> bool {
         && l.max_improving_sols == 0
         && !crate::work::metered()
         && !super::super::reduced_abort_armed()
-        && crate::parallel::threads_available()
+        && crate::parallel::may_spread()
 }
 
 /// Whether the ramped-up search is worth forking now.

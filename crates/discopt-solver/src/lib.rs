@@ -175,7 +175,7 @@ const FIRST_MAX: Duration = Duration::from_secs(10);
 /// A model with an [`Operator`] is refused if the solve found its answers to contradict
 /// each other.
 pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let started = Instant::now();
     let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
@@ -254,7 +254,7 @@ fn convex_only(
     prove_time: Option<Duration>,
     how: Option<(&OaOptions, Option<&mut OaHook>)>,
 ) -> Result<Option<Solution>, BuildRefusal> {
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let started = Instant::now();
     let expanded = one_per_scalar(whole).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;

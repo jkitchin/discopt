@@ -37,6 +37,7 @@ import scipy.linalg
 import scipy.sparse as sp
 
 from discopt import _timing
+from discopt._one_thread import factor_options
 from discopt.solvers import QPResult, SolveStatus, pounce_option_defaults
 from discopt.solvers._dense_rows import tree_options
 from discopt.solvers.lp_pounce import (
@@ -416,6 +417,7 @@ def solve_qp_kkt(
 
     callbacks = _QPCallbacks(Q_arr, c_arr, A_arr)
     opts.update(tree_options(n, m, callbacks.jacobianstructure()[1], opts))
+    opts.update(factor_options(n, m, opts))
     problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
@@ -472,6 +474,7 @@ def _solve_qp_core(
     m = A.shape[0]
     callbacks = _QPCallbacks(Q, c, A)
     opts = {**opts, **tree_options(n, m, callbacks.jacobianstructure()[1], opts)}
+    opts.update(factor_options(n, m, opts))
     problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:

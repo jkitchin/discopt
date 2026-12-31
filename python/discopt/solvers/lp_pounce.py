@@ -28,6 +28,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt import _timing
+from discopt._one_thread import factor_options
 from discopt.solvers import (
     InfeasibilityCertificate,
     LPResult,
@@ -867,6 +868,7 @@ def solve_lp_kkt(
 
     callbacks = _LPCallbacks(c_arr, A_arr)
     opts.update(tree_options(n, m, callbacks.jacobianstructure()[1], opts))
+    opts.update(factor_options(n, m, opts))
     problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:
@@ -1197,6 +1199,7 @@ def _solve_core(
     m = A.shape[0]
     callbacks = _LPCallbacks(c, A)
     opts = {**opts, **tree_options(n, m, callbacks.jacobianstructure()[1], opts)}
+    opts.update(factor_options(n, m, opts))
     problem = pounce.Problem(n=n, m=m, problem_obj=callbacks, lb=lb, ub=ub, cl=cl, cu=cu)
     for key, value in opts.items():
         try:

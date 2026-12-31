@@ -15443,8 +15443,7 @@ fn solve_milp_node_search(
                     // And only where rayon can actually build its pool: that build
                     // panics rather than erroring on a threadless platform, which
                     // no caller can catch (see `crate::parallel`).
-                    if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::threads_available()
-                    {
+                    if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::may_spread() {
                         let sink = crate::work::current();
                         let nest = NestCarry::state();
                         let flag = crate::clock::watched();

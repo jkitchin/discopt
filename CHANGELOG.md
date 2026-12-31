@@ -15,8 +15,15 @@ The release procedure that produces these entries is documented in
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.
-- **The bound of a large optimum is the optimum (#3030).** The dual bound of an LP was lowered by an allowance for rounding of
-  about 1e-13 of the objective's terms, 2e-4 for an optimum of 1.6e9, and at `gap_tolerance=0.0` the certificate was withdrawn.
+- **`threads=1` keeps a solve on one thread (#3029).** The linear solver under POUNCE started a thread per CPU for each local
+  solve, even of two variables, and `threads=1`, which was also the default, was read as no choice. On Linux each thread
+  reserves memory: a model of two variables took 2.7 GB of address space on 36 cores. With `threads=1` nothing is now spread
+  over threads in `Model.solve()`, in the `discopt-solver` command and in GAMS; HiGHS and Gurobi, where you ask for them, and
+  the BLAS of NumPy keep their own settings. The default is now `threads=None`, which leaves the number to the solver as
+  before, and a local solve too small to use a second thread starts none for any value. The answers are the same. **If you pass
+  `threads=1` for a linear model, its search now has one thread and not up to four;** leave it out to have them back.
+- **The bound of a large optimum is the optimum (#3030).** The dual bound of an LP had an allowance for rounding of 1e-12 of
+  the size of its terms, 2e-4 for the model of the issue, and at `gap_tolerance=0.0` the certificate was withdrawn.
   The bound of a final LP is now computed with the rounding errors themselves, and is as valid. An objective that floating-point
   numbers cannot tell to within the gap that was asked for, such as this one with `abs_gap_tolerance=0.0` too, is still `feasible`.
 - **An AMPL external function in a `.nl` file is refused by name (#3031).** `from_nl` and the Pyomo plugin said

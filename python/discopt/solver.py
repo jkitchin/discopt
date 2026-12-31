@@ -44,7 +44,7 @@ import numpy as np
 # does not pull in JAX. The JAX-dependent helpers (NLPEvaluator, alphaBB,
 # nonlinear bound tightening) are imported lazily at their nonlinear-path call
 # sites, so a pure LP/MILP/MIQP solve never pays JAX/XLA cold-start.
-from discopt import _heuristic_ledger, _setup_clock, _timing
+from discopt import _heuristic_ledger, _one_thread, _setup_clock, _timing
 from discopt._cut_trust import note_unproven_cuts, withholds_what_rests_on_unproven_cuts
 from discopt._relax import _fallback
 from discopt._relax._numeric import EFFECTIVE_INF, row_bound_excess
@@ -9734,7 +9734,7 @@ _CONVEX_MINLP_ROUTE_CLASSES = frozenset({"miqp", "miqcp", "miqcqp", "minlp"})
 #: caller's own trade and only warrants a warning -- hence one table, two
 #: severities.
 _MIP_NLP_IGNORED_OPTIONS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
-    ("threads", lambda v: v != 1),
+    ("threads", lambda v: v not in (None, 1)),  # with 1 it starts none either
     ("deterministic", lambda v: bool(v)),
     ("batch_size", lambda v: v != 16),
     ("strategy", lambda v: v != "best_first"),
@@ -14483,6 +14483,8 @@ def _heur_start_worker_launch(
     start stays in-process (see :func:`_heur_start_worker_enabled`)."""
     if not pre or backend is not None or not _heur_start_worker_enabled():
         return None
+    if _one_thread.active():
+        return None  # a process beside this one is another thread (#3029)
     from discopt._heur_worker import StartWorker
 
     child_deadline = t0 + _HEUR_START_WORKER_FRAC * budget
@@ -15697,7 +15699,7 @@ def _start_concurrent_lp_dive(
         return None  # the dive declines it (#3001): not worth a process
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
-    if not _os_threads_available():
+    if _one_thread.active() or not _os_threads_available():
         return None  # Pyodide: starting the dive raised "can't start new thread" (#2676)
     # A role-2 carve (#1153): saturated, so a larger time limit goes to the search.
     end = (
@@ -16840,6 +16842,7 @@ def _starts_solve_model_clock(fn):
 @_scoped_deep_recursion
 @_scoped_tuning
 @_scoped_determinism
+@_one_thread.scoped
 @_scoped_role1_deadline
 @_scoped_highs_options
 @_scoped_strategy
@@ -16851,7 +16854,7 @@ def solve_model(
     time_limit: float = 3600.0,
     gap_tolerance: float = 1e-4,
     abs_gap_tolerance: Optional[float] = None,
-    threads: int = 1,
+    threads: Optional[int] = None,
     deterministic: bool = False,
     batch_size: int = 16,
     strategy: str = "best_first",
@@ -16960,10 +16963,11 @@ def solve_model(
         disjunction -- but near zero the relative gap
         ``(UB-LB)/max(|UB|,|LB|,1e-10)`` is itself large, so the absolute arm
         is the one that binds.
-    threads : int, default 1
-        Threads of the tree search of ``solver="rust"`` and ``solver="gurobi"``. The engines
-        of this function do not read it: their MILP engine takes ``DISCOPT_MILP_THREADS``.
-        :meth:`Model.solve` passes a number above 1 to the Rust solver that it asks first.
+    threads : int, optional
+        Threads of the tree search of the Rust solver, which is asked first, and of
+        ``solver="gurobi"``. The other engines of this function do not read a number above 1:
+        their MILP engine takes ``DISCOPT_MILP_THREADS``. With 1 every one of them computes on
+        one thread (:meth:`Model.solve`).
     deterministic : bool, default False
         Make the search a function of the model rather than of machine speed, by
         rendering every **role-2** wall budget inert (see
@@ -20952,27 +20956,28 @@ def solve_model(
             "they steer discopt's own search, which this route bypasses. "
             "Pass Gurobi parameters through gurobi_options={...}.",
         )
+        gurobi_threads = 1 if threads is None else threads
         if problem_class == ProblemClass.LP:
             return _solve_lp_gurobi(
                 model,
                 t_start,
                 time_limit,
-                threads,
+                gurobi_threads,
                 gurobi_options,
                 gap_tolerance=gap_tolerance,
                 abs_gap_tolerance=abs_gap_tolerance,
             )
         if problem_class == ProblemClass.MILP:
             return _solve_milp_gurobi(
-                model, t_start, time_limit, gap_tolerance, threads, gurobi_options
+                model, t_start, time_limit, gap_tolerance, gurobi_threads, gurobi_options
             )
         if problem_class == ProblemClass.QP:
             return _solve_qp_gurobi(
-                model, t_start, time_limit, gap_tolerance, threads, gurobi_options
+                model, t_start, time_limit, gap_tolerance, gurobi_threads, gurobi_options
             )
         if problem_class == ProblemClass.MIQP:
             return _solve_qp_gurobi(
-                model, t_start, time_limit, gap_tolerance, threads, gurobi_options
+                model, t_start, time_limit, gap_tolerance, gurobi_threads, gurobi_options
             )
         if problem_class in (
             ProblemClass.QCP,
@@ -20981,7 +20986,7 @@ def solve_model(
             ProblemClass.MIQCQP,
         ):
             return _solve_qcp_gurobi(
-                model, t_start, time_limit, gap_tolerance, threads, gurobi_options
+                model, t_start, time_limit, gap_tolerance, gurobi_threads, gurobi_options
             )
         raise NotImplementedError(
             f"solver='gurobi' supports LP, MILP, QP, MIQP, QCP, QCQP, MIQCP, "
@@ -33944,6 +33949,8 @@ def _options_ignored_by(route: str, given: Mapping[str, Any]) -> list[str]:
         for name, param in inspect.signature(solve_model).parameters.items()
         if name not in honours and name in given and not _asks_nothing(given[name], param.default)
     ]
+    if "threads" in ignored and _one_thread.asked(given["threads"]):
+        ignored.remove("threads")  # every route keeps to one (#3029)
     if given.get("warm_start") is not None and "initial_solution" in ignored:
         ignored.remove("initial_solution")  # it is the point of ``warm_start``
     if "gauss_newton" not in honours and getattr(given["model"], "_gauss_newton_hessian", False):
@@ -37614,9 +37621,11 @@ def _solve_batch_pounce(
                 pounce.solve_nlp_batch,
                 problems,
                 x0s,
-                batch_opts,
+                {**batch_opts, **_one_thread.factor_options(n_vars, m, batch_opts)},
                 _batch_deadline,
                 share_structure=True,
+                # One node after the other, to the same answers, for ``threads=1`` (#3029).
+                parallel=not _one_thread.active(),
             )
     except Exception as e:
         # Whole-batch failure: fall back to per-node serial solves so one bad
@@ -40565,7 +40574,7 @@ def _solve_rust(
     gap_tolerance: float,
     abs_gap_tolerance: Optional[float],
     max_nodes: Optional[int],
-    threads: int,
+    threads: Optional[int],
     initial_point: Optional[np.ndarray],
     gdp_method: str,
     debug: Optional["DebugSession"] = None,
@@ -40633,7 +40642,8 @@ def _solve_rust(
         rel_gap=float(gap_tolerance),
         abs_gap=1e-6 if abs_gap_tolerance is None else float(abs_gap_tolerance),
         max_nodes=max_nodes,
-        threads=_whole_option("threads", threads),
+        threads=1 if threads is None else _whole_option("threads", threads),
+        one_thread=_one_thread.asked(threads),
         start=start,
         switched=work is not model or bool(model._complementarities),
     )
@@ -41108,9 +41118,9 @@ def _solve_by_crate(
     (:func:`_crate_class_of`), the extension has no crate, or the crate refuses it or fails.
     Any other answer, judged by :func:`_rust_result`, is the solve's, proved or not.
 
-    ``threads`` above 1 is the number the crate's MILP engine takes. 1 is the default of
-    ``Model.solve``, so it asks for nothing: the engine takes :func:`_milp_tree_threads`, as
-    it does for 0. ``gdp_method`` is one of :data:`_CRATE_GDP_METHODS`.
+    ``threads`` is the number the crate's MILP engine takes; with 1 the crate does all of its
+    work on one (#3029). For ``None``, the default of ``Model.solve``, and for 0 the engine
+    takes :func:`_milp_tree_threads`. ``gdp_method`` is one of :data:`_CRATE_GDP_METHODS`.
 
     ``deterministic`` (or a scope with it on) is the crate's option of that name. The
     shares of the time this function gives (the look for convexity, the proof) are then the
@@ -41136,7 +41146,7 @@ def _solve_by_crate(
     from discopt import _rust
 
     deterministic = bool(deterministic or _deterministic_active())
-    asked_threads = 1 if threads is None else _whole_option("threads", threads)
+    asked_threads = 0 if threads is None else _whole_option("threads", threads)
     if not all(hasattr(_rust, kind.entry) for kind in _CRATE_CLASSES.values()):
         return None
     t0 = time.perf_counter()
@@ -41374,7 +41384,7 @@ def _ask_crate(
     find: Optional[Callable[[], Optional[list[float]]]] = None,
     warm_start: Optional[dict] = None,
     debug: Optional["DebugSession"] = None,
-    threads: int = 1,
+    threads: int = 0,
     gdp_method: str = "big-m",
     on_node: Optional[Callable[[Model], Any]] = None,
     on_point: Optional[Callable[[Model], Any]] = None,
@@ -41386,7 +41396,7 @@ def _ask_crate(
 
     ``on_node``, ``on_point`` and ``on_cut`` give the crate's arguments of these names for the
     model it is asked about. ``deterministic`` is the crate's option of that name, with one
-    thread for every tree."""
+    thread for every tree. ``threads`` is 0 where the caller named no number."""
     from discopt import _rust
     from discopt._repr_cache import readonly_model_repr
 
@@ -41429,9 +41439,11 @@ def _ask_crate(
         if threads > 1 and not deterministic:  # serial, but products may be a MILP
             options["threads"] = threads
     elif which != "geometric":
-        options["threads"] = threads if threads > 1 else _milp_tree_threads()
+        options["threads"] = threads if threads > 0 else _milp_tree_threads()
     if deterministic and "threads" in options:
         options["threads"] = 1  # the crate makes every tree serial anyway
+    if threads == 1 or _one_thread.active():  # nor does a factorization start a pool (#3029)
+        options["one_thread"] = True
     if which == "logic":
         options["switched"] = True
     if which in ("logic", "spatial"):
@@ -44314,17 +44326,18 @@ def _structured_node_recovery(
     A_eq_m = None if A_eq is None else _matrix_operand(A_eq)
     b_eq_m = None if b_eq is None else np.asarray(b_eq, dtype=np.float64)
     try:
-        res = pounce.solve_qp(
-            P=None if Q is None else _matrix_operand(Q),
-            c=np.asarray(c, dtype=np.float64),
-            G=A_ub_m,
-            h=b_ub_m,
-            A=A_eq_m,
-            b=b_eq_m,
-            lb=lb_n,
-            ub=ub_n,
-            time_limit=time_limit,
-        )
+        with _one_thread.conic_solve():
+            res = pounce.solve_qp(
+                P=None if Q is None else _matrix_operand(Q),
+                c=np.asarray(c, dtype=np.float64),
+                G=A_ub_m,
+                h=b_ub_m,
+                A=A_eq_m,
+                b=b_eq_m,
+                lb=lb_n,
+                ub=ub_n,
+                time_limit=time_limit,
+            )
     except Exception as e:  # noqa: BLE001 - external backend; see comment
         # #1514: kept as a sound fallback. POUNCE is an external IPM whose native
         # layer can raise (a PyO3 error from a failed factorization or a malformed
@@ -45022,6 +45035,8 @@ def _pounce_qp_relaxation_nodes(
     if solve_qp_batch is not None and not _os_threads_available():
         logger.debug("No OS threads (%s); using the serial QP node path", sys.platform)
         solve_qp_batch = None
+    if _one_thread.active():
+        solve_qp_batch = None  # a wave is spread over rayon's global pool (#3029)
 
     if solve_qp_batch is not None:
         from discopt.solvers.lp_pounce import _snap_inverted_bounds
@@ -47246,7 +47261,10 @@ def _milp_tree_threads() -> int:
     is that many; ``1`` opts out and searches serially. The tree is the same on every run
     at a given number of threads; between numbers it differs. Set ``1`` when running many
     solves at once. Evidence: ``docs/dev/performance-plan.md`` section 224.
+    A solve with ``threads=1`` has one whatever the variable says (#3029).
     """
+    if _one_thread.active():
+        return 1
     raw = os.environ.get("DISCOPT_MILP_THREADS", "auto").strip().lower()
     if raw in ("auto", ""):
         # The CPUs this process may use; macOS and Windows have no affinity call.

@@ -326,9 +326,11 @@ These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`
 result or its checks, such as `validate`.
 
 `threads` is the number of threads of the search of a linear model, and of the linear
-problems that a convex one with integers is solved by. Without it, or with `threads=1`, the
-default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
-The search of a nonconvex model has one thread.
+problems that a convex one with integers is solved by. Without it the solver takes one per CPU
+and at most four, or what `DISCOPT_MILP_THREADS` says. The search of a nonconvex model has one
+thread. With `threads=1` the whole solve computes on one thread: the factorizations of the
+local solver do too, which otherwise use every CPU for a large model. Use it to run many
+solves side by side. The BLAS of NumPy has its own setting, `OPENBLAS_NUM_THREADS`.
 
 `node_callback` watches the search and does not steer it. It is called after each node, with
 the bound, the value and the node's point for the model as you wrote it. A solve with one can still

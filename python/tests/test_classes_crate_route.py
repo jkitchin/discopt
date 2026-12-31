@@ -1032,14 +1032,20 @@ def test_the_crate_searches_with_the_threads_of_the_milp_engine(crate, monkeypat
     assert kept == [3] and [c for c, _ in crate] == [which]
 
 
+#: The ``one_thread`` of each call that :func:`threads_of` has seen.
+kept_to_one: list = []
+
+
 @pytest.fixture
 def threads_of(monkeypatch):
     """The ``threads`` that each call of the extension got, ``None`` where it got none."""
     kept: list = []
+    kept_to_one.clear()
     for entry in {kind.entry for kind in S._CRATE_CLASSES.values()}:
 
         def spy(repr_, *args, _real=getattr(_rust, entry), **options):
             kept.append(options.get("threads"))
+            kept_to_one.append(options.get("one_thread", False))
             return _real(repr_, *args, **options)
 
         monkeypatch.setattr(_rust, entry, spy)
@@ -1047,13 +1053,13 @@ def threads_of(monkeypatch):
 
 
 @needs_crate
-@pytest.mark.parametrize("asked, passed", [(2, 2), (3.0, 3), (1, 7), (0, 7)])
+@pytest.mark.parametrize("asked, passed", [(2, 2), (3.0, 3), (1, 1), (0, 7), (None, 7)])
 @pytest.mark.parametrize("build, which", [(_milp, "linear"), (_convex, "convex")])
 def test_the_crate_searches_with_the_threads_asked_for(
     crate, threads_of, monkeypatch, build, which, asked, passed
 ):
-    """``threads=2`` sent the model to the older routes, which do not read it. 1 is the
-    default, so it leaves the number to the engine as 0 does."""
+    """``threads=2`` sent the model to the older routes, which do not read it. ``None``, the
+    default, and 0 leave the number to the engine; 1 did too until #3029."""
     monkeypatch.setattr(S, "_milp_tree_threads", lambda: 7)
     r = build().solve(time_limit=30, threads=asked)
     assert r.gap_certified and of_the_crate(r)
@@ -1074,6 +1080,16 @@ def test_a_serial_search_is_the_same_with_threads(crate, build):
         one.algorithm_route,
     )
     assert crate[: len(crate) // 2] == crate[len(crate) // 2 :] != []
+
+
+@needs_crate
+@pytest.mark.parametrize("asked", [None, 0, 1, 2])
+@pytest.mark.parametrize("build", [_milp, _convex, _nonconvex, _geometric, _an_lp])
+def test_every_class_hears_that_one_thread_was_asked_for(crate, threads_of, build, asked):
+    """Its factorizations took every CPU with ``threads=1`` (#3029)."""
+    r = build().solve(time_limit=30, threads=asked)
+    assert r.gap_certified and of_the_crate(r)
+    assert len(kept_to_one) == len(threads_of) >= 1 and set(kept_to_one) == {asked == 1}
 
 
 @needs_crate

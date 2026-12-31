@@ -216,7 +216,7 @@ impl CutsAtNodes<'_> {
         by: impl Fn(&SolveOptions) -> Result<Option<T>, BuildRefusal>,
         other: impl Fn(&ModelRepr, &SolveOptions) -> Option<Solution>,
     ) -> Result<Option<T>, BuildRefusal> {
-        let _determined = clock::determine(opts.deterministic, opts.time_limit);
+        let _scope = opts.scope();
         let (began, spent) = (Instant::now(), Spent::on(self.size));
         let Some(first) = by(opts)? else {
             return Ok(None);

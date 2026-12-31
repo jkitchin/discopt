@@ -174,7 +174,7 @@ pub fn solve_relaxation(
     opts: &SolveOptions,
     how: &RelaxationOptions,
 ) -> Result<Solution, BuildRefusal> {
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
@@ -201,7 +201,7 @@ pub(crate) fn solve_after(
     first: First,
 ) -> Result<Solution, BuildRefusal> {
     // Before the shares below, which are role 2 under it.
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let how = match first {
         First::Off => return crate::solve(model, opts),
         First::Shor => RelaxationOptions::default(),

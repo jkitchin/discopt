@@ -1767,7 +1767,10 @@ impl Model {
             "abs_gap" => o.abs_gap = value,
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
-            "threads" => o.threads = count(0.0)?,
+            "threads" => {
+                o.threads = count(0.0)?;
+                o.one_thread = o.threads == 1;
+            }
             "deterministic" => o.deterministic = on()?,
             "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
             "split_parts" => self.most_parts = count(1.0)?,

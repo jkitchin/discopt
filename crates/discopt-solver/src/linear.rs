@@ -276,7 +276,7 @@ pub struct Vertex {
 /// model, of the bound of the duals against the gaps of `opts`, or of the ray of an unbounded
 /// one. [`crate::solve`] has other ways to go on. A start in `opts` is not used.
 pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>, BuildRefusal> {
-    let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
     let model = expanded.as_ref().unwrap_or(model);
