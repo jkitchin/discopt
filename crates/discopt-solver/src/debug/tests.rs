@@ -6,7 +6,7 @@ use super::{solve, Debug, Guide, Report, Screen, Stand, Talk, READ_ONLY, STEERIN
 use crate::{Model, ModelFile, Outcome, SolveStatus};
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -872,8 +872,35 @@ fn a_guide_is_asked_at_every_checkpoint() {
     assert_eq!(events.last().unwrap()["checkpoint"], "terminated");
     let mut names = 0;
     let mut nodes = 0;
+    let (mut own, mut born) = (0, BTreeSet::new());
+    let mut splits = 0;
     for ((stand, said), event) in stands.iter().zip(&events) {
         names = stand.names.as_ref().map_or(names, Vec::len);
+        own = stand.own.as_ref().map_or(own, Vec::len);
+        // #3010: a split may be at a column of the search, and a child is known by its
+        // parent and side until it has a number.
+        for of in ["batch", "created"] {
+            let Some(at) = event[of]["branch_var"].as_array() else {
+                continue;
+            };
+            for (k, var) in at.iter().enumerate() {
+                let get = |what: &str| &event[of][what][k];
+                let key = (get("parent").to_string(), get("branch_side").to_string());
+                assert!(var.as_i64().unwrap() < (names + own) as i64);
+                match of {
+                    "created" => {
+                        assert_eq!(get("ids"), -1);
+                        assert!(born.insert(key), "born twice");
+                    }
+                    _ if get("branch_side") != "" => {
+                        assert!(born.contains(&key), "{event}");
+                        assert_ne!(get("branch"), "root");
+                        splits += 1;
+                    }
+                    _ => assert_eq!(get("branch"), "root"),
+                }
+            }
+        }
         let known: Vec<_> = said.iter().map(|a| a["ok"].clone()).collect();
         // How it goes on is what it returns, and nobody let it steer.
         assert_eq!(known, [true, true, false, false], "{said:#?}");
@@ -884,6 +911,7 @@ fn a_guide_is_asked_at_every_checkpoint() {
         }
     }
     assert!(nodes > 12, "{nodes}");
+    assert!(own > 0 && splits > 12, "{own} {splits}");
     assert!(stands[0].0.names.is_some(), "the columns come first");
     // It ends a solve.
     let (out, stands) = run(9, &[]);

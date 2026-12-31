@@ -213,7 +213,7 @@ pub(crate) struct Session {
     /// One who is asked everywhere instead.
     pub(crate) guide: Option<Box<dyn Guide>>,
     /// The search whose columns the guide knows.
-    pub(crate) guided: usize,
+    pub(crate) guided: (usize, usize),
     pub(crate) manner: Manner,
     pub(crate) stops: Stops,
     /// How it goes on; `None` where it never pauses again.
@@ -448,16 +448,18 @@ impl Session {
         let Some(mut guide) = self.guide.take() else {
             return;
         };
-        let (at, names) = match self.search() {
-            Some(s) => (s.id, &s.form.names[..]),
-            None => (0, &[][..]),
+        let (at, names, terms) = match self.search() {
+            Some(s) => ((s.id, s.terms.len()), &s.form.names[..], &s.terms[..]),
+            None => ((0, 0), &[][..], &[][..]),
         };
         let n = names.len();
+        let new_search = at.0 != self.guided.0;
         let hand = self.hand().filter(|_| place.name != OVER);
         let own = |v: &[f64]| v[..n.min(v.len())].to_vec();
         let stand = Stand {
             event: self.pause_event(place, why).to_string(),
-            names: (at != self.guided).then(|| names.to_vec()),
+            names: new_search.then(|| names.to_vec()),
+            own: (at != self.guided).then(|| terms.iter().map(|t| t.text.clone()).collect()),
             domain: hand
                 .and_then(|h| h.domain.as_ref())
                 .map(|d| (own(&d.0), own(&d.1))),
@@ -616,6 +618,7 @@ impl Session {
                     split.map_or("", |s| if s.upper { "down" } else { "up" }),
                     split.map(|s| s.at),
                     status,
+                    split_text(s, split.as_ref()),
                 ])
             };
             let rows = |ids: Vec<i64>, up: i64, depth: u32, all: Vec<Value>| {
@@ -628,6 +631,7 @@ impl Session {
                     "branch_side": pick(1),
                     "branch_value": pick(2),
                     "status": pick(3),
+                    "branch": pick(4),
                 })
             };
             let up = node.parent.map_or(-1, |p| p as i64);
@@ -641,7 +645,8 @@ impl Session {
                         .to_vec(),
                     _ => Vec::new(),
                 };
-                // They get their numbers when the search takes them up.
+                // They get their numbers when the search takes them up. The parent and the side
+                // of the split say which node each of them is then.
                 let ids = vec![-1; children.len()];
                 out["created"] = rows(ids, node.id as i64, node.depth + 1, children);
             }

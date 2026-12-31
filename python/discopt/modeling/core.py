@@ -5698,7 +5698,10 @@ class SolveResult:
     node_count : int
         Number of Branch & Bound nodes explored.
     mip_count : int
-        Number of MIP/MILP solves performed by the algorithm, when tracked.
+        Number of MILPs that the algorithm solved, each by a search of its own: the masters of
+        a decomposition, and on the Rust solver's routes every search of its MILP engine, so 1
+        for a MILP and for an LP/NLP branch and bound. The Python tree and the MILP routes
+        behind ``milp_backend=`` and ``milp_solver=`` do not count: 0 there says nothing.
     rust_time : float
         Time spent in native code — the discopt core (B&B tree, simplex, presolve),
         POUNCE **and** HiGHS. The name predates HiGHS joining the native
@@ -5713,8 +5716,8 @@ class SolveResult:
         0.56 s XLA). Treating this as disjoint from ``python_time`` — as the
         pre-#921 accounting did — makes the split irreconcilable.
     pounce_time : float
-        Time inside POUNCE (NLP/LP/QP subsolves). **A SUBSET of** ``rust_time``;
-        POUNCE is Rust.
+        Time inside POUNCE (NLP/LP/QP subsolves), those of the Rust solver included.
+        **A SUBSET of** ``rust_time``; POUNCE is Rust.
     highs_time : float
         Time inside HiGHS (``Highs.run`` and ``Highs.presolve`` through
         ``highspy``: the pure LP/MILP/IIS routes and every other HiGHS solve).
@@ -5726,7 +5729,12 @@ class SolveResult:
         measures the calling thread's wall (#2766).
     root_bound : float or None
         Strongest rigorous dual bound proved at the root box, in the reported
-        objective sense. None if no root relaxation was built.
+        objective sense: what the route knew before its first branching. The routes have
+        different roots, so it compares two solves by the same route only. The Rust solver's
+        (``rust-*``) has the cuts and the tightened bounds of its root in it and is usually
+        better than the plain relaxation; that of ``milp_backend="native"`` is the value of
+        the LP relaxation after presolve, without the cuts. None if no root relaxation was
+        built, and where a route does not keep it (``solver="mip-nlp"``, a pure LP).
     root_gap : float or None
         Relative gap of ``root_bound`` against the final incumbent
         (``|objective - root_bound| / max(1, |objective|)``). None when either
@@ -5741,6 +5749,13 @@ class SolveResult:
         cut-pool gating telemetry (``pool/gate_*``, categorical decision codes),
         and ``"gap_criterion"``. Only the timer families are seconds and bounded
         by ``wall_time``; ``cuts/`` are counts and ``pool/`` are decision codes.
+
+        On the Rust solver's routes ``rust/nlp_solves`` and ``rust/nlp_iterations`` count all
+        runs of POUNCE, ``rust/local_calls`` those that look for a point, and ``lp/iters`` and
+        ``lp/driver_nodes`` the simplex pivots and nodes of a linear model. Where the MILP
+        engine ran for a nonlinear one, they are ``milp_driver/iters`` and
+        ``milp_driver/nodes``. The pivots of a spatial tree are not counted: what is not
+        counted has no key.
 
         ``"gap_criterion"`` is the one non-numeric entry: ``"absolute"`` or
         ``"relative"``, naming which arm of the convergence disjunction the
@@ -5934,10 +5949,10 @@ class SolveResult:
         naming a provenance. Diagnostic: ``bound_valid`` is the safety-critical
         flag; this says which machinery earned it.
     algorithm_route : Optional[str]
-        Why an algorithm other than the default branch-and-bound ran, when the
-        solver chose it automatically (#1059). ``None`` when no automatic
-        routing happened -- either the caller named ``solver=`` explicitly, or
-        the router declined and the default path ran. When presolve proves the
+        The engine that ran, and why where the solver chose it (#1059): ``"rust-convex:
+        ..."``, ``"native-milp: ..."``, ``"spatial-bb: ..."``. A solve with an explicit
+        ``solver=`` has one too, which begins with that name (``"mip-nlp/oa: ..."``,
+        ``"amp: ..."``, ``"rust: ..."``). When presolve proves the
         model infeasible before any search, it is ``"presolve: infeasibility
         proved by <pass>"`` and ``termination == "presolve"`` (#1618 C-17).
         When ``time_limit`` ends before any engine ran, it is ``"none: no engine
@@ -6075,9 +6090,11 @@ class SolveResult:
     bound_valid: bool = False
     bound_source: Optional[str] = None
 
-    # SubNLP primal-heuristic counters (zero unless the heuristic ran).
+    # SubNLP primal-heuristic counters (zero unless the heuristic ran). On the Rust solver's
+    # routes they are the calls of its local solver for a point and the better points that
+    # came of them. It does not count the feasible ones: ``subnlp_feasible`` is ``None`` there.
     subnlp_calls: int = 0
-    subnlp_feasible: int = 0
+    subnlp_feasible: Optional[int] = 0
     subnlp_incumbent_updates: int = 0
 
     # Structured MIP-NLP decomposition trace. Populated by solver="mip-nlp"
@@ -6091,11 +6108,9 @@ class SolveResult:
     # route, which today reports failures by status alone.
     error: Optional[str] = None
 
-    # Why an algorithm other than the default branch-and-bound ran (#1059).
-    # ``None`` means no automatic routing took place — either the caller named a
-    # solver explicitly, or the router declined and the default path ran. When
-    # populated it is a human-readable reason, e.g.
-    # ``"rust-spatial"``.
+    # The engine that ran, and why (#1059, #1614), as text for a human reader, e.g.
+    # ``"rust-spatial: discopt-solver"``. An explicit ``solver=`` has one too (#3012).
+    # ``None`` is a route that has not been taught to name itself.
     algorithm_route: Optional[str] = None
 
     # Why the search stopped (#1585) -- orthogonal to ``status``, which says what
@@ -11957,6 +11972,10 @@ class Model:
             ``convhull_ebd_encoding``, ``use_start_as_incumbent``,
             ``obbt_at_root``, ``obbt_with_cutoff``, ``alphabb_cutoff_obbt``,
             and ``obbt_time_limit``.
+            ``obbt_at_root`` is read without ``solver="amp"`` too: ``False`` leaves out the
+            first OBBT pass of discopt's Python branch and bound. The Rust solver has no such
+            option, so the solve runs there then, with a warning, as for every option that
+            moves a solve off the Rust solver. ``True`` is the default and changes nothing.
             Use ``solver="gurobi"`` to select the optional Gurobi backend for
             LP, MILP, QP, MIQP, QCP, and MIQCP models. Quadratic objectives
             and quadratic constraints use the ``0.5 * x.T @ Q @ x + c.T @ x``
@@ -13364,7 +13383,13 @@ class Model:
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
         _crate_open: Optional[SolveResult] = None
-        from discopt.solver import _crate_declines, _crate_left_open, _solve_by_crate
+        from discopt.solver import (
+            _crate_declines,
+            _crate_left_open,
+            _options_off_the_crate,
+            _solve_by_crate,
+            _warn_off_the_crate,
+        )
 
         _crate_asked = {
             **kwargs,
@@ -13383,7 +13408,10 @@ class Model:
             "gauss_newton": gauss_newton,
             "sensitivity": sensitivity,
         }
-        if _relaxation_res is None and _crate_declines(_crate_asked) is None:
+        _off_crate: list[str] = []
+        if _relaxation_res is None and _crate_declines(_crate_asked) is not None:
+            _off_crate = _options_off_the_crate(self, _crate_asked)
+        elif _relaxation_res is None:
             _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
@@ -14093,6 +14121,8 @@ class Model:
                         **kwargs,
                     )
                 )
+            if isinstance(result, SolveResult):
+                _warn_off_the_crate(_off_crate, result.algorithm_route)
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
             _CRATE_ASKED.reset(_crate_token)

@@ -281,6 +281,31 @@ fn ampl_options_come_from_the_environment() {
     assert_eq!(read(out.unwrap()).0, 2);
 }
 
+/// `x = 1000 (u - z) + w` with `x, w` in `[0, 1000]` and a cost on both. Without `x` the cost of
+/// `u - z` begins at -1000, `objective <= best` says nothing of the box, and the root ends at
+/// -7.32 (#3006, MINLPLib oil2). The tightening of the root can hide that, so it is off.
+#[test]
+fn the_smaller_model_keeps_the_end_of_the_objective_3006() {
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/objective_end.nl");
+    let bound = |shrink: &str| {
+        let out = command(&[model, "max_nodes=1", "deterministic=1", shrink])
+            .env("DISCOPT_SPATIAL_ROOT_TIGHTEN", "0")
+            .output();
+        let (code, text) = read(out.unwrap());
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.contains("smaller model"), shrink == "shrink=1");
+        number(&text, "bound")
+    };
+    let best = -5.659606628905;
+    for shrink in ["shrink=1", "shrink=0"] {
+        let bound = bound(shrink);
+        assert!(
+            (best - 1e-4..=best + 1e-9).contains(&bound),
+            "{shrink}: {bound}"
+        );
+    }
+}
+
 /// Ctrl-C ends the search with a status, not the process.
 #[cfg(unix)]
 #[test]

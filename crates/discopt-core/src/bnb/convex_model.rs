@@ -2719,6 +2719,47 @@ mod tests {
         }
     }
 
+    /// Rows that look like the perspective of a convex function and are not convex: the rule
+    /// refuses them, and pairs of points show that it has to (#3014).
+    #[test]
+    fn a_look_alike_of_a_perspective_is_refused() {
+        use ConstraintSense::{Ge, Le};
+        let (x, y, z) = (|| X(0), || X(1), || X(2));
+        let s = || y() + C(0.1);
+        let log = |u: F| call(Log, C(5.0) + u);
+        let of_log: Vec<(&str, (F, F), ConstraintSense)> = vec![
+            ("from the wrong side", (s(), x() / s()), Le),
+            ("another shift", (s(), x() / (y() + C(0.2))), Ge),
+            ("another scale", (z(), x() / s()), Ge),
+            ("a square over the scale", (s(), x() * x() / s()), Ge),
+            // As a column for rounding would be: `s z` is a product.
+            ("a column beside the ratio", (s(), x() / s() + z()), Ge),
+            ("a product of the scale", (s(), x() * s()), Ge),
+        ];
+        let mut rows: Vec<(&str, F, ConstraintSense)> = (of_log.into_iter())
+            .map(|(name, (outer, u), sense)| (name, outer * log(u), sense))
+            .collect();
+        rows.push(("a cube with signs", s() * (x() / s()).pow(3.0), Le));
+        rows.push(("exp from below", s() * call(Exp, x() / s()), Ge));
+        let mut rng = Sampler(17);
+        for (name, f, sense) in rows {
+            let m = f.model(sense);
+            let proven = ConvexModel::prove(&m, &LO, &HI, Proof::default(), None).unwrap();
+            assert!(proven.is_none(), "{name} must not be proven");
+            let side = if sense == Ge { -1.0 } else { 1.0 };
+            let value = |p: &[f64]| side * m.arena.evaluate(m.constraints[0].body, p);
+            let bent = (0..20_000).any(|_| {
+                let (p, q) = (rng.point(&LO, &HI), rng.point(&LO, &HI));
+                let mid: Vec<f64> = p.iter().zip(&q).map(|(a, b)| 0.5 * (a + b)).collect();
+                value(&mid) > 0.5 * (value(&p) + value(&q)) + 1e-9
+            });
+            assert!(
+                bent,
+                "{name} is convex on the points: the test proves nothing"
+            );
+        }
+    }
+
     /// What only `Proof::More` takes, with near misses it must refuse: Hessians, means,
     /// logarithms that are convex or concave, and rows that are convex as sets.
     #[test]

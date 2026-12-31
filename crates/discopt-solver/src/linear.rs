@@ -57,11 +57,12 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
 const INT_TOL: f64 = 1e-5;
-/// Rounding that may separate two evaluations of one objective.
-const GAP_ROUNDING: f64 = 1e-9;
 /// Nodes, and share of the time limit, for completing a start.
 const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
+/// Nodes for the values of the other variables where the integers are fixed. That is one linear
+/// program, but the engine stops before it takes the root's point if it may not have a second node.
+const OTHERS_NODES: usize = 10;
 /// Nodes for the feasible point an unbounded answer needs.
 const POINT_NODES: usize = 2000;
 /// A component of a ray below this is noise of the LP that found it.
@@ -436,10 +437,24 @@ fn exact(v: f64) -> BigRational {
 }
 
 /// Whether `objective` is within the gap `opts` asks for of `bound`.
+///
+/// It is the test that stops the MILP engine, and the one `Model.solve()` judges the answer by
+/// (`_gap_values_converged`), which takes an "optimal" back that fails it. So there is no
+/// allowance for rounding: 1e-9 of the objective is all of a gap of 1e-9 once more (#3016).
 pub(crate) fn gap_closed(objective: f64, bound: f64, opts: &SolveOptions) -> bool {
     let gap = (objective - bound).abs();
-    let scale = objective.abs().max(bound.abs());
-    gap <= opts.abs_gap.max(opts.rel_gap * scale) + GAP_ROUNDING * scale.max(1.0)
+    let scale = objective.abs().max(bound.abs()).max(1e-10);
+    gap <= opts.abs_gap || gap / scale <= opts.rel_gap
+}
+
+/// The lowest bound that closes the gap on `value`, to a rounding. The difference of the two may
+/// round to more than the gap, and [`gap_closed`] does not forgive that.
+fn one_gap_below(value: f64, opts: &SolveOptions) -> f64 {
+    let mut below = value - opts.abs_gap.max(opts.rel_gap * value.abs());
+    while below < value && !gap_closed(value, below, opts) {
+        below = below.next_up();
+    }
+    below
 }
 
 /// `min c'x + constant, A x = b, l <= x <= u`: the model's variables, then a slack per
@@ -856,6 +871,20 @@ impl Milp {
         let mut stop = MilpStop::None;
         let mut bound = f64::NEG_INFINITY;
         let mut infeasible = self.empty;
+        // The engine with the integers of a point fixed, for the values of the other variables.
+        let others_at = |x: &[f64]| {
+            let (l, u) = self.fixed(x);
+            let whole = self.whole(OTHERS_NODES, left(deadline));
+            self.run(
+                Run {
+                    l: &l,
+                    u: &u,
+                    hooks,
+                    ..whole
+                },
+                opts,
+            )
+        };
         if !infeasible {
             let listens = opts.log.is_some() || opts.first_point.is_some();
             let listener = listens.then(|| Box::new(told.clone()) as _);
@@ -917,23 +946,19 @@ impl Milp {
                         answer.rejected_points += 1;
                         // Rounding an integer can break a row the engine accepted;
                         // the other variables may be able to repair it.
-                        let (l, u) = self.fixed(&r.x);
-                        let whole = self.whole(1, left(deadline));
-                        let y = self.run(
-                            Run {
-                                l: &l,
-                                u: &u,
-                                hooks,
-                                ..whole
-                            },
-                            opts,
-                        );
-                        check.check(&y.x).ok()
+                        check.check(&others_at(&r.x).x).ok()
                     });
                     let held = best.as_ref().map(|p| p.objective);
                     best = self.better(best, point);
                     let now = best.as_ref().map(|p| p.objective);
                     answer.solutions += usize::from(now != held);
+                }
+                if let Some(p) = best.as_ref().filter(|p| p.excess > 0.0) {
+                    let closed = |v: f64| {
+                        bound.is_finite() && gap_closed((self.sign * v).max(bound), bound, opts)
+                    };
+                    let kept = self.kept_to_its_rows(model, p, opts, closed, others_at);
+                    best = kept.or(best);
                 }
             }
         }
@@ -981,6 +1006,39 @@ impl Milp {
         Ok(answer)
     }
 
+    /// A point with the integers of `p` that keeps the rows and is worth as much, where `p` moved
+    /// onto its rows is not: where the gap is `closed` at the value of `p` and open at that of the
+    /// point moved.
+    ///
+    /// A binary that is 1 - 1e-9 in the engine's linear program is 1 to the engine, and the
+    /// continuous variables stay where `y <= 50 (1 - b)` left them, 5e-8 off their row at `b = 1`.
+    /// That passes the check, and 1200 units of `y` earn 1.2e-5 by it. `Model.solve()` moves the
+    /// point onto its rows, and there the gap was open and the proof lost (#3016). The linear
+    /// program with the integers at whole numbers has no such room.
+    fn kept_to_its_rows(
+        &self,
+        model: &ModelRepr,
+        p: &CheckedPoint,
+        opts: &SolveOptions,
+        closed: impl Fn(f64) -> bool,
+        others_at: impl Fn(&[f64]) -> MilpResult,
+    ) -> Option<CheckedPoint> {
+        if self.integer.is_empty() || !closed(p.objective) {
+            return None;
+        }
+        let mut check = (PointCheck::new(model).ok()?.switched(opts.switched)).on_the_way(true);
+        if closed(check.cleaned(p)?.objective) {
+            return None;
+        }
+        let other = others_at(&p.x);
+        if other.x.len() < self.n_struct {
+            return None;
+        }
+        let other = check.check(&other.x).ok()?;
+        let other = check.cleaned(&other).unwrap_or(other);
+        closed(other.objective).then_some(other)
+    }
+
     fn better(&self, a: Option<CheckedPoint>, b: Option<CheckedPoint>) -> Option<CheckedPoint> {
         match (a, b) {
             (Some(a), Some(b)) => Some(if self.sign * b.objective < self.sign * a.objective {
@@ -995,10 +1053,9 @@ impl Milp {
     /// What is left to look for with `p` at hand: what is not better by more than the gap is of
     /// no use.
     fn aim(&self, p: &CheckedPoint, opts: &SolveOptions) -> Aim {
-        let value = self.sign * p.objective;
         Aim {
             held: p.objective,
-            below: value - opts.abs_gap.max(opts.rel_gap * value.abs()),
+            below: one_gap_below(self.sign * p.objective, opts),
         }
     }
 
@@ -1429,6 +1486,7 @@ impl Milp {
             run.hooks.points,
             run.hooks.cuts,
         )
+        .tallied(&options)
     }
 }
 
@@ -1459,6 +1517,83 @@ mod tests {
                 "{off}: {status:?}"
             );
         }
+    }
+
+    /// #3016: the test of the engine and of `Model.solve()`, with nothing added for rounding.
+    #[test]
+    fn a_gap_is_closed_by_what_was_asked_for() {
+        let opts = SolveOptions {
+            rel_gap: 1e-9,
+            abs_gap: 1e-6,
+            ..SolveOptions::default()
+        };
+        for (v, b, closed) in [
+            (9_899.999_998_25, 9_900.0, true),
+            (9_899.999_988, 9_900.000_000_08, false),
+            (1e9, 1e9 + 1.0, true),
+            (1e9, 1e9 + 1.5, false),
+            (0.0, 1e-6, true),
+            (0.0, 1.5e-6, false),
+            (0.0, f64::INFINITY, false),
+        ] {
+            assert_eq!(gap_closed(v, b, &opts), closed, "{v} {b}");
+        }
+    }
+
+    /// #3021: a bound one gap below a value closes the gap, whatever the two round to.
+    #[test]
+    fn one_gap_below_closes_the_gap() {
+        let mut rounded = 0;
+        for (rel_gap, abs_gap) in [(1e-4, 1e-6), (1e-9, 1e-6), (1e-9, 0.0), (0.0, 0.0)] {
+            let opts = SolveOptions {
+                rel_gap,
+                abs_gap,
+                ..SolveOptions::default()
+            };
+            for k in 0..2000 {
+                let value = 9261.139363522447 * (0.0173 * k as f64 - 5.0);
+                let (gap, below) = (
+                    abs_gap.max(rel_gap * value.abs()),
+                    one_gap_below(value, &opts),
+                );
+                assert!(gap_closed(value, below, &opts), "{value} {below}");
+                assert!(value - below >= gap - 1e-15 * value.abs().max(1.0) * 4.0);
+                rounded += usize::from(!gap_closed(value, value - gap, &opts));
+            }
+        }
+        assert!(
+            rounded > 1000,
+            "{rounded}: the rounding is what this is about"
+        );
+    }
+
+    /// #3021: a start that only the check takes, and nothing better by the gap. That is a proof,
+    /// at the root and with every cost. By a rounding it was none for more than a third of them,
+    /// and another search had to do it again.
+    #[test]
+    fn a_start_with_nothing_one_gap_below_is_proved() {
+        let mut ran = 0;
+        for k in 0..60 {
+            let unit = 1.0 + 0.0173 * k as f64;
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.0, 5000.0).unwrap();
+            let y = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+            m.add_constraint(1000.0, x + y, f64::INFINITY).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, unit * x + 3.0 * unit * y)
+                .unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
+            let start = vec![1000.0 - 5e-5, 0.0];
+            let opts = SolveOptions {
+                start: Some(start.clone()),
+                ..SolveOptions::default()
+            };
+            let s = solve_linear(&model, &opts).unwrap().unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{unit}: {s:?}");
+            assert_eq!(s.x.as_ref(), Some(&start), "{unit}");
+            assert!(s.nodes <= 1 && s.bound < s.objective, "{unit}: {s:?}");
+            ran += 1;
+        }
+        assert_eq!(ran, 60);
     }
 
     /// Linear programs solved, edited and solved again: the kept basis leads to the same

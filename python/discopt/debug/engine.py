@@ -209,6 +209,8 @@ def _var_names(ctx: DebugContext) -> Optional[list[str]]:
     """
     from .context import flat_variable_names
 
+    if ctx.column_names is not None:
+        return ctx.column_names
     if ctx.names is not None:
         return ctx.names
     if ctx.model is None:
