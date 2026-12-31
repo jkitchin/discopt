@@ -370,7 +370,7 @@ class LpHandle:
             )
         # The NS bound is over the full point the simplex returned (logicals too):
         # ``certify_lp_dual`` measures the dual against ``obj`` only.
-        ns, _prov, why = certify_lp_dual(y, sf, obj, deadline=deadline)
+        ns, _prov, why = certify_lp_dual(y, sf, obj, deadline=deadline, margin=False)
         certified = _native_lp_certified(obj, ns, gap_tolerance, abs_gap_tolerance)
         self._basis = (np.asarray(cs).copy(), np.asarray(bv).copy())
         return LpHandleResult(

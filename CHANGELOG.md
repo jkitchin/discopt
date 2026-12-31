@@ -15,6 +15,10 @@ The release procedure that produces these entries is documented in
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.
+- **The bound of a large optimum is the optimum (#3030).** The dual bound of an LP was lowered by an allowance for rounding of
+  about 1e-13 of the objective's terms, 2e-4 for an optimum of 1.6e9, and at `gap_tolerance=0.0` the certificate was withdrawn.
+  The bound of a final LP is now computed with the rounding errors themselves, and is as valid. An objective that floating-point
+  numbers cannot tell to within the gap that was asked for, such as this one with `abs_gap_tolerance=0.0` too, is still `feasible`.
 - **An AMPL external function in a `.nl` file is refused by name (#3031).** `from_nl` and the Pyomo plugin said
   `unexpected expression line: 'f0 2'`. The message now says that external functions are not supported and which one is called.
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a

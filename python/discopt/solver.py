@@ -39812,7 +39812,9 @@ def _native_lp_ns_certificate(c, A_ub, b_ub, A_eq, b_eq, bounds, x, y, obj_const
             np.concatenate([c, np.zeros(m_ub)]), A, b, xl, xu, obj_const=obj_const
         )
         _NATIVE_NS_STDFORM_CACHE["entry"] = (key, sf)
-    ns, prov, why = certify_lp_dual(np.asarray(y, dtype=np.float64), sf, obj, deadline=deadline)
+    ns, prov, why = certify_lp_dual(
+        np.asarray(y, dtype=np.float64), sf, obj, deadline=deadline, margin=False
+    )
     return obj, ns, prov, why
 
 

@@ -22,7 +22,7 @@ use discopt_core::lp::crossover::{crossover_to_vertex, LpView};
 use discopt_core::lp::gomory::{separate_gomory, GomoryCut};
 use discopt_core::lp::mir::separate_mir;
 use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
-use discopt_core::lp::simplex::refine::ns_safe_bound_csc;
+use discopt_core::lp::simplex::refine::{ns_proved_bound_csc, ns_safe_bound_csc};
 use discopt_core::lp::simplex::{
     solve_lp as simplex_solve_lp, solve_lp_batch, solve_lp_warm, solve_lp_warm_csc, LpInstance,
     LpStatus, SimplexOptions, SparseCols,
@@ -1441,7 +1441,11 @@ pub fn solve_milp_py<'py>(
 /// sentinel. Returns `None` when the bound is `−∞`. The core function only
 /// `debug_assert`s its shapes, so they are validated here: a release build handed
 /// a short `col_ptr` would otherwise index out of bounds or read a wrong bound.
+///
+/// With `margin=False` it is `refine::ns_proved_bound_csc`, the proof without the relative
+/// margin, for the bound that the answer of an LP is given with (#3030).
 #[pyfunction]
+#[pyo3(signature = (y, c, m, n, col_ptr, row_idx, vals, b, lb, ub, margin=true))]
 pub fn ns_safe_bound_csc_py(
     y: PyReadonlyArray1<'_, f64>,
     c: PyReadonlyArray1<'_, f64>,
@@ -1453,6 +1457,7 @@ pub fn ns_safe_bound_csc_py(
     b: PyReadonlyArray1<'_, f64>,
     lb: PyReadonlyArray1<'_, f64>,
     ub: PyReadonlyArray1<'_, f64>,
+    margin: bool,
 ) -> PyResult<Option<f64>> {
     let (y, c, vals, b) = (
         y.as_slice()?,
@@ -1491,7 +1496,12 @@ pub fn ns_safe_bound_csc_py(
     }
     let cp: Vec<usize> = cp_raw.iter().map(|&v| v as usize).collect();
     let ri: Vec<usize> = ri_raw.iter().map(|&v| v as usize).collect();
-    Ok(ns_safe_bound_csc(y, c, &cp, &ri, vals, m, n, b, l, u))
+    let bound = if margin {
+        ns_safe_bound_csc
+    } else {
+        ns_proved_bound_csc
+    };
+    Ok(bound(y, c, &cp, &ri, vals, m, n, b, l, u))
 }
 
 /// CSC-input MILP entry (docs/dev/sparse-milp-plan.md T4): the constraint matrix is
