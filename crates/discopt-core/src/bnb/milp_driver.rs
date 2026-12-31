@@ -9421,6 +9421,23 @@ fn original_row_form(
     Some(rf)
 }
 
+/// The presolve of a solve, on rows with ranges.
+pub fn presolve_rows(
+    form: &crate::bnb::milp_presolve::RowForm,
+    deadline: Option<crate::clock::Instant>,
+    locked: Option<&[bool]>,
+) -> crate::bnb::milp_presolve::Presolved {
+    crate::bnb::milp_presolve::presolve_locked(
+        form,
+        1e-9,
+        20,
+        milp_implied_int_enabled(),
+        milp_sparsify_enabled(),
+        deadline,
+        locked,
+    )
+}
+
 /// Presolve the standard-form MILP (`A x = b`, structural columns `0..n_struct`, one
 /// singleton slack per inequality row after them), solve the reduced problem, map the
 /// answer back and re-verify it on the original rows. `None` means "solve the original
@@ -9445,7 +9462,6 @@ fn solve_presolved(
     seed: &mut Option<Vec<f64>>,
     reduced_infeasible: &mut Option<usize>,
 ) -> Option<MilpResult> {
-    use crate::bnb::milp_presolve::presolve_locked;
     assert_implied_subset(opts);
     let ns = opts.n_struct.min(n);
     let rf = original_row_form(csc, m, n, c, l, u, b, opts)?;
@@ -9464,12 +9480,8 @@ fn solve_presolved(
     // read as 0 ms in `DISCOPT_PROFILE` (measured: nsrand-ipx, 17 s of presolve, no
     // `MilpPresolve` line). Recorded after the search, with the presolve counters.
     let mut p = {
-        presolve_locked(
+        presolve_rows(
             &rf,
-            1e-9,
-            20,
-            milp_implied_int_enabled(),
-            milp_sparsify_enabled(),
             opts.time_limit_s
                 .filter(|t| t.is_finite() && *t >= 0.0)
                 .map(|t| t0 + std::time::Duration::from_secs_f64(t)),

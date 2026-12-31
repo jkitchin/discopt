@@ -110,6 +110,8 @@ pub enum ModelError {
     NotLinear(String),
     /// There is no optimal basis, or it has no such part.
     NoBasis(String),
+    /// Arrays whose lengths or indices do not fit together, or with an entry given twice.
+    BadArrays(String),
 }
 
 impl fmt::Display for ModelError {
@@ -146,6 +148,7 @@ impl fmt::Display for ModelError {
             ModelError::NoPoint => f.write_str("the solve found no point"),
             ModelError::NotLinear(what) => write!(f, "not a linear program: {what}"),
             ModelError::NoBasis(why) => write!(f, "no basis: {why}"),
+            ModelError::BadArrays(why) => write!(f, "not a model as arrays: {why}"),
         }
     }
 }
@@ -176,6 +179,7 @@ impl ModelError {
             ModelError::NoPoint => "no_point",
             ModelError::NotLinear(_) => "not_linear",
             ModelError::NoBasis(_) => "no_basis",
+            ModelError::BadArrays(_) => "bad_arrays",
         }
     }
 }
@@ -1049,7 +1053,7 @@ impl Number for Exact {
     }
 }
 
-fn usable(v: f64) -> bool {
+pub(crate) fn usable(v: f64) -> bool {
     v.abs() < INF
 }
 
@@ -1221,7 +1225,7 @@ impl Default for Model {
     }
 }
 
-fn check_ends(lower: f64, upper: f64) -> Result<(), ModelError> {
+pub(crate) fn check_ends(lower: f64, upper: f64) -> Result<(), ModelError> {
     let past = |v: f64| v.is_finite() && !usable(v);
     if lower.is_nan() || upper.is_nan() || past(lower) || past(upper) {
         return Err(ModelError::BadNumber(format!("[{lower}, {upper}]")));
@@ -1339,7 +1343,7 @@ impl Model {
     }
 
     /// [`add_constraint`](Self::add_constraint) for each, or for none.
-    pub(crate) fn add_rows(
+    pub(crate) fn add_each(
         &mut self,
         rows: impl Iterator<Item = (f64, Expr, f64)>,
     ) -> Result<Vec<Constr>, ModelError> {
@@ -1597,10 +1601,14 @@ impl Model {
         objective: impl Into<Expr>,
     ) -> Result<(), ModelError> {
         let body = self.body(&objective.into())?;
+        self.replace_objective(sense, body);
+        Ok(())
+    }
+
+    pub(crate) fn replace_objective(&mut self, sense: ObjectiveSense, body: Body) {
         let own = std::mem::replace(&mut self.objective, body).has_own();
         self.sense = sense;
         self.touch(if own { Part::All } else { Part::Objective });
-        Ok(())
     }
 
     /// Set the coefficient of `v` in the linear part of the objective, as

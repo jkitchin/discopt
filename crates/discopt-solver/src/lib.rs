@@ -50,12 +50,14 @@ mod logic;
 mod logic_oa;
 mod lots;
 mod lp_answer;
+mod matrix;
 mod model;
 mod moments;
 mod nl;
 mod nodes;
 #[cfg(test)]
 mod nodes_tests;
+mod objectives;
 mod once;
 mod outer;
 mod outer_point;
@@ -63,6 +65,7 @@ mod pieces;
 mod piecewise;
 mod poly;
 mod pounce_local;
+mod presolved;
 mod pricing;
 mod products;
 mod program;
@@ -110,9 +113,11 @@ pub use formula::Formula;
 pub use geometric::solve_geometric;
 pub use linear::{solve_lp, Vertex};
 pub use lp_answer::{Basis, BasisStatus, DualRay, LpAnswer, PrimalRay};
+pub use matrix::{Compressed, ModelArrays};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use nodes::{watch_nodes, NodeDone, Watching};
+pub use objectives::Objective;
 pub use once::{solve_convex_once, OnePoint};
 pub use outer::{OaAnswer, OaEvent};
 pub use outer_point::OaPointOptions;
@@ -120,6 +125,7 @@ pub use pieces::PieceOptions;
 pub use piecewise::Piecewise;
 pub use poly::plainly_nonconvex;
 pub use pounce_local::{Duals, LocalRun, PounceLocal};
+pub use presolved::PresolvedModel;
 pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,

@@ -1,10 +1,10 @@
-//! What `Model::solve_lp` says beside the solution (#3020), against the definitions: a basis by
-//! its values, a tableau by its equations, a range by solving again at and beyond its ends, a
-//! ray by walking along it.
+//! The calls for a caller who thinks in matrices (#3020), against the definitions: a basis by its
+//! values, a tableau by its equations, a range by solving again at and beyond its ends, a ray by
+//! walking along it, a presolved model by its optimum, and several objectives by enumeration.
 
 use discopt_solver::{
-    Basis, BasisStatus, Constr, Expr, LpAnswer, Member, Model, ModelError, ObjectiveSense, Range,
-    SolveStatus, Var, VarType,
+    Basis, BasisStatus, Compressed, Constr, Expr, LpAnswer, Member, Model, ModelArrays, ModelError,
+    Objective, ObjectiveSense, Range, SolveStatus, Var, VarType,
 };
 
 const INF: f64 = f64::INFINITY;
@@ -614,4 +614,513 @@ fn a_cost_that_nearly_cancels_does_not_run_for_ever() {
         let ended = [SolveStatus::Unbounded, SolveStatus::Unresolved];
         assert!(ended.contains(&s.status), "{:?}", s.status);
     }
+}
+
+/// A sparse matrix that owns its numbers.
+#[derive(Default)]
+struct Lists {
+    starts: Vec<usize>,
+    index: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl Lists {
+    fn of(lists: impl IntoIterator<Item = Vec<(usize, f64)>>) -> Lists {
+        let mut out = Lists {
+            starts: vec![0],
+            ..Lists::default()
+        };
+        for list in lists {
+            for (i, v) in list {
+                out.index.push(i);
+                out.values.push(v);
+            }
+            out.starts.push(out.index.len());
+        }
+        out
+    }
+
+    fn all(&self) -> Compressed<'_> {
+        Compressed {
+            starts: &self.starts,
+            index: &self.index,
+            values: &self.values,
+        }
+    }
+}
+
+impl Lp {
+    /// Ask some of the variables with two bounds to be whole. Returns the types.
+    fn mix(&mut self, dice: &mut Dice) -> Vec<VarType> {
+        let vars = self.vars.clone();
+        let kinds = vars.iter().map(|&(v, lo, hi)| {
+            let kind = match hi - lo < 20.0 && dice.up_to(3) > 0 {
+                true => VarType::Integer,
+                false => VarType::Continuous,
+            };
+            self.m.set_type(v, kind).unwrap();
+            kind
+        });
+        kinds.collect()
+    }
+
+    /// Panics unless `at` is a point of the program with this objective.
+    fn check(&self, kinds: &[VarType], at: &[(Var, f64)], objective: f64) {
+        let value = |v: Var| at.iter().find(|p| p.0 == v).unwrap().1;
+        for (&(v, lo, hi), kind) in self.vars.iter().zip(kinds) {
+            let x = value(v);
+            assert!(x >= lo - 1e-6 && x <= hi + 1e-6, "{lo} {x} {hi}");
+            assert!(*kind == VarType::Continuous || (x - x.round()).abs() < 1e-5);
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            let y = self.body(i, value);
+            assert!(y >= row.3 - 1e-5 && y <= row.4 + 1e-5, "{y} {row:?}");
+        }
+        let terms = self
+            .vars
+            .iter()
+            .zip(&self.costs)
+            .map(|(v, c)| c * value(v.0));
+        let own = self.constant + terms.sum::<f64>();
+        assert!(near(own, objective, 1e-6), "{own} {objective}");
+    }
+}
+
+#[test]
+fn arrays_make_the_model_that_expressions_make() {
+    let mut dice = Dice(0xa11a);
+    let mut optimal = 0;
+    for _ in 0..400 {
+        let mut lp = Lp::random(&mut dice, false);
+        let kinds = lp.mix(&mut dice);
+        let (n, m) = (lp.vars.len(), lp.rows.len());
+        let place = |v: Var| lp.vars.iter().position(|w| w.0 == v).unwrap();
+        let by_row = |r: usize| -> Vec<(usize, f64)> {
+            let terms = lp.rows[r].1.iter();
+            terms.map(|&(v, a)| (place(v), a)).collect()
+        };
+        // The first rows with the model, and the others after it.
+        let first = dice.up_to(m + 1);
+        let column = |j: usize| -> Vec<(usize, f64)> {
+            let entry = |i: usize| by_row(i).into_iter().find(|e| e.0 == j).map(|e| (i, e.1));
+            (0..first).rev().filter_map(entry).collect()
+        };
+        let (matrix, later) = (
+            Lists::of((0..n).map(column)),
+            Lists::of((first..m).map(by_row)),
+        );
+        let side = |pick: fn(&(Constr, Vec<(Var, f64)>, f64, f64, f64)) -> f64| {
+            let all = lp.rows.iter().map(|r| pick(r) - r.2);
+            all.collect::<Vec<f64>>()
+        };
+        let (row_lower, row_upper) = (side(|r| r.3), side(|r| r.4));
+        let (mut model, x, mut rows) = Model::from_arrays(&ModelArrays {
+            sense: lp.sense,
+            constant: lp.constant,
+            cost: &lp.costs,
+            lower: &lp.vars.iter().map(|v| v.1).collect::<Vec<_>>(),
+            upper: &lp.vars.iter().map(|v| v.2).collect::<Vec<_>>(),
+            kind: &kinds,
+            row_lower: &row_lower[..first],
+            row_upper: &row_upper[..first],
+            matrix: matrix.all(),
+            hessian: None,
+        })
+        .unwrap();
+        let more = model.add_rows(&x, &row_lower[first..], later.all(), &row_upper[first..]);
+        rows.extend(more.unwrap());
+        assert_eq!((x.len(), rows.len()), (n, m));
+        let (ours, theirs) = (model.solve().unwrap(), lp.m.solve().unwrap());
+        assert_eq!(ours.status, theirs.status);
+        if let (Some(a), Some(b)) = (ours.objective, theirs.objective) {
+            assert!(near(a, b, 1e-6), "{a} {b}");
+            let at: Vec<(Var, f64)> = (lp.vars.iter().zip(&x))
+                .map(|(v, &x)| (v.0, ours.value(x).unwrap()))
+                .collect();
+            lp.check(&kinds, &at, a);
+            optimal += 1;
+        }
+    }
+    assert!(optimal > 150, "{optimal}");
+}
+
+#[test]
+fn a_hessian_is_half_of_the_whole_matrix() {
+    let line = |n| Lists::of(vec![Vec::new(); n]);
+    let quadratic = |sense, cost: &[f64], lower: &[f64], upper: &[f64], hessian: Compressed| {
+        Model::from_arrays(&ModelArrays {
+            sense,
+            constant: 1.0,
+            cost,
+            lower,
+            upper,
+            kind: &[],
+            row_lower: &[],
+            row_upper: &[],
+            matrix: line(cost.len()).all(),
+            hessian: Some(hessian),
+        })
+        .map(|(m, ..)| m.solve().unwrap())
+    };
+    // 1 - 4 x - 6 y + (2 x^2 + 2 x y + 4 y^2) / 2 is least at (10/7, 8/7).
+    let convex = Lists::of([vec![(1, 1.0), (0, 2.0)], vec![(1, 4.0)]]);
+    let free = ([-INF; 2], [INF; 2]);
+    let minimize = ObjectiveSense::Minimize;
+    let s = quadratic(minimize, &[-4.0, -6.0], &free.0, &free.1, convex.all()).unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal);
+    assert!(near(s.objective.unwrap(), 1.0 - 44.0 / 7.0, 1e-6), "{s:?}");
+    // 1 + x y over a box, which is not convex.
+    let bent = Lists::of([vec![(1, 1.0)], vec![]]);
+    let s = quadratic(minimize, &[0.0; 2], &[-1.0, -2.0], &[3.0, 4.0], bent.all()).unwrap();
+    assert!(near(s.objective.unwrap(), -5.0, 1e-6), "{s:?}");
+    let maximize = ObjectiveSense::Maximize;
+    let s = quadratic(maximize, &[0.0; 2], &[-1.0, -2.0], &[3.0, 4.0], bent.all()).unwrap();
+    assert!(near(s.objective.unwrap(), 13.0, 1e-6), "{s:?}");
+    let above = Lists::of([vec![], vec![(0, 1.0)]]);
+    let refused = quadratic(minimize, &[0.0; 2], &[0.0; 2], &[1.0; 2], above.all());
+    assert!(matches!(refused, Err(ModelError::BadArrays(_))));
+}
+
+#[test]
+fn arrays_that_do_not_fit_are_refused_and_change_nothing() {
+    let good = ModelArrays {
+        sense: ObjectiveSense::Minimize,
+        constant: 0.0,
+        cost: &[1.0, 1.0],
+        lower: &[0.0, 0.0],
+        upper: &[4.0, 4.0],
+        kind: &[],
+        row_lower: &[1.0],
+        row_upper: &[INF],
+        matrix: Compressed {
+            starts: &[0, 1, 2],
+            index: &[0, 0],
+            values: &[1.0, 1.0],
+        },
+        hessian: None,
+    };
+    assert_eq!(
+        Model::from_arrays(&good)
+            .unwrap()
+            .0
+            .solve()
+            .unwrap()
+            .objective,
+        Some(1.0)
+    );
+    let matrix = |starts, index, values| ModelArrays {
+        matrix: Compressed {
+            starts,
+            index,
+            values,
+        },
+        ..good
+    };
+    let unfit: [ModelArrays; 11] = [
+        ModelArrays {
+            lower: &[0.0],
+            ..good
+        },
+        ModelArrays {
+            upper: &[4.0; 3],
+            ..good
+        },
+        ModelArrays {
+            kind: &[VarType::Integer],
+            ..good
+        },
+        ModelArrays {
+            row_upper: &[],
+            ..good
+        },
+        matrix(&[0, 2], &[0, 0], &[1.0, 1.0]),
+        matrix(&[0, 1, 1], &[0, 0], &[1.0, 1.0]),
+        matrix(&[1, 1, 2], &[0, 0], &[1.0, 1.0]),
+        matrix(&[0, 3, 2], &[0, 0], &[1.0, 1.0]),
+        matrix(&[0, 1, 2], &[0, 1], &[1.0, 1.0]),
+        matrix(&[0, 2, 2], &[0, 0], &[1.0, 1.0]),
+        matrix(&[0, 1, 2], &[0, 0], &[1.0]),
+    ];
+    for arrays in &unfit {
+        let why = Model::from_arrays(arrays).map(|_| ()).unwrap_err();
+        assert!(matches!(why, ModelError::BadArrays(_)), "{why} {arrays:?}");
+    }
+    let wrong = [
+        ModelArrays {
+            cost: &[f64::NAN, 1.0],
+            ..good
+        },
+        ModelArrays {
+            constant: INF,
+            ..good
+        },
+        ModelArrays {
+            lower: &[f64::NAN, 0.0],
+            ..good
+        },
+        ModelArrays {
+            row_lower: &[INF],
+            ..good
+        },
+        matrix(&[0, 1, 2], &[0, 0], &[INF, 1.0]),
+    ];
+    for arrays in &wrong {
+        let why = Model::from_arrays(arrays).map(|_| ()).unwrap_err();
+        assert!(matches!(why, ModelError::BadNumber(_)), "{why} {arrays:?}");
+    }
+    let crossed = ModelArrays {
+        row_upper: &[0.0],
+        ..good
+    };
+    let why = Model::from_arrays(&crossed).map(|_| ()).unwrap_err();
+    assert!(matches!(why, ModelError::Crossed { .. }));
+
+    // The second row is wrong each time, and the first one is not added either.
+    let (mut m, x, rows) = Model::from_arrays(&good).unwrap();
+    let two = |index, values| Compressed {
+        starts: &[0, 1, 2],
+        index,
+        values,
+    };
+    for (lower, body, upper, vars) in [
+        (
+            &[3.0, 3.0],
+            two(&[0, 2], &[1.0, 1.0]),
+            &[INF, INF],
+            [x[0], x[1]],
+        ),
+        (
+            &[3.0, 3.0],
+            two(&[0, 1], &[1.0, INF]),
+            &[INF, INF],
+            [x[0], x[1]],
+        ),
+        (
+            &[3.0, 3.0],
+            two(&[0, 1], &[1.0, 1.0]),
+            &[INF, 2.0],
+            [x[0], x[1]],
+        ),
+        (
+            &[3.0, 3.0],
+            two(&[0, 1], &[1.0, 1.0]),
+            &[INF, INF],
+            [x[0], x[0]],
+        ),
+    ] {
+        assert!(m.add_rows(&vars, lower, body, upper).is_err());
+    }
+    assert!(m
+        .set_quadratic_objective(good.sense, 0.0, &x, &[1.0], good.matrix)
+        .is_err());
+    assert_eq!(m.solve().unwrap().objective, Some(1.0));
+    assert_eq!(
+        m.add_constraint(0.0, x[0] + x[1], 8.0)
+            .map(|c| c != rows[0]),
+        Ok(true)
+    );
+}
+
+#[test]
+fn a_presolved_model_has_the_same_optimum() {
+    let mut dice = Dice(0x5150);
+    // Optimal, without an optimum by presolve, without one by the solver; columns gone.
+    let (mut seen, mut same) = ([[0; 4]; 2], 0);
+    for case in 0..1200 {
+        let mut lp = Lp::random(&mut dice, case % 4 < 2);
+        let whole = case % 2;
+        let kinds = match whole {
+            0 => vec![VarType::Continuous; lp.vars.len()],
+            _ => lp.mix(&mut dice),
+        };
+        let truth = lp.m.solve().unwrap();
+        let Some(p) = lp.m.presolve().unwrap() else {
+            assert_ne!(truth.status, SolveStatus::Optimal);
+            seen[whole][1] += 1;
+            continue;
+        };
+        let (small, y, rows) = Model::from_arrays(&p.arrays()).unwrap();
+        assert_eq!(
+            (y.len(), rows.len()),
+            (p.variables().len(), p.constraints().len())
+        );
+        assert_eq!(
+            (p.variable_names().len(), p.constraint_names().len()),
+            (y.len(), rows.len())
+        );
+        let found = small.solve().unwrap();
+        // What presolve rounds can take a proof that there is no optimum, but makes none.
+        let optimal = SolveStatus::Optimal;
+        assert_eq!(
+            found.status == optimal,
+            truth.status == optimal,
+            "case {case}: {found:?}"
+        );
+        if truth.status != optimal {
+            seen[whole][2] += 1;
+            same += usize::from(found.status == truth.status);
+            continue;
+        }
+        let best = truth.objective.unwrap();
+        assert!(
+            near(found.objective.unwrap(), best, 1e-6),
+            "case {case}: {found:?} {best}"
+        );
+        let y: Vec<f64> = y.iter().map(|&y| found.value(y).unwrap()).collect();
+        lp.check(&kinds, &p.solution(&y).unwrap(), best);
+        assert!(p.solution(&vec![0.0; y.len() + 1]).is_err());
+        seen[whole][0] += 1;
+        seen[whole][3] += lp.vars.len() - y.len();
+    }
+    println!("{seen:?} (optimal, none by presolve, none by the solver, columns gone)");
+    let none = seen[0][2] + seen[1][2];
+    println!("{same} of {none} for the same reason");
+    assert!(none > 100 && same * 10 > none * 9);
+    assert!(
+        seen.iter().all(|s| s[0] > 200 && s[1] > 10 && s[3] > 200),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_presolved_model_names_what_is_left() {
+    // No rule of presolve takes this apart.
+    let mut m = Model::new();
+    let gone = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+    let x = m.add_vars(VarType::Binary, 0.0, 1.0, &[5]).unwrap();
+    m.delete_var(gone).unwrap();
+    m.set_var_name(x[1], "second").unwrap();
+    let weights = [[3.0, 5.0, 7.0, 4.0, 6.0], [6.0, 3.0, 4.0, 7.0, 5.0]];
+    for w in weights {
+        let body = (0..5).map(|j| w[j] * x[j]).sum::<Expr>();
+        let c = m.add_constraint(-INF, body, 13.0).unwrap();
+        m.set_constraint_name(c, format!("room{}", w[0])).unwrap();
+    }
+    let gain = (0..5).map(|j| [5.0, 4.0, 7.0, 6.0, 5.0][j] * x[j]);
+    m.set_objective(ObjectiveSense::Maximize, gain.sum::<Expr>())
+        .unwrap();
+    let p = m.presolve().unwrap().unwrap();
+    assert_eq!(p.variables(), x.iter().copied().collect::<Vec<Var>>());
+    assert_eq!(p.variable_names()[1], "second");
+    assert_eq!(p.constraint_names(), ["room3", "room6"]);
+    assert!(p.arrays().kind.iter().all(|k| *k == VarType::Binary));
+
+    m.set_objective(ObjectiveSense::Maximize, x[0] * x[1])
+        .unwrap();
+    assert!(matches!(m.presolve(), Err(ModelError::NotLinear(_))));
+}
+
+#[test]
+fn objectives_are_taken_in_the_order_of_their_priorities() {
+    let mut dice = Dice(0x0b1ec7);
+    let (mut levels, mut cut) = (0, 0);
+    for case in 0..250 {
+        let mut m = Model::new();
+        let x = m.add_vars(VarType::Integer, 0.0, 4.0, &[3]).unwrap();
+        let row = [0; 3].map(|_| dice.within(-3, 3));
+        let least = dice.within(-4, 3);
+        let body = (0..3).map(|j| row[j] * x[j]).sum::<Expr>();
+        m.add_constraint(least, body, INF).unwrap();
+        let own = m.solve().unwrap();
+        let all: Vec<[f64; 3]> = (0..125)
+            .map(|k| [k % 5, k / 5 % 5, k / 25].map(|v| v as f64))
+            .filter(|p| (0..3).map(|j| row[j] * p[j]).sum::<f64>() >= least)
+            .collect();
+        let sense = match dice.up_to(2) {
+            0 => ObjectiveSense::Minimize,
+            _ => ObjectiveSense::Maximize,
+        };
+        let sign = if sense == ObjectiveSense::Minimize {
+            1.0
+        } else {
+            -1.0
+        };
+        // Costs, weight, priority, tolerances.
+        let list: Vec<([f64; 3], f64, i32, f64, f64)> = (0..1 + dice.up_to(4))
+            .map(|_| {
+                let absolute = [0.0, 1.0, 2.0, INF][dice.up_to(4)];
+                let relative = [0.0, 0.25, 0.5][dice.up_to(3)];
+                let costs = [0; 3].map(|_| dice.within(-4, 4));
+                let weight = [1.0, 2.0, -1.0][dice.up_to(3)];
+                (costs, weight, dice.up_to(3) as i32, absolute, relative)
+            })
+            .collect();
+        let given: Vec<Objective> = (list.iter())
+            .map(|&(c, w, p, a, r)| {
+                let body = (0..3).map(|j| c[j] * x[j]).sum::<Expr>();
+                Objective::new(body).weight(w).priority(p).tolerance(a, r)
+            })
+            .collect();
+        let found = m.solve_objectives(sense, &given).unwrap();
+        let mut left = all.clone();
+        let mut truth = Vec::new();
+        for p in (0..3).rev() {
+            let level: Vec<_> = list.iter().filter(|o| o.2 == p).collect();
+            if level.is_empty() {
+                continue;
+            }
+            let value = |x: &[f64; 3]| {
+                let one = |o: &&([f64; 3], f64, i32, f64, f64)| {
+                    o.1 * (0..3).map(|j| o.0[j] * x[j]).sum::<f64>()
+                };
+                sign * level.iter().map(one).sum::<f64>()
+            };
+            let Some(best) = left.iter().map(value).reduce(f64::min) else {
+                truth.push(None);
+                break;
+            };
+            let give = level
+                .iter()
+                .map(|o| o.3.min(o.4 * best.abs()))
+                .fold(INF, f64::min);
+            truth.push(Some(sign * best));
+            let before = left.len();
+            left.retain(|x| value(x) <= best + give + 1e-9);
+            cut += usize::from(left.len() < before);
+            levels += 1;
+        }
+        let ours: Vec<Option<f64>> = found.iter().map(|o| o.objective).collect();
+        assert_eq!(ours.len(), truth.len(), "case {case}: {ours:?} {truth:?}");
+        for (a, b) in ours.iter().zip(&truth) {
+            let same = a.is_some() == b.is_some();
+            assert!(
+                same && near(a.unwrap_or(0.0), b.unwrap_or(0.0), 1e-6),
+                "{ours:?} {truth:?}"
+            );
+        }
+        // The model is the one it was.
+        assert_eq!(m.solve().unwrap().objective, own.objective);
+    }
+    println!("{levels} levels, {cut} of them left out a point");
+    assert!(levels > 300 && cut > 200);
+}
+
+#[test]
+fn an_objective_need_not_be_linear() {
+    let mut m = Model::new();
+    let x = m.add_vars(VarType::Continuous, -3.0, 3.0, &[2]).unwrap();
+    // The circle of radius 2, up to a quarter, and on it the least product.
+    let far = Objective::new((x[0].pow(2.0) + x[1].pow(2.0) - 4.0).abs()).priority(1);
+    let product = Objective::new(x[0] * x[1]);
+    let list = [product, far.tolerance(0.25, INF)];
+    let found = m.solve_objectives(ObjectiveSense::Minimize, &list).unwrap();
+    assert!(near(found[0].objective.unwrap(), 0.0, 1e-5), "{found:?}");
+    assert!(
+        near(found[1].objective.unwrap(), -4.25 / 2.0, 1e-4),
+        "{found:?}"
+    );
+    for wrong in [
+        Objective::new(x[0]).weight(INF),
+        Objective::new(x[0]).tolerance(-1.0, 0.0),
+        Objective::new(x[0]).tolerance(0.0, f64::NAN),
+    ] {
+        let refused = m.solve_objectives(ObjectiveSense::Minimize, &[wrong]);
+        assert!(matches!(refused, Err(ModelError::BadNumber(_))));
+    }
+    // Without an end, the first solve is the last.
+    let y = m.add_var(VarType::Continuous, 0.0, INF).unwrap();
+    let list = [Objective::new(y).priority(3), Objective::new(x[0])];
+    let found = m.solve_objectives(ObjectiveSense::Maximize, &list).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].status, SolveStatus::Unbounded);
 }

@@ -60,7 +60,7 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
-const INT_TOL: f64 = 1e-5;
+pub(crate) const INT_TOL: f64 = 1e-5;
 /// Rounding that may separate two evaluations of one objective.
 const GAP_ROUNDING: f64 = 1e-9;
 /// Nodes, and share of the time limit, for completing a start.
