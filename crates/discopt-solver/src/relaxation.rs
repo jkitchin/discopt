@@ -799,6 +799,48 @@ struct Relaxed {
     kept: Vec<Row>,
 }
 
+/// What one semidefinite relaxation proves of a model by polynomials.
+pub(crate) struct Bounded {
+    /// `-inf` without one.
+    pub(crate) bound: f64,
+    pub(crate) infeasible: bool,
+    /// A point recovered from the products.
+    pub(crate) start: Option<Vec<f64>>,
+}
+
+/// The Shor relaxation of `min objective` over `rows` and a box, all at most quadratic.
+/// `model` has no part in it but its name.
+pub(crate) fn bounded(
+    model: &ModelRepr,
+    objective: Poly,
+    rows: Vec<Row>,
+    (lo, hi): (Vec<f64>, Vec<f64>),
+    binary: Vec<bool>,
+    deadline: Option<Instant>,
+) -> Bounded {
+    let read = Read {
+        model,
+        sign: 1.0,
+        objective: Some(objective),
+        rows: vec![],
+        lo,
+        hi,
+        binary,
+    };
+    let mut known = Known {
+        bound: f64::NEG_INFINITY,
+        multipliers: vec![],
+    };
+    let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let how = RelaxationOptions::default();
+    let found = relaxed(&read, rows, &how, &mut known, &left);
+    Bounded {
+        bound: known.bound,
+        infeasible: found.infeasible,
+        start: found.start,
+    }
+}
+
 fn relaxed(
     read: &Read,
     own: Vec<Row>,

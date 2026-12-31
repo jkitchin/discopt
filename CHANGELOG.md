@@ -44,6 +44,12 @@ The release procedure that produces these entries is documented in
   random mixtures 135 are proved in 10 s on one thread, 101 before, and none is lost.
   MINLPLib's `ex6_2_5`, `ex6_2_7` and `ex6_2_13`, which no solver listed there has closed, are proved in under 1 s each. The option
   `faces = 0` of the Rust solver switches it off.
+- **Power flow in polar coordinates and with switched lines.** The Rust solver rewrites products `v w cos(s - t)` as polynomials
+  and gives a quadratic function that a 0/1 variable switches on one copy of its variables for each side of the switch. The
+  semidefinite relaxation of that is exact or nearly so for networks, each bound is proved, and a tree over the switches closes
+  the rest. Eleven more of MINLPLib's 33 such models are proved in 30 s on one thread, and one is proved to have no point. With
+  `transswitch0030r` and `0030p`, which need more threads or time, eleven of them are models that no solver listed there has
+  closed. The option `semidefinite = 0` of the Rust solver switches it off.
 
 ### Fixed
 

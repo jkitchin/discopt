@@ -39,7 +39,9 @@ const CONE_TOL: f64 = 1e-5;
 const LINEAR_TOL: f64 = 1e-8;
 /// A linear relaxation with more rows is solved without factorizations.
 const MANY_ROWS: usize = 10_000;
-const CONE_STEPS: usize = 60;
+/// None of 282 models has a use for more than 32; `powerflow0118p` stalls, and 60 took it twice
+/// the time for the same bound.
+const CONE_STEPS: usize = 40;
 const LINEAR_STEPS: usize = 200;
 
 /// `lower <= body <= upper`, true of every point of the model. `body` is quadratic.

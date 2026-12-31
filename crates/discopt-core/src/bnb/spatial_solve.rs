@@ -696,6 +696,10 @@ pub struct Extra {
     /// variables is solved on the faces of its box (`docs/dev/performance-plan.md`, section
     /// 311). Read by the solver crate.
     pub faces: bool,
+    /// A quadratic model that is given in polar coordinates, or has parts that 0/1 variables
+    /// switch on, is tried with semidefinite relaxations (`docs/dev/performance-plan.md`,
+    /// section 312). Read by the solver crate.
+    pub semidefinite: bool,
 }
 
 impl Default for Extra {
@@ -713,13 +717,14 @@ impl Default for Extra {
             lp_dive: true,
             relaxation_milp: true,
             faces: true,
+            semidefinite: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 13] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -732,6 +737,7 @@ impl Extra {
         "lp_dive",
         "relaxation_milp",
         "faces",
+        "semidefinite",
     ];
 
     /// The switch of the method called `name`.
@@ -749,6 +755,7 @@ impl Extra {
             "lp_dive" => Some(&mut self.lp_dive),
             "relaxation_milp" => Some(&mut self.relaxation_milp),
             "faces" => Some(&mut self.faces),
+            "semidefinite" => Some(&mut self.semidefinite),
             _ => None,
         }
     }
