@@ -6,12 +6,14 @@ use crate::program::Program;
 use crate::ranging::Ranging;
 use crate::tableau::Tableau;
 use crate::tasks::Multipliers;
-use crate::{Constr, Model, ModelError, Outcome, SolveStatus, Var, VarType};
+use crate::{Constr, Model, ModelError, Outcome, SolveOptions, SolveStatus, Var, VarType};
 use discopt_core::bnb::search_memory::RootBasis;
+use discopt_core::clock::Instant;
 use discopt_core::expr::ConstraintSense;
 use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 /// An entry of a ray that is smaller than this share of the largest is rounding.
 const RAY_NOISE: f64 = 1e-9;
@@ -265,13 +267,19 @@ impl Model {
         let start = self.last_basis();
         let mut found = Found::default();
         let outcome = self.solve_placed(|model, opts, places| {
+            let begun = Instant::now();
             // The simplex method takes like terms together, which `solve` can do without.
             let solved = match crate::is_rounded(model) {
                 true => None,
                 false => solve_lp_from(model, opts, start.as_ref())?,
             };
             let Some((vertex, ending)) = solved else {
-                return crate::solve(model, opts);
+                let left = |t: Duration| t.saturating_sub(begun.elapsed());
+                let opts = SolveOptions {
+                    time_limit: opts.time_limit.map(left),
+                    ..opts.clone()
+                };
+                return crate::solve(model, &opts);
             };
             found.pivots = vertex.pivots;
             let Ending {

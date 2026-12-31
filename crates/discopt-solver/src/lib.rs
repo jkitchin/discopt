@@ -892,7 +892,18 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     // of their own.
     let mut rest = remaining(opts, started);
     rest.start = first.x.clone().or(rest.start);
-    let second = search_nonlinear(model, &rest);
+    // Here too there is nothing to split at without an integer.
+    let whole = |v: &VarInfo| v.var_type != VarType::Continuous;
+    let few = linear::is_linear(model) && !model.variables.iter().any(whole);
+    if few {
+        rest.max_nodes = rest.max_nodes.min(linear::LP_NODES);
+    }
+    let mut second = search_nonlinear(model, &rest);
+    if let (Ok(s), true) = (&mut second, few && rest.max_nodes < opts.max_nodes) {
+        if s.status == SolveStatus::NodeLimit {
+            s.status = SolveStatus::Unresolved; // not the caller's limit
+        }
+    }
     Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)))
 }
 

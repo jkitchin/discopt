@@ -561,10 +561,12 @@ pub struct Presolved {
     /// Reduced-column indices of the columns that were continuous in the input and that
     /// [`Work::detect_implied_integers`] marked integral (primal and dual rules), in
     /// increasing order. They are integer in `form.is_int` (branching, cuts, propagation
-    /// may use their integrality) but not integer in the original problem, so a point
-    /// with one of them fractional is still feasible for it: HiGHS keeps these columns
-    /// out of `integer_cols` (the heuristics' set) and in `integral_cols`
-    /// (`HighsMipSolverData.cpp:1013-1050`).
+    /// may use their integrality) but not integer in the original problem: HiGHS keeps
+    /// these columns out of `integer_cols` (the heuristics' set) and in `integral_cols`
+    /// (`HighsMipSolverData.cpp:1013-1050`). The reduced problem still needs them
+    /// integral: a later step can have taken out an integer column that is integral only
+    /// where they are, so a point with one of them fractional may map back to one that
+    /// the original problem does not have.
     pub implied_int_cols: Vec<usize>,
 }
 
@@ -1391,6 +1393,12 @@ struct Work {
     /// Run the aggregator after the pass's row sweep instead of inside it
     /// ([`doubletons_first_enabled`]).
     doubletons_first: bool,
+    /// Whether nobody checks the point that is mapped back ([`presolve_exact`]):
+    /// [`Self::propagate`] then records no implied bounds, which can rest on each other,
+    /// and [`Self::move_cost`] leaves no cost that is only rounding.
+    exact: bool,
+    /// Per column, the most that its cost can be off by rounding, if [`Self::exact`].
+    cost_err: Vec<f64>,
     /// Per column: held by constraints the rows do not show ([`presolve_locked`]). Such a
     /// column is never eliminated by a substitution, and no rule whose argument moves it
     /// (or lets it re-optimize) uses it; what holds at every feasible point of the rows
@@ -1481,6 +1489,8 @@ impl Work {
             cache_implied_free: true,
             probing_dual_fix: false,
             dual_implied_eq: false,
+            exact: false,
+            cost_err: vec![0.0; f.n],
             forcing_cols_on: false,
             zero_cost_singletons_on: false,
             strengthen_ineq_on: false,
@@ -1942,6 +1952,23 @@ impl Work {
         bad
     }
 
+    /// Add `by`, which is `share` times the cost of the substituted column `s`, to the
+    /// cost of `x_k`. Costs that cancel leave a rest of about `1e-16`, and one on a column
+    /// without a bound makes the reduced problem unbounded. `solve_presolved` then solves
+    /// the original problem; for a caller of [`presolve_exact`] a cost that is within its
+    /// rounding error of zero is zero.
+    fn move_cost(&mut self, s: usize, k: usize, by: f64, share: f64) {
+        let old = self.c[k];
+        self.c[k] += by;
+        if self.exact {
+            self.cost_err[k] += 4.0 * f64::EPSILON * (old.abs() + by.abs());
+            self.cost_err[k] += self.cost_err[s] * share.abs();
+            if self.c[k].abs() <= self.cost_err[k] {
+                self.c[k] = 0.0;
+            }
+        }
+    }
+
     /// Replace column `s` by `c0 + f x_t` in every alive row and the objective, and
     /// mark `s` removed. The caller records the postsolve step and has made `x_t`'s
     /// bounds imply `x_s`'s.
@@ -1963,7 +1990,7 @@ impl Work {
         let tmax = self.l[t].abs().max(self.u[t].abs());
         self.col_alive[s] = false;
         self.offset += self.c[s] * c0;
-        self.c[t] += self.c[s] * f;
+        self.move_cost(s, t, self.c[s] * f, f);
         let srows = self.col_rows[s].clone();
         for q in srows {
             if !self.row_alive[q] {
@@ -2076,6 +2103,7 @@ impl Work {
         self.col_aff[j] = (s0 * s, s0 * b + b0);
         self.offset += self.c[j] * b;
         self.c[j] *= s;
+        self.cost_err[j] *= s.abs();
         for i in 0..self.col_rows[j].len() {
             let q = self.col_rows[j][i];
             if !self.row_alive[q] {
@@ -3860,7 +3888,8 @@ impl Work {
             // problem a relaxation: its infeasibility and (verified) optimum carry over, and
             // `solve_presolved` re-checks the postsolved point on the original rows and
             // bounds and falls back to the original problem when it fails or when the
-            // reduced problem is unbounded.
+            // reduced problem is unbounded. A caller that does not check it uses
+            // `presolve_exact`, which has no implied bounds of other columns to chain.
             match self
                 .cache_implied_free
                 .then(|| self.implied_free_screen(s))
@@ -3943,7 +3972,7 @@ impl Work {
             let c0 = rhs / a;
             self.offset += self.c[s] * c0;
             for &(k, v) in &terms {
-                self.c[k] -= self.c[s] * v / a;
+                self.move_cost(s, k, -(self.c[s] * v / a), v / a);
             }
             let srows = self.col_rows[s].clone();
             for q in srows {
@@ -4543,7 +4572,8 @@ impl Work {
     /// Bound propagation over the rows (HiGHS presolve's activity-based bound
     /// tightening): integer columns get their bounds tightened (rounded with HiGHS's
     /// `1e-6` integrality slack, so only points violating a row are removed); continuous
-    /// columns record implied bounds in `impl_l/impl_u` and keep their bounds.
+    /// columns record implied bounds in `impl_l/impl_u` and keep their bounds (but see
+    /// [`Self::exact`]).
     fn propagate(&mut self) -> bool {
         const INT_SLACK: f64 = 1e-6;
         let mut changed = false;
@@ -4682,7 +4712,7 @@ impl Work {
                             return false;
                         }
                     }
-                } else {
+                } else if !self.exact {
                     if bl > self.impl_l[j].0 {
                         self.impl_l[j] = (bl, r);
                     }
@@ -6729,16 +6759,21 @@ impl Work {
             }
             let direction = if scale < 0.0 { -1.0 } else { 1.0 };
             let mut side = CDouble::new(if scale < 0.0 { rlo } else { rup });
+            let mut rounding = Vec::new();
             for &i in &indices {
                 let coefdelta = (reducedcost[i] - maxviolation) * direction;
                 let pos = positions[i];
                 let col = self.rows[row].0[pos];
+                let old = self.rows[row].1[pos];
                 if complementation[i] == -1 {
                     side += coefdelta * self.l[col];
                     self.rows[row].1[pos] += coefdelta.to_f64();
                 } else {
                     side -= coefdelta * self.u[col];
                     self.rows[row].1[pos] -= coefdelta.to_f64();
+                }
+                if self.rows[row].1[pos].abs() <= 1e-12 * old.abs() {
+                    rounding.push(col);
                 }
             }
             if scale < 0.0 {
@@ -6756,6 +6791,14 @@ impl Work {
                     rv.swap_remove(k);
                 } else {
                     k += 1;
+                }
+            }
+            // A rest of rounding is one too. From `-y + 1.4e-16 x >= -2` column stuffing
+            // fixed the integer `x` at the bound that costs more, and the solve certified
+            // -9.04 for an optimum of -9.875 (`strengthening_leaves_no_rounding`).
+            for col in rounding {
+                if let Some(k) = self.rows[row].0.iter().position(|&k| k == col) {
+                    self.cancel_entry(row, k);
                 }
             }
             self.stats.strengthened_coefs += indices.len();
@@ -8263,6 +8306,43 @@ pub fn presolve_until(
     )
 }
 
+/// [`presolve_until`] for a caller that solves the reduced problem and does not check the
+/// answer on the original one: every solution of the reduced problem is one of the
+/// original, to the tolerances, and costs that cancel leave nothing. That is so only with
+/// all of `form.is_int` integral, [`Presolved::implied_int_cols`] too.
+///
+/// The others take a column out by substitution, bounds and all, when the rows imply its
+/// bounds, and read the other columns' bounds in those rows as the rows imply them. Two
+/// such bounds can each rest on the other: from `x - z + b = 4`, `y + z <= -6` and
+/// `y + 3.5 z - b = 8` with `x >= -1`, `z <= 1` and a binary `b`, `z <= 1` gives a bound on
+/// `y` which gives `z <= 1`. The reduced problem is then a relaxation (here it has a
+/// solution, `z = 6`, and the original has none). This one reads only the bounds that the
+/// columns have, so it can leave more of the problem.
+pub fn presolve_exact(
+    f: &RowForm,
+    feastol: f64,
+    max_passes: usize,
+    implied_int: bool,
+    sparsify: bool,
+    deadline: Option<crate::clock::Instant>,
+) -> Presolved {
+    presolve_impl_locked(
+        f,
+        feastol,
+        max_passes,
+        implied_int,
+        sparsify,
+        deadline,
+        true,
+        presolve_probing_enabled(),
+        presolve_dual_fix_probing_enabled(),
+        presolve_dual_implied_eq_enabled(),
+        None,
+        None,
+        true,
+    )
+}
+
 /// [`presolve_until`] of a model with constraints beside its rows on the `locked` columns
 /// (`bnb::convex_terms`): valid for the model with them, whatever they are.
 ///
@@ -8297,6 +8377,7 @@ pub fn presolve_locked(
         presolve_dual_implied_eq_enabled(),
         None,
         locked,
+        false,
     )
 }
 
@@ -8706,6 +8787,7 @@ fn presolve_impl(
         dual_implied_eq,
         doubletons_first,
         None,
+        false,
     )
 }
 
@@ -8723,8 +8805,10 @@ fn presolve_impl_locked(
     dual_implied_eq: bool,
     doubletons_first: Option<bool>,
     locked: Option<&[bool]>,
+    exact: bool,
 ) -> Presolved {
     let mut w = Work::new(f, feastol);
+    w.exact = exact;
     if let Some(k) = locked {
         assert_eq!(k.len(), f.n, "locked columns of another model");
         w.locked.copy_from_slice(k);
@@ -8802,7 +8886,9 @@ fn presolve_impl_locked(
         && EARLY_IMPLINT_TEST
             .with(|t| t.get())
             .unwrap_or_else(presolve_early_implint_enabled);
-    w.implicit_int_as_highs = early_implint;
+    // Taking such a column as continuous again drops what keeps an integer column that was
+    // removed since integral: only for a caller that checks the point.
+    w.implicit_int_as_highs = early_implint && !exact;
     while !w.infeasible && w.stats.passes < max_passes && !w.out_of_time() {
         w.stats.passes += 1;
         let (r0, c0) = alive(&w);
@@ -12150,6 +12236,61 @@ mod tests {
             checked > 1000 && fired > 50,
             "presolve arm fired too little: checked {checked} fired {fired}"
         );
+    }
+
+    /// The strengthened row was `-y + 1.4e-16 x >= -2`. By it column stuffing fixed `x`, the
+    /// only integer with a cost, at the bound that costs more: that point is feasible, so no
+    /// check objected, and the solve certified -9.04 for an optimum of -9.875.
+    #[test]
+    fn strengthening_leaves_no_rounding() {
+        let f = RowForm {
+            n: 2,
+            rows: vec![(vec![0, 1], vec![-1.0, 0.08333333333333333])],
+            lo: vec![-2.1666666666666665],
+            up: vec![INF],
+            c: vec![-2.0, 0.8333333333333334],
+            l: vec![2.0, -2.0],
+            u: vec![4.0, -1.0],
+            is_int: vec![true; 2],
+        };
+        let mut w = Work::new(&f, 1e-9);
+        assert!(w.strengthen_inequalities());
+        assert_eq!(w.rows[0], (vec![0], vec![-1.0]));
+        // The points are the same: y = 2, and x is free.
+        assert!((w.lo[0] + 2.0).abs() < 1e-12, "{}", w.lo[0]);
+        let p = presolve_until(&f, 1e-9, 20, true, true, None);
+        let x = p.postsolve(&vec![0.0; p.form.n], 2);
+        assert_eq!((p.form.n, x), (0, vec![2.0, -2.0]));
+    }
+
+    /// See [`presolve_exact`]: the bound of `z` rests on a bound of `y` that rests on it.
+    #[test]
+    fn exact_presolve_rests_no_bound_on_itself() {
+        // x, y, z, b: x - z + b = 4, y + z <= side, y + 3.5 z - b = 8.
+        let form = |side: f64, c: [f64; 4]| RowForm {
+            n: 4,
+            rows: vec![
+                (vec![0, 2, 3], vec![1.0, -1.0, 1.0]),
+                (vec![1, 2], vec![1.0, 1.0]),
+                (vec![1, 2, 3], vec![1.0, 3.5, -1.0]),
+            ],
+            lo: vec![4.0, f64::NEG_INFINITY, 8.0],
+            up: vec![4.0, side, 8.0],
+            c: c.to_vec(),
+            l: vec![-1.0, f64::NEG_INFINITY, f64::NEG_INFINITY, 0.0],
+            u: vec![INF, INF, 1.0, 1.0],
+            is_int: vec![false, false, false, true],
+        };
+        let exact = |f: &RowForm| presolve_exact(f, 1e-9, 20, true, true, None);
+        assert!(exact(&form(-6.0, [0.0; 4])).infeasible);
+        for c in [[0.0; 4], [0.0, 0.0, -1.0, 0.0], [-1.0, 0.0, 0.0, 0.0]] {
+            let p = exact(&form(5.5, c));
+            assert_eq!((p.infeasible, p.form.n), (false, 0), "{:?}", p.form);
+            let x = p.postsolve(&[], 4);
+            for (x, only) in x.iter().zip([5.0, 4.5, 1.0, 0.0]) {
+                assert!((x - only).abs() < 1e-9, "{x} {only} {c:?}");
+            }
+        }
     }
 
     /// `DISCOPT_MILP_PRESOLVE_COL_STUFFING` ([`Work::col_stuffing`]) keeps the optimum

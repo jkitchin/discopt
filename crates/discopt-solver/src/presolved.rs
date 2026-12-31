@@ -13,7 +13,9 @@ use discopt_core::lp::simplex::lp_presolve::{self, LpPresolved, RowLp};
 ///
 /// Its columns and rows are among those of the model, but their numbers can be others: bounds,
 /// sides and coefficients were tightened, and a column of a MILP can stand for its variable
-/// scaled and shifted. [`solution`](Self::solution) takes a point back.
+/// scaled and shifted. A continuous variable of a MILP can come out as an integer column, and
+/// has to stay one: an integer variable that is gone may be whole only because that one is.
+/// [`solution`](Self::solution) takes a point back.
 #[derive(Clone, Debug)]
 pub struct PresolvedModel {
     variables: Vec<Var>,
@@ -112,12 +114,19 @@ impl PresolvedModel {
 }
 
 impl Model {
-    /// The linear program or MILP that is left after the presolve with which
-    /// [`solve`](Self::solve) begins on such a model. A part that is not linear is refused
-    /// ([`ModelError::NotLinear`]).
+    /// The linear program or MILP that is left after presolve. A part that is not linear is
+    /// refused ([`ModelError::NotLinear`]).
+    ///
+    /// The rules are those with which [`solve`](Self::solve) begins on such a model, but for
+    /// what `solve` takes on trust and checks at the end. So a solution of the model that is
+    /// left gives one of this model, and an optimum gives an optimum, to the tolerances.
     ///
     /// `None` if presolve finds that there is no optimum, because there is no solution or none
-    /// is the best. It works with tolerances and proves neither, but `solve` does.
+    /// is the best. It works with tolerances and proves neither, but `solve` does. What it
+    /// rounds can also take a proof away: if the costs are a combination of the constraints,
+    /// a cost near 1e-16 can be left of a variable without bounds, and the model that is left
+    /// is unbounded or stays open where this one has an optimum. `solve` notices that, and
+    /// searches this model instead.
     ///
     /// ```
     /// use discopt_solver::{Model, ObjectiveSense, VarType};
@@ -167,13 +176,10 @@ impl Model {
                 is_int: program.kind.iter().map(whole).collect(),
             };
             let deadline = (self.options.time_limit).and_then(|t| Instant::now().checked_add(t));
-            let p = presolve_rows(&form, deadline, None);
+            let p = presolve_rows(&form, deadline);
             if p.infeasible {
                 return Ok(None);
             }
-            // A continuous column that some optimum has whole need not be asked to be.
-            let mut whole = p.form.is_int.clone();
-            p.implied_int_cols.iter().for_each(|&j| whole[j] = false);
             let left = Left {
                 rows: &p.form.rows,
                 lower: &p.form.lo,
@@ -181,7 +187,9 @@ impl Model {
                 l: &p.form.l,
                 u: &p.form.u,
                 c: &p.form.c,
-                whole,
+                // Those that presolve found to be whole too: it can have taken out an integer
+                // variable that only they keep whole.
+                whole: p.form.is_int.clone(),
                 offset: p.offset,
                 columns: &p.keep_cols,
                 constraints: &p.keep_rows,

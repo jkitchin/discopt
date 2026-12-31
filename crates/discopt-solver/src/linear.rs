@@ -46,8 +46,8 @@ use std::time::Duration;
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;
 const VERTEX_PIVOTS: usize = 100_000;
-/// Most nodes for a model without integers.
-const LP_NODES: usize = 100;
+/// Most nodes for a linear model without integers.
+pub(crate) const LP_NODES: usize = 100;
 /// The bound of a variable that was given none (`DEFAULT_VARIABLE_BOUND` in Python). One below
 /// it was written, and the LP that ignores it can be unbounded where the model is not.
 pub(crate) const OPEN_SIDE: f64 = 9.999e19;

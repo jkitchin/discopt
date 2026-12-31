@@ -620,6 +620,42 @@ fn a_cost_that_nearly_cancels_does_not_run_for_ever() {
     }
 }
 
+/// Two more of that kind, which the MILP engine hands on to the search of nonlinear models.
+#[test]
+fn a_search_after_the_lp_does_not_run_for_ever_either() {
+    let open = |lo, hi| (VarType::Continuous, lo, hi);
+    let three = Dense {
+        vars: vec![FREE, open(-INF, -1.5), open(0.0, 1.0)],
+        rows: vec![
+            (3.9000000000000004, vec![-0.3, -2.0, 4.0], INF),
+            (-INF, vec![-0.3, 0.1, 1.0], 0.7),
+        ],
+        costs: vec![0.3, -0.09999999999999998, -1.0],
+    };
+    let five = Dense {
+        vars: vec![FREE, FREE, open(-INF, 2.0), open(2.0, INF), FREE],
+        rows: vec![
+            (3.45, vec![0.1, 3.0, 0.0, 1.0, 0.0], INF),
+            (-INF, vec![-2.0, 0.0, 0.0, 0.5, 4.0], 11.0),
+            (-1.7, vec![4.0, 0.1, 0.0, 0.1, 0.0], INF),
+            (0.5, vec![0.0, 0.0, -2.0, 0.0, 3.0], INF),
+        ],
+        costs: vec![8.0, 0.1, -4.0, -0.9, -2.0],
+    };
+    for model in [three, five] {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        for s in [m.solve().unwrap(), m.solve_lp().unwrap().outcome] {
+            assert!(s.nodes <= 200, "{} nodes", s.nodes);
+            assert_eq!(s.status, SolveStatus::Unresolved);
+        }
+        // A limit of the caller's is named as one.
+        m.set_option("max_nodes", 20.0).unwrap();
+        assert_eq!(m.solve().unwrap().status, SolveStatus::NodeLimit);
+    }
+}
+
 /// A sparse matrix that owns its numbers.
 #[derive(Default)]
 struct Lists {
@@ -984,6 +1020,334 @@ fn a_presolved_model_has_the_same_optimum() {
         seen.iter().all(|s| s[0] > 200 && s[1] > 10 && s[3] > 200),
         "{seen:?}"
     );
+}
+
+/// The simplex method needs more than the time for this program, and `solve` comes after it.
+#[test]
+fn an_lp_keeps_to_its_time_limit() {
+    let mut dice = Dice(0x99);
+    let (n, limit) = (6000, 1.0);
+    let entries = |dice: &mut Dice| -> Vec<(usize, f64)> {
+        let mut at: Vec<usize> = (0..8).map(|_| dice.up_to(n)).collect();
+        at.sort_unstable();
+        at.dedup();
+        at.into_iter().map(|j| (j, dice.within(1, 9))).collect()
+    };
+    let rows = Lists::of((0..5000).map(|_| entries(&mut dice)));
+    let row_upper: Vec<f64> = (0..5000).map(|_| dice.within(100, 1000)).collect();
+    let cost: Vec<f64> = (0..n).map(|_| dice.within(1, 50)).collect();
+    let (mut m, x, _) = Model::from_arrays(&ModelArrays {
+        sense: ObjectiveSense::Maximize,
+        constant: 0.0,
+        cost: &cost,
+        lower: &vec![0.0; n],
+        upper: &vec![50.0; n],
+        kind: &[],
+        row_lower: &[],
+        row_upper: &[],
+        matrix: Lists::of(vec![Vec::new(); n]).all(),
+        hessian: None,
+    })
+    .unwrap();
+    m.add_rows(&x, &vec![-INF; 5000], rows.all(), &row_upper)
+        .unwrap();
+    m.set_option("time_limit", limit).unwrap();
+    let begun = std::time::Instant::now();
+    let status = m.solve_lp().unwrap().outcome.status;
+    let time = begun.elapsed().as_secs_f64();
+    println!("{status:?} after {time} s");
+    assert!(time < 1.8 * limit, "{time}");
+}
+
+/// A model by its numbers: the type and the bounds of each variable, the sides and all
+/// coefficients of each constraint, and the costs, which are to be least.
+#[derive(Debug)]
+struct Dense {
+    vars: Vec<(VarType, f64, f64)>,
+    rows: Vec<(f64, Vec<f64>, f64)>,
+    costs: Vec<f64>,
+}
+
+impl Dense {
+    /// Sparse rows around a point, open bounds, and costs that make the point an optimum,
+    /// whose objective is returned too. Every number is a sum of a few powers of 2, so that
+    /// this holds without rounding.
+    fn random(dice: &mut Dice) -> (Dense, f64) {
+        let half = |dice: &mut Dice, lo: i32, hi: i32| dice.within(2 * lo, 2 * hi) / 2.0;
+        let gap = |dice: &mut Dice| match dice.up_to(3) {
+            0 => INF,
+            1 => 0.0,
+            _ => half(dice, 0, 4),
+        };
+        let n = 4 + dice.up_to(5);
+        let (mut vars, mut at) = (Vec::new(), Vec::new());
+        for _ in 0..n {
+            let kind = [VarType::Continuous, VarType::Integer, VarType::Binary][dice.up_to(3)];
+            let x = match kind {
+                VarType::Binary => dice.within(0, 1),
+                VarType::Integer => dice.within(-3, 3),
+                _ => half(dice, -3, 3),
+            };
+            vars.push(match kind {
+                VarType::Binary => (kind, 0.0, 1.0),
+                _ => (kind, x - gap(dice), x + gap(dice)),
+            });
+            at.push(x);
+        }
+        let (mut rows, mut costs) = (Vec::new(), vec![0.0; n]);
+        for _ in 0..2 + dice.up_to(4) {
+            let mut row = vec![0.0; n];
+            for _ in 0..3 {
+                let some = [1.0, -1.0, 0.5, -2.0, 3.0, -0.25, 0.125, 4.0];
+                row[dice.up_to(n)] = some[dice.up_to(8)];
+            }
+            let own: f64 = row.iter().zip(&at).map(|(a, x)| a * x).sum();
+            let (lo, hi) = match dice.up_to(3) {
+                0 => (own - half(dice, 0, 2), INF),
+                1 => (-INF, own + half(dice, 0, 2)),
+                _ => (own, own),
+            };
+            // The dual of a side that the point is not on is zero.
+            let least = if hi == own { -2 } else { 0 };
+            let most = if lo == own { 2 } else { 0 };
+            let dual = dice.within(least, most);
+            costs.iter_mut().zip(&row).for_each(|(c, a)| *c += dual * a);
+            rows.push((lo, row, hi));
+        }
+        for ((_, lo, hi), (c, x)) in vars.iter().zip(costs.iter_mut().zip(&at)) {
+            let least = if hi == x { -3 } else { 0 };
+            *c += dice.within(least, if lo == x { 3 } else { 0 });
+        }
+        let best = costs.iter().zip(&at).map(|(c, x)| c * x).sum();
+        (Dense { vars, rows, costs }, best)
+    }
+
+    fn model(&self) -> Model {
+        let mut m = Model::new();
+        let add = |v: &(VarType, f64, f64)| m.add_var(v.0, v.1, v.2).unwrap();
+        let x: Vec<Var> = self.vars.iter().map(add).collect();
+        let sum = |c: &[f64]| c.iter().zip(&x).map(|(c, x)| *c * *x).sum::<Expr>();
+        for (lo, row, hi) in &self.rows {
+            m.add_constraint(*lo, sum(row), *hi).unwrap();
+        }
+        let costs = sum(&self.costs);
+        m.set_objective(ObjectiveSense::Minimize, costs).unwrap();
+        m.set_option("max_nodes", 500.0).unwrap();
+        m.set_option("rel_gap", 1e-7).unwrap();
+        m
+    }
+
+    /// The optimum by `solve` and from the presolved model, whose solution has to be one of
+    /// this model. Each is `None` without a solution, and both are if there are too many nodes.
+    fn both(&self) -> Option<[Option<f64>; 2]> {
+        let m = self.model();
+        let own = m.solve().unwrap();
+        let Some(p) = m.presolve().unwrap() else {
+            return Some([own.objective, None]);
+        };
+        let (mut small, y, _) = Model::from_arrays(&p.arrays()).unwrap();
+        small.set_option("max_nodes", 500.0).unwrap();
+        small.set_option("rel_gap", 1e-7).unwrap();
+        let found = small.solve().unwrap();
+        if [&own, &found]
+            .iter()
+            .any(|s| s.status == SolveStatus::NodeLimit)
+        {
+            return None;
+        }
+        assert_eq!(found.status, own.status, "{self:?}");
+        if found.status == SolveStatus::Infeasible {
+            return Some([None; 2]);
+        }
+        let y: Vec<f64> = y.iter().map(|&y| found.value(y).unwrap()).collect();
+        let x = p.solution(&y).unwrap();
+        for (&(_, x), v) in x.iter().zip(&self.vars) {
+            assert!(x >= v.1 - 1e-6 && x <= v.2 + 1e-6, "{x} {v:?} {self:?}");
+            let whole = v.0 == VarType::Continuous || (x - x.round()).abs() < 1e-5;
+            assert!(whole, "{x} {v:?} {self:?}");
+        }
+        for (lo, row, hi) in &self.rows {
+            let body: f64 = row.iter().zip(&x).map(|(a, x)| a * x.1).sum();
+            assert!(body >= lo - 1e-5 && body <= hi + 1e-5, "{body} {self:?}");
+        }
+        Some([own.objective, found.objective])
+    }
+
+    fn check(&self, best: Option<f64>) {
+        for found in self.both().expect("few nodes") {
+            let same = match (found, best) {
+                (Some(a), Some(b)) => near(a, b, 1e-6),
+                (a, b) => a == b,
+            };
+            assert!(same, "{found:?} {best:?} {self:?}");
+        }
+    }
+}
+
+const FREE: (VarType, f64, f64) = (VarType::Continuous, -INF, INF);
+const BIT: (VarType, f64, f64) = (VarType::Binary, 0.0, 1.0);
+
+/// Presolve finds that some continuous variables are whole at an optimum, and takes integer
+/// variables out that are whole only because those are.
+#[test]
+fn a_presolved_model_keeps_its_integers() {
+    use VarType::{Continuous, Integer};
+    let left = Dense {
+        vars: vec![
+            FREE,
+            (Integer, -INF, 7.0),
+            (Continuous, -4.0, 1.0),
+            BIT,
+            (Continuous, -4.0, 1.5),
+            BIT,
+            (Continuous, -INF, 4.5),
+            (Integer, -2.0, 5.5),
+        ],
+        rows: vec![
+            (-3.0, vec![-0.2, 0.0, -4.0, 0.0, 0.3, 0.0, 0.0, 0.0], -3.0),
+            (8.0, vec![-0.4, -4.0, 0.0, -4.0, 0.0, 4.0, 0.0, 0.0], 8.0),
+            (-2.0, vec![-2.0, 5.0, 0.1, 0.0, 0.0, 0.1, 1.0, 0.0], -2.0),
+        ],
+        costs: vec![1.0, 1.0, -2.0, -2.0, 6.0, 0.0, -2.0, 5.0],
+    };
+    left.check(Some(-41.61));
+    // Here presolve takes the continuous variable out as well.
+    let gone = Dense {
+        vars: vec![
+            (Continuous, -0.5, INF),
+            (Integer, -3.0, INF),
+            (Integer, -INF, 3.5),
+            BIT,
+            (Integer, -INF, 4.5),
+        ],
+        rows: vec![
+            (-4.0, vec![0.0, -2.0, -1.0, 0.0, -2.0], -4.0),
+            (-INF, vec![0.0, 0.0, 0.0, -0.3, 1.0], 3.0),
+            (1.0, vec![0.5, 0.5, 0.0, 4.0, 0.0], 1.0),
+            (-INF, vec![0.1, 0.0, 0.0, 0.0, 0.0], 1.3),
+        ],
+        costs: vec![0.0, -4.0, -4.0, -6.0, -7.0],
+    };
+    gone.check(Some(-21.0));
+}
+
+/// The rows imply `z <= 1` only by a bound of `y` that they imply by `z <= 1`.
+#[test]
+fn a_presolved_model_keeps_its_bounds() {
+    let model = |side: f64, costs: [f64; 4]| Dense {
+        vars: vec![
+            (VarType::Continuous, -1.0, INF),
+            FREE,
+            (VarType::Continuous, -INF, 1.0),
+            BIT,
+        ],
+        rows: vec![
+            (4.0, vec![1.0, 0.0, -1.0, 1.0], 4.0),
+            (-INF, vec![0.0, 1.0, 1.0, 0.0], side),
+            (8.0, vec![0.0, 1.0, 3.5, -1.0], 8.0),
+        ],
+        costs: costs.to_vec(),
+    };
+    model(-6.0, [0.0; 4]).check(None);
+    // The one solution is x = 5, y = 4.5, z = 1, b = 0.
+    for (costs, best) in [
+        ([0.0; 4], 0.0),
+        ([-1.0, 0.0, 0.0, 0.0], -5.0),
+        ([0.0, 1.0, 0.0, 0.0], 4.5),
+        ([0.0, 0.0, -1.0, 0.0], -1.0),
+        ([1.0, 1.0, 1.0, 1.0], 10.5),
+    ] {
+        model(5.5, costs).check(Some(best));
+    }
+}
+
+/// What cancels in a cost or in a coefficient leaves no rest that a solver would read.
+#[test]
+fn a_presolved_model_has_no_coefficient_of_rounding() {
+    use VarType::{Continuous, Integer};
+    // The costs of the first and the fourth are -2 times the second row.
+    let costs = Dense {
+        vars: vec![
+            FREE,
+            (Integer, -INF, INF),
+            BIT,
+            FREE,
+            (Integer, -1.0, -1.0),
+            BIT,
+            (Integer, -2.0, -2.0),
+            (Continuous, -2.0, INF),
+        ],
+        rows: vec![
+            (-INF, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 0.0], 0.5),
+            (10.05, vec![0.1, 0.0, 0.0, 3.0, 0.0, 1.0, 0.0, 0.0], 10.05),
+        ],
+        costs: vec![-0.2, 0.0, 1.0, -6.0, -1.0, -4.5, 0.0, 0.0],
+    };
+    costs.check(Some(-21.6));
+    // 0.1 x3 >= 0.2 with x3 >= 2 is left of the first row.
+    let row = Dense {
+        vars: vec![
+            (Integer, -1.0, 1.5),
+            BIT,
+            (Continuous, 2.0, 2.0),
+            (Integer, 2.0, INF),
+            (Integer, -2.5, -1.0),
+            BIT,
+            (Continuous, 0.0, 0.0),
+            (Continuous, 2.0, INF),
+        ],
+        rows: vec![
+            (-2.8, vec![3.0, -1.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0], INF),
+            (-2.6, vec![0.0, 0.0, 0.0, -0.3, 0.0, -1.0, -2.0, 0.0], INF),
+            (-INF, vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 4.0, 4.0], 9.5),
+            (9.5, vec![-2.0, 0.0, 4.0, 0.0, 0.0, 1.0, 0.0, 0.0], INF),
+        ],
+        costs: vec![2.0, -2.0, 2.0, 3.2, -1.0, 1.0, -10.0, -7.0],
+    };
+    row.check(Some(-7.225));
+    // Of the second row, strengthened, -x2 + 1.4e-16 x4 >= -2 was left, and `solve` too put
+    // x4 at the wrong bound for it.
+    let certified = Dense {
+        vars: vec![
+            BIT,
+            BIT,
+            (Integer, 2.0, 6.0),
+            BIT,
+            (Integer, -2.0, -0.5),
+            (Continuous, 0.5, INF),
+            (Continuous, -1.0, 1.0),
+        ],
+        rows: vec![
+            (-INF, vec![0.5, 0.0, 4.0, 0.0, 0.0, -1.0, 0.0], 7.5),
+            (-1.6875, vec![0.0, 0.0, -1.0, 0.0, 0.0, 0.125, -0.25], INF),
+            (5.5, vec![0.5, 0.0, 0.0, 0.0, -2.0, 3.0, 0.0], 5.5),
+            (-4.0, vec![0.0, -2.0, -1.0, -1.0, 0.0, 0.0, 0.0], -4.0),
+        ],
+        costs: vec![3.0, -4.0, -2.0, 0.0, 0.0, 1.25, 2.5],
+    };
+    certified.check(Some(-9.875));
+}
+
+/// Presolve takes nearly all of such a model out. The first numbers come to models that lose
+/// an integer and to one that loses a bound if presolve does not hold on to them.
+#[test]
+fn a_presolved_mixed_model_has_the_same_optimum() {
+    let mut dice = Dice(14);
+    let mut long = 0;
+    for _ in 0..3000 {
+        let (model, best) = Dense::random(&mut dice);
+        let Some(found) = model.both() else {
+            long += 1;
+            continue;
+        };
+        for found in found {
+            assert!(
+                near(found.unwrap(), best, 1e-5),
+                "{found:?} {best} {model:?}"
+            );
+        }
+    }
+    assert!(long < 5, "{long}");
 }
 
 #[test]

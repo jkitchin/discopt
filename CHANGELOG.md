@@ -22,9 +22,13 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **An LP without a finite bound no longer runs until the time limit.** When the cost of a model without integers nearly cancels
-  along an open direction, neither an optimum nor "unbounded" could be proved, and the same relaxation was solved node after
-  node: 381,805 of them in 3 s on two variables. The search of a model without integers now ends after 100 nodes with what it has.
+- **A MILP is no longer certified at a wrong optimum after coefficient strengthening.** Presolve could leave a coefficient of
+  1.4e-16 where the exact one is 0, and a later rule read it as a real one and fixed an integer variable at the wrong bound. The
+  point was feasible, so no check objected: -9.04 for an optimum of -9.875 on seven variables. Such a rest is now removed.
+- **An LP without a finite bound no longer runs until the time limit.** When the cost of a linear model without integers nearly
+  cancels along an open direction, neither an optimum nor "unbounded" could be proved, and the same relaxation was solved node
+  after node: 381,805 of them in 3 s on two variables. Each of the two searches of such a model now ends after 100 nodes with
+  what it has.
 - **A free variable of an LP is not put at 1e20.** Presolve can take a free column without a cost for the slack of its equation,
   and gave it the upper bound that it does not have when the solution was mapped back.
 - **A start basis for an LP without rows no longer panics.**
