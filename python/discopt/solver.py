@@ -40659,7 +40659,7 @@ def _solve_rust(
     if cut_callback is not None:
         _refuse_excluding_cut(raw["cuts"])
     wall = time.perf_counter() - t_start
-    result = _rust_result(model, raw, did, wall_time=wall, start=start)
+    result = _rust_result(model, raw, did=did, wall_time=wall, start=start)
     _crate_root(model, raw, result, before)
     if cut_callback is not None:
         _report_cuts(result, raw["cuts"])
@@ -41482,7 +41482,7 @@ def _ask_crate(
         # It often ends at the limit, and reading what it found must not be cut short.
         with _setup_clock.setup_clock(None):
             wall = time.perf_counter() - t0
-            result = _rust_result(model, raw, did, wall_time=wall, start=start)
+            result = _rust_result(model, raw, did=did, wall_time=wall, start=start)
     except RuntimeError as exc:
         # A panic, or a bound past a verified point: a defect of the crate.
         _warn_fallback_once(f"the Rust crate ({which})", exc, "solving by the other routes")
@@ -42036,8 +42036,8 @@ def _crate_running(did: dict[str, Any]) -> Iterator[None]:
 def _rust_result(
     model: Model,
     raw: Mapping[str, Any],
-    did: Optional[Mapping[str, Any]] = None,
     *,
+    did: Optional[Mapping[str, Any]] = None,
     wall_time: float,
     start: Optional[np.ndarray] = None,
 ) -> SolveResult:
