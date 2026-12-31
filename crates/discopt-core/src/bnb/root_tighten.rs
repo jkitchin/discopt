@@ -115,6 +115,13 @@ struct Work<'a> {
     tally: u64,
     done: Tightening,
     tail_lps: usize,
+    /// A probe's LP broke down, which ends the tightening. MINLPLib oil2 has one at its 240th
+    /// (entries up to 6.5e15; two methods of HiGHS end at -1.18 and at -2.19): solved afresh it
+    /// took all the time that was left, 5 s of a limit of 60, and with the box that later
+    /// probes made the LPs of the first node took 6 s and not 1 (#3006). Of 37 breakdowns on 44
+    /// other models 27 were repaired from the last basis and 6 ran out of time. The other 4
+    /// were solved afresh, and moved no bound.
+    broken: bool,
 }
 
 type Bounds = (Vec<f64>, Vec<f64>);
@@ -272,12 +279,21 @@ impl Work<'_> {
             sides.retain(|&s| room(&x, s) > 1e-3);
             let nearest =
                 (0..sides.len()).min_by(|&p, &q| room(&x, sides[p]).total_cmp(&room(&x, sides[q])));
-            let Some(p) = nearest.filter(|_| idle < most_idle && !self.late()) else {
+            let go_on = idle < most_idle && !self.broken && !self.late();
+            let Some(p) = nearest.filter(|_| go_on) else {
                 break;
             };
             let (j, sign) = sides.swap_remove(p);
             c[j] = sign;
-            let sol = kept.solve(&c, &self.lp);
+            let sol = match kept.basis() {
+                Some(_) => kept.solve_from_kept(&c, &self.lp),
+                None => Some(kept.solve(&c, &self.lp)),
+            };
+            let Some(sol) = sol else {
+                (c[j], self.broken) = (0.0, true);
+                self.done.lps += 1;
+                continue;
+            };
             let (safe, extra) = certified_probe(
                 &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, &self.lp,
             );
@@ -362,6 +378,7 @@ pub fn tighten_root_within(
         tally: crate::work::lu_tally(),
         done: Tightening::default(),
         tail_lps: 0,
+        broken: false,
     };
     let start = (spec.global_lo.clone(), spec.global_hi.clone());
     let mut b = start.clone();
@@ -369,7 +386,7 @@ pub fn tighten_root_within(
         return None;
     }
     for _ in 0..MAX_SWEEPS {
-        if work.late() {
+        if work.broken || work.late() {
             break;
         }
         if work.sweep(&mut b, &columns)? < WORTH {
@@ -464,6 +481,36 @@ mod tests {
                 })
                 .collect(),
             n_vars: 3,
+        }
+    }
+
+    /// A probe that no solve from the last basis decides is the last one, and is not solved
+    /// afresh (#3006).
+    #[test]
+    fn a_probe_that_breaks_down_ends_the_tightening_3006() {
+        let (_, _, spec) = held_by_rows();
+        let columns = nonlinear_columns(&spec);
+        // One pivot is enough for the first LP and for no probe that moves.
+        for (pivots, broken, lps) in [(1, true, 2), (100_000, false, 81)] {
+            let mut work = Work {
+                spec: &spec,
+                cutoff: None,
+                cuts: vec![],
+                lp: SimplexOptions {
+                    max_iter: pivots,
+                    ..Default::default()
+                },
+                deadline: None,
+                work: None,
+                tally: 0,
+                done: Tightening::default(),
+                tail_lps: 0,
+                broken: false,
+            };
+            let mut b = (spec.global_lo.clone(), spec.global_hi.clone());
+            work.sweep(&mut b, &columns).expect("a box");
+            assert_eq!((work.broken, work.done.lps), (broken, lps));
+            assert!(broken || b.1 != spec.global_hi);
         }
     }
 

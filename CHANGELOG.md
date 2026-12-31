@@ -32,6 +32,13 @@ The release procedure that produces these entries is documented in
 - **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
   1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
   row's constant, on the side that loosens the row.
+- **`oil2` and `routingdelay_bigm` are proved in a few seconds again (#3006).** Three things went wrong when a model was
+  made smaller. A row in one variable such as `x <= c` becomes a bound, and it was stored a billionth looser, so a term
+  `1/(c - x)` had its pole inside the box and lost its relaxation; the bound is now stored as stated. A variable was
+  taken out although its own bound kept the objective from going below; it now stays in a nonconvex model. And an LP of
+  the root tightening that broke down was solved again from the start, which took the rest of that step's time. Both
+  models take 3 to 8 s in every order tried. `blend531` still does not end in 60 s: its search stalls on nodes whose
+  point is integral.
 
 ## [0.19.0] - 2026-12-30
 
