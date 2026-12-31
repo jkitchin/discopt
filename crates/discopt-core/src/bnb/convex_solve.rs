@@ -1315,6 +1315,7 @@ impl<'a> Master<'_, 'a> {
             (!plain).then_some(self as &dyn MilpLazyHook),
             (!relaxation && !plain).then_some(self as &dyn MilpNodeHook),
         )
+        .tallied(&options)
     }
 }
 

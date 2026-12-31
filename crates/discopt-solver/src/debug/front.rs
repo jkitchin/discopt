@@ -120,6 +120,9 @@ pub struct Stand {
     /// The columns of the search, the first time that it stands somewhere: its variables.
     /// The numbers of columns in the event go by them.
     pub names: Option<Vec<String>>,
+    /// What the search's own columns stand for, `x * y`, where that is new: their numbers
+    /// follow those of [`Self::names`], and a split may be at one of them.
+    pub own: Option<Vec<String>>,
     /// Bounds of these columns in the node in hand; NaN for one that presolve took out.
     pub domain: Option<(Vec<f64>, Vec<f64>)>,
     /// The point of its relaxation.

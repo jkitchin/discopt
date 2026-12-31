@@ -453,6 +453,7 @@ def test_a_recorded_client_is_served_by_both_engines(crate, monkeypatch):
     fields |= {"elapsed", "n_batch", "reason"}
     assert len(pauses) >= 4 and all(fields <= set(p) for p in pauses)
     batch = {"ids", "parent", "depth", "branch_var", "branch_side", "branch_value", "status"}
+    batch |= {"branch"}  # #3010
     with_batch = [p["batch"] for p in pauses if "batch" in p]
     assert with_batch and all(set(b) == batch for b in with_batch)
     json.dumps(program.heard, allow_nan=False)
@@ -648,3 +649,93 @@ def test_what_a_frontend_needs_is_read_from_the_session():
         warnings.simplefilter("error")
         quiet = Mine(Program().frontend)
         assert _ncnlp().solve(debug=quiet).status == "optimal"
+
+
+class _Terminal(io.StringIO):
+    """A terminal, as far as ``ReplFrontend`` can see."""
+
+    def isatty(self):
+        return True
+
+
+@pytest.mark.parametrize("force", [None, "1"])
+@pytest.mark.parametrize(
+    "out, term, colors",
+    [(io.StringIO, "xterm", False), (_Terminal, "xterm", True), (_Terminal, "dumb", False)],
+)
+def test_the_frontend_decides_about_colors(monkeypatch, force, out, term, colors):
+    """#3011: ``CLICOLOR_FORCE``, which every notebook kernel sets, put escape codes into a buffer
+    whose ``ReplFrontend.color`` was ``False``."""
+    for name in ("NO_COLOR", "CLICOLOR_FORCE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TERM", term)
+    if force is not None:
+        monkeypatch.setenv("CLICOLOR_FORCE", force)
+    screen = out()
+    frontend = ReplFrontend(script=["continue", "print incumbent", "detach"], out=screen)
+    assert frontend.color is colors
+    r = _ncnlp().solve(debug=debug.DebugSession(frontend))
+    assert r.algorithm_route.startswith("rust-")
+    said = screen.getvalue()
+    assert "print incumbent" in said
+    assert ("\x1b[" in said) is colors
+
+
+def _many_binaries():
+    """A MILP that the root does not settle."""
+    m = dm.Model("many")
+    x = m.binary("x", shape=(12,))
+    w = [23, 31, 29, 44, 53, 38, 63, 85, 89, 82, 47, 71]
+    for turn in (0, 5):
+        row = sum(w[(j + turn) % 12] * x[j] for j in range(12))
+        m.subject_to(row <= 0.5 * sum(w) + 0.5)
+    m.maximize(sum((w[j] + 7 + j % 5) * x[j] for j in range(12)))
+    return m
+
+
+def _camel():
+    m = dm.Model("camel")
+    x = m.continuous("x", lb=-3, ub=3)
+    y = m.continuous("y", lb=-2, ub=2)
+    m.minimize((4 - 2.1 * x**2 + x**4 / 3) * x**2 + x * y + (-4 + 4 * y**2) * y**2)
+    return m
+
+
+@pytest.mark.parametrize("build, columns", [(_camel, True), (_many_binaries, False)])
+def test_a_program_can_rebuild_the_tree(build, columns):
+    """#3010: every child had the id -1 and nothing said which node it became, and a split could
+    be at a column that the context had no name for."""
+    born, taken, splits, spoken = {}, {}, set(), []
+
+    def look(ctx, session):
+        search = ctx.extra["search"].get("id")
+        for rows in (ctx.batch_lineage, ctx.created):
+            for k in range(0 if rows is None else len(rows)):
+                assert rows.branch_var[k] < len(ctx.column_names)
+                assert ctx.column_names[: len(ctx.names)] == ctx.names
+                splits.add(int(rows.branch_var[k]) - len(ctx.names))
+                text = rows.branch_text(k, ctx.column_names)
+                spoken.append(text)
+        if ctx.created is not None:
+            made = ctx.created
+            for k in range(len(made)):
+                assert made.ids[k] == -1  # it has no number before it is taken up
+                key = (search, made.birth(k))
+                assert key not in born, "a child is made once"
+                born[key] = (made.depth[k], made.branch_text(k, ctx.column_names))
+        if ctx.checkpoint.value == "after_select":
+            node = ctx.batch_lineage
+            if node.birth(0) is None:
+                assert node.branch_text(0) == "root"
+                return
+            depth, _ = born[search, node.birth(0)]
+            assert depth == node.depth[0]
+            assert taken.setdefault((search, node.birth(0)), int(node.ids[0])) == node.ids[0]
+
+    r = build().solve(debug=debug.DebugSession(Asked(look)), time_limit=30)
+    assert r.status == "optimal"
+    assert len(taken) > 3 and len(born) >= len(taken)
+    assert len(set(taken.values())) == len(taken)
+    if columns:
+        assert any(s >= 0 for s in splits), "no split at a column of the search: nothing is tested"
+        assert any(t.startswith("x^2 ") for t in spoken), sorted(set(spoken))

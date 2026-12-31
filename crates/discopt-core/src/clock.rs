@@ -15,6 +15,7 @@
 //! give the time to the role-1 deadline instead: each stage then ends on its own work cap,
 //! or at the caller's limit, and two runs that the limit does not stop do the same work.
 
+use crate::tally::{self, Tallied, Tally};
 use std::cell::{Cell, RefCell};
 use std::ops::{Add, AddAssign, Sub};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -205,8 +206,8 @@ pub fn stopped() -> bool {
 }
 
 /// The flag this thread watches, its [`Holdable`] time, whether it is [`stopped`], how fast
-/// its time runs ([`hasten`]) and whether the search is deterministic ([`determine`]), for a
-/// thread it starts.
+/// its time runs ([`hasten`]), whether the search is deterministic ([`determine`]) and who counts
+/// its work ([`crate::tally`]), for a thread it starts.
 #[derive(Clone, Debug)]
 pub struct Watched {
     flag: Option<Arc<AtomicBool>>,
@@ -214,6 +215,7 @@ pub struct Watched {
     stop: Option<Arc<AtomicBool>>,
     haste: Option<(std::time::Instant, f64)>,
     role1: Option<Role1>,
+    tally: Option<Arc<Tally>>,
 }
 
 /// What a thread started here has to [`Watched::watch`].
@@ -224,6 +226,7 @@ pub fn watched() -> Watched {
         stop: STOP.with_borrow(Clone::clone),
         haste: HASTE.get(),
         role1: ROLE1.get(),
+        tally: tally::here(),
     }
 }
 
@@ -233,6 +236,7 @@ pub struct Timed(
     #[allow(dead_code)] Holdable,
     #[allow(dead_code)] Hastened,
     #[allow(dead_code)] Determined,
+    #[allow(dead_code)] Tallied,
 );
 
 impl Watched {
@@ -242,6 +246,7 @@ impl Watched {
             Holdable(HELD.replace(self.held)),
             Hastened(HASTE.replace(self.haste)),
             Determined(ROLE1.replace(self.role1)),
+            tally::begin(self.tally),
         );
         (watch(self.flag), time, Stoppable(STOP.replace(self.stop)))
     }

@@ -230,7 +230,7 @@ impl Debug {
             given: None,
             front: self.front,
             guide: self.guide,
-            guided: 0,
+            guided: (0, 0),
             last: Debug::starts(&self.manner),
             manner: self.manner,
             stops: Stops::default(),

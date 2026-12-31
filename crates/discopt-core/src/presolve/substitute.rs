@@ -119,12 +119,13 @@
 //! on the lower block index; eliminated blocks are emitted in ascending block
 //! order; `HashMap`s are only point-queried, never iterated on a result path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::directed::{next_down, next_up};
 use super::polynomial::try_polynomial;
 use crate::expr::{
-    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, IndexSpec, ModelRepr, UnOp,
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, IndexSpec, ModelRepr,
+    ObjectiveSense, UnOp,
 };
 use crate::expr::{VarInfo, VarType};
 use crate::lp::roundoff::{finite_reach, Parts, Sum, NEGLIGIBLE};
@@ -337,6 +338,13 @@ pub struct SubstOptions {
     /// integer column) as a constant, with no defining row. Exact: the column can
     /// take no other value.
     pub bound_fixed: bool,
+    /// Keep a column that [`multiaggregate_singletons`] would take out if that widens the
+    /// range of the objective to its better side: of `x = 1000 (y - z) + w` in `[0, 1000]`
+    /// with a cost, the bound 0 is a row afterwards, and the cost of `y - z` begins at -1000
+    /// (#3006). A search that closes nodes by `objective <= best` over boxes needs that end.
+    /// On MINLPLib oil2, with two such pairs, the root bound without it is -0.7492 and with
+    /// it -0.7337.
+    pub objective_range: bool,
 }
 
 /// [`substitute_variables`] under [`SubstOptions`].
@@ -804,7 +812,7 @@ pub fn substitute_to_fixpoint_with(
             let (next, st) = if pass == 0 {
                 substitute_variables_with(src, opts)
             } else {
-                multiaggregate_singletons(src)
+                multiaggregate(src, opts.objective_range)
             };
             if st.variables_eliminated > 0 {
                 history.push(variables_only(src));
@@ -1005,6 +1013,11 @@ fn linear_expr(
 /// (`maxmultaggrquot`); `x` occurs only in linear positions. Among candidates
 /// the largest `|a_x|` wins, ties on the lower block index; one per row.
 pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionStats) {
+    multiaggregate(model, false)
+}
+
+/// [`multiaggregate_singletons`], under [`SubstOptions::objective_range`] if `keep_range`.
+fn multiaggregate(model: &ModelRepr, keep_range: bool) -> (ModelRepr, SubstitutionStats) {
     let n_blocks = model.variables.len();
     let mut stats = SubstitutionStats {
         block_map: (0..n_blocks).map(Some).collect(),
@@ -1021,6 +1034,7 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
     let mut range_rows: HashMap<usize, RangeRow> = HashMap::new();
     let mut eliminated: HashSet<usize> = HashSet::new();
     let mut rows_dropped = 0usize;
+    let mut cost = keep_range.then(|| LinearCost::of(model, &leaf_to_block));
 
     for (ci, c) in model.constraints.iter().enumerate() {
         if c.sense != ConstraintSense::Eq {
@@ -1065,6 +1079,9 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
                 if !implied {
                     continue;
                 }
+            }
+            if (cost.as_ref()).is_some_and(|k| k.loses_range(model, b, a, &row.terms, r)) {
+                continue;
             }
             let better = match best {
                 None => true,
@@ -1138,6 +1155,9 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
             stats.growth_rejected += 1;
             continue;
         }
+        if let Some(cost) = &mut cost {
+            cost.replace(x, &def_terms);
+        }
         if sides.is_empty() {
             rows_dropped += 1;
         }
@@ -1206,6 +1226,104 @@ pub fn multiaggregate_singletons(model: &ModelRepr) -> (ModelRepr, SubstitutionS
     stats.residuals_dropped = residuals_dropped;
     stats.rows_cancelled = rows_cancelled;
     (new_model, stats)
+}
+
+/// What the objective, as a minimum, has of each block as `coefficient * block` in its sum.
+struct LinearCost(HashMap<usize, f64>);
+
+impl LinearCost {
+    fn of(model: &ModelRepr, leaf_to_block: &HashMap<ExprId, usize>) -> LinearCost {
+        let sign = match model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let number = |id: ExprId| match model.arena.get(id) {
+            ExprNode::Constant(v) => Some(*v),
+            _ => None,
+        };
+        let mut cost = HashMap::new();
+        // The factors of the nodes still to be read. A node comes after its operands in the
+        // arena, so that taking the last one first reads each once.
+        let mut open = BTreeMap::from([(model.objective.0, sign)]);
+        while let Some((id, f)) = open.pop_last() {
+            let mut add = |id: ExprId, f: f64| *open.entry(id.0).or_insert(0.0) += f;
+            if let Some(&b) = leaf_to_block.get(&ExprId(id)) {
+                *cost.entry(b).or_insert(0.0) += f;
+                continue;
+            }
+            match model.arena.get(ExprId(id)) {
+                ExprNode::SumOver { terms } => terms.iter().for_each(|&t| add(t, f)),
+                ExprNode::UnaryOp {
+                    op: UnOp::Neg,
+                    operand,
+                } => add(*operand, -f),
+                ExprNode::BinaryOp { op, left, right } => match op {
+                    BinOp::Add => [*left, *right].into_iter().for_each(|t| add(t, f)),
+                    BinOp::Sub => {
+                        add(*left, f);
+                        add(*right, -f);
+                    }
+                    BinOp::Mul => match (number(*left), number(*right)) {
+                        (Some(k), _) => add(*right, f * k),
+                        (_, Some(k)) => add(*left, f * k),
+                        _ => {}
+                    },
+                    BinOp::Div => {
+                        if let Some(k) = number(*right).filter(|k| *k != 0.0) {
+                            add(*left, f / k);
+                        }
+                    }
+                    BinOp::Pow => {}
+                },
+                _ => {}
+            }
+        }
+        LinearCost(cost)
+    }
+
+    /// Whether the least that the columns of the row `sum of terms = r` can add to the
+    /// objective over their box is less with `x`, whose coefficient is `ax`, written as the
+    /// others. What has no end with `x` has none to lose.
+    fn loses_range(
+        &self,
+        model: &ModelRepr,
+        x: usize,
+        ax: f64,
+        terms: &[(usize, f64)],
+        r: f64,
+    ) -> bool {
+        let of = |b: usize| self.0.get(&b).copied().unwrap_or(0.0);
+        let k = of(x);
+        if k == 0.0 {
+            return false;
+        }
+        let least = |b: usize, f: f64| {
+            let v = &model.variables[b];
+            let end = if f > 0.0 { v.lb.first() } else { v.ub.first() };
+            match end {
+                _ if f == 0.0 => 0.0,
+                Some(e) if e.abs() < INF_BOUND => f * e,
+                _ => f64::NEG_INFINITY,
+            }
+        };
+        let (mut before, mut after) = (least(x, k), k * r / ax);
+        let mut size = before.abs() + after.abs();
+        for &(j, a) in terms.iter().filter(|t| t.0 != x) {
+            let (old, new) = (least(j, of(j)), least(j, of(j) - k * a / ax));
+            (before, after) = (before + old, after + new);
+            size += old.abs() + new.abs();
+        }
+        // Apart by no more than rounding is as good.
+        before.is_finite() && (after == f64::NEG_INFINITY || after < before - 1e-9 * size)
+    }
+
+    fn replace(&mut self, x: usize, by: &[(usize, f64)]) {
+        let k = self.0.remove(&x).unwrap_or(0.0);
+        if k != 0.0 {
+            by.iter()
+                .for_each(|&(j, a)| *self.0.entry(j).or_insert(0.0) += k * a);
+        }
+    }
 }
 
 /// For each block, the number of constraints whose body references it.
@@ -1969,7 +2087,6 @@ fn scale_interval(c: f64, lo: f64, hi: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::expr::{ConstraintRepr, ObjectiveSense};
 
     fn scalar_var(arena: &mut ExprArena, name: &str, idx: usize) -> ExprId {
         arena.add(ExprNode::Variable {
@@ -2793,6 +2910,90 @@ mod tests {
         assert_eq!(chain.len(), 1);
         let full = postsolve_chain(&models, &chain, &[2.0, 0.5]).unwrap();
         assert_eq!(full, vec![1.0, 2.0, 0.5]);
+    }
+
+    /// `x + y + 2 z = 4` with the objective `x + y`, which is `4 - 2 z` without `x`: at least
+    /// -6 over the box, and with `x >= l` at least `l - 5`.
+    #[test]
+    fn a_singleton_that_holds_the_end_of_the_objective_stays_3006() {
+        let taken = |l: f64, sense: ObjectiveSense, keep_range: bool| {
+            let mut m = singleton_model(l, 9.0, 1.0, VarType::Continuous, VarType::Continuous);
+            m.objective_sense = sense;
+            let (red, st) = multiaggregate(&m, keep_range);
+            assert_eq!(red.variables.len(), 3 - st.variables_eliminated);
+            st.variables_eliminated
+        };
+        let (min, max) = (ObjectiveSense::Minimize, ObjectiveSense::Maximize);
+        for (l, sense, kept) in [
+            (0.0, min, true),
+            (-0.5, min, true),
+            (-1.0, min, false),
+            (f64::NEG_INFINITY, min, false),
+            // Of a maximum the end is `x <= 9`, and 14 is no more than 9 + 5.
+            (0.0, max, false),
+        ] {
+            assert_eq!(taken(l, sense, true), usize::from(!kept), "{l} {sense:?}");
+            assert_eq!(taken(l, sense, false), 1);
+        }
+        // The reduction before a search asks for it where the box can help the relaxation:
+        // not in a linear or a convex model.
+        let shape = |term: fn(&mut ExprArena, ExprId, ExprId) -> ExprId| {
+            let mut m = singleton_model(0.0, 9.0, 1.0, VarType::Continuous, VarType::Continuous);
+            m.objective = ExprId(0);
+            let body = term(&mut m.arena, ExprId(1), ExprId(2));
+            m.constraints[1].body = body;
+            m.constraints[1].rhs = 5.0;
+            let models = crate::presolve::shrink_model(&m, Default::default()).0;
+            assert_eq!(substitute_to_fixpoint(&m, 4).0.last().unwrap().n_vars, 2);
+            models.last().unwrap().n_vars
+        };
+        fn op(a: &mut ExprArena, op: BinOp, left: ExprId, right: ExprId) -> ExprId {
+            a.add(ExprNode::BinaryOp { op, left, right })
+        }
+        assert_eq!(shape(|a, y, z| op(a, BinOp::Mul, y, z)), 3);
+        assert_eq!(shape(|a, y, z| op(a, BinOp::Add, y, z)), 2);
+        let squares = shape(|a, y, z| {
+            let (y, z) = (op(a, BinOp::Mul, y, y), op(a, BinOp::Mul, z, z));
+            op(a, BinOp::Add, y, z)
+        });
+        assert_eq!(squares, 2);
+        // A column without a cost holds nothing.
+        let mut m = singleton_model(0.0, 9.0, 1.0, VarType::Continuous, VarType::Continuous);
+        m.objective = ExprId(1);
+        assert_eq!(multiaggregate(&m, true).1.variables_eliminated, 1);
+    }
+
+    /// `-(3 x - y / 2) + sum(x, exp(z), 4 y) - 2 x` has `-4 x + 4.5 y`.
+    #[test]
+    fn the_linear_cost_is_added_up_over_the_whole_objective() {
+        let mut m = singleton_model(0.0, 1.0, 1.0, VarType::Continuous, VarType::Continuous);
+        let a = &mut m.arena;
+        let [x, y, z] = [0, 1, 2].map(ExprId);
+        let [two, three, four] = [2.0, 3.0, 4.0].map(|v| a.add(ExprNode::Constant(v)));
+        let mut op = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let (x3, y2) = (op(BinOp::Mul, three, x), op(BinOp::Div, y, two));
+        let (y4, x2) = (op(BinOp::Mul, y, four), op(BinOp::Mul, two, x));
+        let inner = op(BinOp::Sub, x3, y2);
+        let minus = a.add(ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand: inner,
+        });
+        let e = a.add(ExprNode::FunctionCall {
+            func: crate::expr::MathFunc::Exp,
+            args: vec![z],
+        });
+        let sum = a.add(ExprNode::SumOver {
+            terms: vec![x, e, y4],
+        });
+        let mut op = |op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let all = op(BinOp::Add, minus, sum);
+        m.objective = op(BinOp::Sub, all, x2);
+        let (leaves, ..) = scalar_leaf_maps(&m);
+        let cost = LinearCost::of(&m, &leaves).0;
+        assert_eq!(cost, HashMap::from([(0, -4.0), (1, 4.5)]));
+        m.objective_sense = ObjectiveSense::Maximize;
+        let cost = LinearCost::of(&m, &leaves).0;
+        assert_eq!(cost, HashMap::from([(0, 4.0), (1, -4.5)]));
     }
 
     #[test]
