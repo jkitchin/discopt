@@ -36,6 +36,8 @@ The release procedure that produces these entries is documented in
   a point that misses its big-M rows by 5e-8, which is within the tolerances and worth more than the gap; `Model.solve` moves the
   point onto its rows and then withdrew the proof. The engine now solves for the other variables once more with the integers at
   whole numbers, and its own test of the gap has no allowance of 1e-9 beside what was asked for.
+- **`max_nodes` is a limit for the whole solve (#3017).** The Rust solver may search a model in more than one form, and each search
+  had the full `max_nodes`: up to three times the nodes. They now share it.
 
 ## [0.19.0] - 2026-12-30
 
