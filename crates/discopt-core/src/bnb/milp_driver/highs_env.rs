@@ -177,6 +177,8 @@ pub(super) enum Stop {
     ImprovingSols,
     /// `MilpOptions::max_work` work units.
     Work,
+    /// [`super::stop_without_exact_point`].
+    NoExactPoint,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
@@ -3201,6 +3203,8 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         if self.nodes as usize >= self.node_cap {
             self.stop = Some(Stop::Nodes);
+        } else if super::no_exact_point() {
+            self.stop = Some(Stop::NoExactPoint);
         } else if super::reduced_abort_now(
             // #2720: a claim-mode reduced search that can no longer prove infeasibility.
             self.best.is_some(),

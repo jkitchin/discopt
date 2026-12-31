@@ -137,6 +137,9 @@ pub enum MilpStop {
     Interrupted,
     /// A lazy separator or node hook failed; the search stopped uncertified.
     HookFailed,
+    /// The rows have no point in the box, and one within `1e-6` of them is not ruled out.
+    /// Only under [`stop_without_exact_point`].
+    NoExactPoint,
 }
 
 impl MilpStop {
@@ -151,6 +154,7 @@ impl MilpStop {
             MilpStop::Work => "work",
             MilpStop::Interrupted => "interrupted",
             MilpStop::HookFailed => "hook_failed",
+            MilpStop::NoExactPoint => "no_exact_point",
         }
     }
 }
@@ -958,9 +962,15 @@ fn tol_robust_sided_enabled() -> bool {
 /// Measured on `x == t` against a stump split at `t`: undecided for `t` = 1, 2, 3, 5,
 /// where HiGHS answers infeasible.
 ///
-/// It runs only when the relaxed optimum is integral and fails verification, i.e. where
-/// branching has nothing left to do. Applied to every such relaxed node it also closed
-/// nodes that branching settles, and MIPLIB `23588` took 1866 nodes instead of 1515.
+/// It runs only where branching has nothing left to do. Applied to every such relaxed node
+/// it also closed nodes that branching settles, and MIPLIB `23588` took 1866 nodes instead
+/// of 1515. That is where
+/// - the relaxed optimum is integral and fails verification, or
+/// - the exact rows have no point in the whole box that the search was asked about, by the ray
+///   of the node's own LP (#3021). Every node below has none either, and the search went through all of
+///   them: a lot-sizing model with 60 binaries whose demand passes its capacity by 1.5e-4 in
+///   1634 took 14,000 nodes in 15 s and had no answer. HiGHS calls it infeasible at the root.
+///   A model whose root LP has a point never gets here.
 ///
 /// **Why it is sound.** The verified ray proves the exact node empty, with a margin: no
 /// point within `1e-6` absolute of every row and bound exists either. What it gives up is
@@ -1017,6 +1027,22 @@ pub fn lp_proven_infeasible(
     } else {
         verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
     }
+}
+
+/// Whether the ray that came with an infeasible LP proves that no point meets the rows exactly
+/// in the box, with the margin for its own rounding. [`lp_proven_infeasible`] asks for more: no
+/// point within the tolerances of the rows either.
+#[allow(clippy::too_many_arguments)]
+pub fn lp_has_no_point(
+    y: &[f64],
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    verify_farkas_infeasible_csc(y, a, b, l, u, m, n)
 }
 
 /// Per-row acceptance tolerance: how far row `i`'s structural residual may be off
@@ -7315,6 +7341,48 @@ pub(super) fn reduced_abort_now(has_incumbent: bool, unresolved: bool) -> bool {
     true
 }
 
+thread_local! {
+    /// Under [`stop_without_exact_point`]: whether [`node_lp`] found the case.
+    static NO_EXACT_POINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` (a top-level solve) so that it ends, as [`MilpStop::NoExactPoint`], once a node
+/// shows that the rows have no point in the whole box while one within `1e-6` of them is not
+/// ruled out (#3021).
+///
+/// Few heuristics find a point of such rows and no node of the tree is closed by its LP, so
+/// the search goes through all of it, with an incumbent too: a model of 40 binaries whose
+/// demand passes its supply by 1e-4 in 1000 had no point after 30,000 nodes, and takes 1
+/// with the demand met. The caller solves the problem over rows as wide as its own test of a
+/// point allows. The stop rests on a ray over the rows `f` was given, not over those that
+/// presolve left. A caller that calls its problem infeasible proves it with
+/// [`lp_has_no_point`] first.
+///
+/// Off with `DISCOPT_MILP_TOL_ROBUST_ABS=0`.
+pub fn stop_without_exact_point<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NO_EXACT_POINT.with(|c| c.set(self.0));
+        }
+    }
+    let _g = Restore(NO_EXACT_POINT.with(|c| c.replace(Some(false))));
+    f()
+}
+
+/// Whether [`node_lp`] is to look for the case of [`stop_without_exact_point`]. Not after a
+/// restart: its model has the box that an incumbent left and cuts for rows.
+fn asks_for_exact_point() -> bool {
+    !in_sub_mip()
+        && RESTART_NEST.with(|d| d.get()) == 0
+        && NO_EXACT_POINT.with(|c| c.get()) == Some(false)
+}
+
+/// Whether a search under [`stop_without_exact_point`] stops now.
+pub(super) fn no_exact_point() -> bool {
+    !in_sub_mip() && NO_EXACT_POINT.with(|c| c.get()) == Some(true)
+}
+
 /// `DISCOPT_MILP_CLAIM_UNDECIDED_FALLBACK` (#2720; default ON, `=0` opts out, garbage
 /// refused): in a solve that asked for presolve's infeasible verdict as a claim
 /// ([`MilpOptions::presolve_infeasible_claim`], the IIS probes), a reduced search that
@@ -9951,6 +10019,12 @@ fn solve_presolved(
             );
         }
         crate::profile::incr(crate::profile::Ctr::ClaimReducedUndecided);
+        return None;
+    }
+    // #3021: like an infeasible verdict, it is one on the reduced rows.
+    if res2.stop == MilpStop::NoExactPoint {
+        NO_EXACT_POINT.with(|c| c.set(Some(false)));
+        crate::profile::incr(crate::profile::Ctr::MilpPresolveVerifyFallback);
         return None;
     }
     let has_x = res2.obj.is_finite();
@@ -14935,6 +15009,12 @@ fn solve_milp_node_search(
             stop = MilpStop::Work;
             break;
         }
+        if no_exact_point() {
+            gap_certified = false;
+            search_incomplete = true;
+            stop = MilpStop::NoExactPoint;
+            break;
+        }
         if opts
             .max_work
             .is_some_and(|k| sub_mip_work(lp_iters, tm.stats().total_nodes, m + n) >= k)
@@ -15280,6 +15360,8 @@ fn solve_milp_node_search(
                 c_w: &c_w,
                 l_w: &l_w,
                 u_w: &u_w,
+                l_asked: l,
+                u_asked: u,
                 scaling,
                 sc,
                 sb,
@@ -17001,6 +17083,7 @@ fn highs_search_result(
                     | highs_env::Stop::Leaves
                     | highs_env::Stop::ImprovingSols
                     | highs_env::Stop::Work
+                    | highs_env::Stop::NoExactPoint
                     | highs_env::Stop::Restart
             )
         ),
@@ -17016,6 +17099,7 @@ fn highs_search_result(
             Some(highs_env::Stop::Time) => MilpStop::Time,
             Some(highs_env::Stop::Stall) => MilpStop::Stall,
             Some(highs_env::Stop::Debugger) => MilpStop::Interrupted,
+            Some(highs_env::Stop::NoExactPoint) => MilpStop::NoExactPoint,
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
@@ -17085,6 +17169,11 @@ struct NodeCtx<'a> {
     c_w: &'a [f64],
     l_w: &'a [f64],
     u_w: &'a [f64],
+    /// The box that the search was asked about, one entry per column of its model. `l_w` and
+    /// `u_w` are what is left of it: reduced costs cut points off that are no better than the
+    /// incumbent or the cutoff.
+    l_asked: &'a [f64],
+    u_asked: &'a [f64],
     /// Equilibration for the working matrix (shared across the batch), or `None`
     /// when it is well-conditioned. When `Some`, the node LP is solved on the
     /// pre-scaled `csc`/`sc`/`sb` and the solution is unscaled before use.
@@ -17286,6 +17375,23 @@ fn farkas_box_infeasible(ctx: &NodeCtx<'_>, y_scaled: &[f64], l: &[f64], u: &[f6
     }
     let zero = vec![0.0; ctx.m_w];
     farkas_robust_csc(&y, ctx.csc_rc, ctx.b_w, &zero, l, u, ctx.m_w, ctx.n_w)
+}
+
+/// Whether the ray `y_scaled` of a node's LP shows that the model of the search has no point at
+/// all (#3021): over the box it was asked about and without the cuts. The box of the node, or
+/// what the search has left of the whole one, and a cut separated there may only hold for points
+/// that are better than the incumbent.
+fn no_point_at_all(ctx: &NodeCtx<'_>, y_scaled: &[f64]) -> bool {
+    let mut y = y_scaled.to_vec();
+    let (rows, cols) = (ctx.n_orig_rows, ctx.n_orig_cols);
+    if y.len() < rows || ctx.l_asked.len() != cols {
+        return false;
+    }
+    y[rows..].fill(0.0);
+    // The slack of a cut reads no other row, so its side does not count.
+    let side = |asked: &[f64], w: &[f64]| [asked, &w[cols..ctx.n_w]].concat();
+    let (l, u) = (side(ctx.l_asked, ctx.l_w), side(ctx.u_asked, ctx.u_w));
+    farkas_box_infeasible(ctx, &y, &l, &u)
 }
 
 /// The node box with each row's own slack (its singleton column past the
@@ -18164,7 +18270,10 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             // #2868: empty at the candidate tolerance, not over the full relaxation. A
             // relaxed optimum that is integral but fails verification leaves nothing to
             // branch on and no point to take, so the node would stay undecided: decide
-            // it at the absolute tolerance. A fractional one is branched as before.
+            // it at the absolute tolerance. A fractional one is branched as before,
+            // unless branching can settle nothing (#3021): the ray of the node's exact LP
+            // may hold over the whole box of the search, and then no node has a point.
+            let hopeless = || no_point_at_all(ctx, &sol.dual);
             let stuck = || {
                 let mut x = alt.x.clone();
                 if let Some(s) = ctx.scaling {
@@ -18176,7 +18285,7 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
             let abs = (candidate_empty
                 && alt.status == LpStatus::Optimal
                 && tol_robust_abs_enabled()
-                && stuck())
+                && (stuck() || hopeless()))
             .then(|| relax_row_slacks_abs(ctx, &full_l, &full_u))
             .flatten()
             .and_then(|(al, au)| {
@@ -18190,6 +18299,9 @@ fn node_lp(ctx: &NodeCtx<'_>, start: Option<Basis>, full_l: &[f64], full_u: &[f6
                 });
                 ok.then_some((s, (al, au)))
             });
+            if abs.is_none() && tol_robust_abs_enabled() && asks_for_exact_point() && hopeless() {
+                NO_EXACT_POINT.with(|c| c.set(Some(true)));
+            }
             if let Some((s, b)) = abs {
                 sol = s;
                 farkas_box = Some(b);
@@ -20124,6 +20236,29 @@ fn validate_seed_incumbent(
         .map(|(xj, cj)| cj * xj)
         .sum::<f64>();
     Some((x, obj))
+}
+
+/// Whether `x` (the structural columns) holds every row and bound to `1e-6`, absolute, as a
+/// solve asks of its [`MilpOptions::initial_incumbent`].
+///
+/// It drops any other seed without a word and gives up its presolve for it. A caller with a
+/// looser test of its own asks first: the value of a point that only the caller accepts is an
+/// [`MilpOptions::objective_cutoff`] (#3021).
+#[allow(clippy::too_many_arguments)]
+pub fn takes_seed(
+    x: &[f64],
+    integer_cols: &[usize],
+    a: &SparseCols,
+    m: usize,
+    n: usize,
+    c: &[f64],
+    l: &[f64],
+    u: &[f64],
+    b: &[f64],
+) -> bool {
+    let mut is_int = vec![false; x.len()];
+    integer_cols.iter().for_each(|&j| is_int[j] = true);
+    validate_seed_incumbent(x, x.len(), &is_int, a, b, c, l, u, m, n).is_some()
 }
 
 /// Fractional-diving primal heuristic with continuous repair: repeatedly fix the
@@ -23248,6 +23383,89 @@ mod tests {
             tree_threads: 1,
             root_cut_prune: true,
             simplex: SimplexOptions::default(),
+        }
+    }
+
+    /// `p1 + p2 <= 500`, `q1 + q2 <= 500`, `p1 + q1 = 500`, `p2 + q2 = 500 + over`, and a
+    /// knapsack of 12 binaries whose relaxation is fractional; a slack per row.
+    fn edge_3021(over: f64) -> (SparseCols, [Vec<f64>; 4]) {
+        let w = [
+            31.0, 29.0, 27.0, 26.0, 23.0, 21.0, 19.0, 17.0, 14.0, 11.0, 7.0, 5.0,
+        ];
+        let (m, ns) = (5, 4 + w.len());
+        let n = ns + m;
+        let mut a = vec![0.0; m * n];
+        for (i, cols) in [(0, [0, 1]), (1, [2, 3]), (2, [0, 2]), (3, [1, 3])] {
+            cols.iter().for_each(|&j| a[i * n + j] = 1.0);
+        }
+        a[4 * n + 4..4 * n + ns].copy_from_slice(&w);
+        (0..m).for_each(|i| a[i * n + ns + i] = 1.0);
+        let mut c = vec![0.0; n];
+        for (j, w) in w.iter().enumerate() {
+            c[4 + j] = -(w + 0.1 * j as f64);
+        }
+        let (l, mut u) = (vec![0.0; n], vec![INF; n]);
+        u[4..ns].fill(1.0);
+        (u[ns + 2], u[ns + 3]) = (0.0, 0.0);
+        let b = vec![500.0, 500.0, 500.0, 500.0 + over, 101.5];
+        (SparseCols::from_dense(&a, m, n), [c, l, u, b])
+    }
+
+    /// #3021: the ray of the root's exact LP holds over the whole box, so no node has a point
+    /// and branching settles nothing. Past `1e-6` the root is closed, and within it a caller
+    /// may ask for the stop. Both searches, with presolve and without.
+    #[test]
+    fn rows_without_a_point_are_settled_at_the_root_3021() {
+        let mut ran = 0;
+        for (batched, presolve) in [(true, false), (false, false), (true, true), (false, true)] {
+            let tag = format!("batched {batched} presolve {presolve}");
+            let solve = |over: f64| {
+                let (a, [c, l, u, b]) = edge_3021(over);
+                let (m, n) = (b.len(), c.len());
+                let mut o = opts(n - m, (4..n - m).collect());
+                (o.batched_search, o.presolve) = (batched, presolve);
+                solve_milp_node_hooked(a, m, n, &c, &l, &u, &b, 0.0, &o, None, None, None)
+            };
+            let met = stop_without_exact_point(|| solve(0.0));
+            assert_eq!(met.status, MilpStatus::Optimal, "{tag}: {met:?}");
+            for over in [1e-4, 1e-5] {
+                let r = solve(over);
+                assert_eq!(r.status, MilpStatus::Infeasible, "{tag} {over}: {r:?}");
+                assert!(r.nodes <= 1, "{tag} {over}: {} nodes", r.nodes);
+            }
+            // Every row within 6e-7. The point that a heuristic may have found is no reason
+            // to go on: the bound does not get to it.
+            let r = stop_without_exact_point(|| solve(2.4e-6));
+            assert_eq!(r.stop, MilpStop::NoExactPoint, "{tag}: {r:?}");
+            let open = [MilpStatus::NodeLimit, MilpStatus::Feasible];
+            assert!(open.contains(&r.status), "{tag}: {r:?}");
+            // The root and what it left.
+            assert!(r.nodes <= 3, "{tag}: {} nodes", r.nodes);
+            // Only for who asks.
+            let r = solve(2.4e-6);
+            assert_ne!(r.stop, MilpStop::NoExactPoint, "{tag}: {r:?}");
+            assert_ne!(r.status, MilpStatus::Infeasible, "{tag}: {r:?}");
+            ran += 1;
+        }
+        assert_eq!(ran, 4);
+    }
+
+    /// [`takes_seed`] is what a solve does with its seed.
+    #[test]
+    fn takes_seed_is_the_test_of_the_solve_3021() {
+        let mut x = vec![0.0; 16];
+        (x[0], x[3]) = (500.0, 500.0);
+        for (over, takes) in [(0.0, true), (5e-7, true), (5e-5, false)] {
+            let (a, [c, l, u, b]) = edge_3021(over);
+            let (m, n) = (b.len(), c.len());
+            let ints: Vec<usize> = (4..n - m).collect();
+            let asked = takes_seed(&x, &ints, &a, m, n, &c, &l, &u, &b);
+            assert_eq!(asked, takes, "{over}");
+            let mut o = opts(n - m, ints);
+            (o.max_nodes, o.heuristics, o.presolve) = (0, false, false);
+            o.initial_incumbent = Some(x.clone());
+            let r = solve_milp_node_hooked(a, m, n, &c, &l, &u, &b, 0.0, &o, None, None, None);
+            assert_eq!(r.obj.is_finite(), takes, "{over}: {r:?}");
         }
     }
 
