@@ -875,6 +875,13 @@ The release procedure that produces these entries is documented in
   now end on their own counts: `nvs13`, `tspn08`, `clay0303hfsg` and `tspn10` read the clock in the same order and give
   the same bits at 1x and 1,000,000x. Without the option nothing changes.
 
+### Known issues
+
+- **Three MINLPLib models are slower in `discopt-solver` than on 27 December (#3006).** `oil2` takes 56 s where it took 2 s,
+  and `routingdelay_bigm` (10 s before) and `blend531` (38 s before) do not end in 60 s. No answer is wrong. Taking implied
+  variables and constraints out first is what holds them back in this release: with `shrink=0` they are proved in 8 s, 7 s and
+  19 s. Over the whole library the release proves 912 models in 30 s where 876 were proved before.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added

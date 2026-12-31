@@ -303,13 +303,15 @@ answer counts as unsolved.
 Software and machine, as run (each figure carries the same list as a footnote):
 
 - **discopt-solver** 0.1.0 (the `discopt-solver` crate), built with `cargo --release`
-  from this repository at `5c2243d95` (discopt 0.18.1.dev0, POUNCE 0.24.1).
+  from this repository at `7dab128ec` (discopt 0.19.0, POUNCE 0.25.0), run on 30 December
+  2026 together with SCIP.
 - **SCIP** 10.0.2 (git `b8eaf989f9`), its own `scip` binary from Homebrew, with SoPlex
   8.0.1 as the LP solver, PaPILO 3.0.0, Ipopt 3.14.19, CppAD 20180000.0 and Nauty
   2.8.8.
 - **BARON** 25.12.10 (built 2025-12-10) under GAMS 53.2.0, floating network license.
   Its subsolvers are those GAMS ships with it: CLP/CBC and CPLEX for LP/MIP; MINOS,
-  SNOPT, IPOPT and FILTERSQP for NLP.
+  SNOPT, IPOPT and FILTERSQP for NLP. These are the rows of its run of 26 December 2026,
+  on the same machine.
 - **Machine**: Apple M4 Pro (14 cores), 64 GB, macOS 26.6.2. All three are native
   arm64 binaries, run with one thread.
 
@@ -336,13 +338,26 @@ How the three were run, and why it is set up this way:
 
 Solved, of 1,610 (30 s):
 
-- **discopt-solver**: 876, with no wrong answer. Median solve time over the solved
-  instances was 0.15 s.
+- **discopt-solver**: 912, with 1 scored wrong (explained below). Median solve time over
+  the solved instances was 0.15 s.
 - **SCIP**: 836, with 10 wrong. Median 0.34 s.
 - **BARON**: 795, with 10 wrong. Median 0.19 s.
 
+A median over solved instances favours a solver that gives up on the slow ones, so here
+are the sums over all 1,610, with an unsolved or wrong instance charged the full 30 s:
+
+- **discopt-solver**: 6.3 h of solve time, shifted geometric mean 5.2 s.
+- **SCIP**: 7.2 h, 6.9 s.
+- **BARON**: 7.3 h, 6.8 s.
+
 The wrong answers:
 
+- **discopt-solver**
+  - `emfl050_5_5`: claimed optimal at 18.91363 against the reference 18.91165, relative
+    1e-4. The reference point uses the library's feasibility tolerance. With its distance
+    variables raised until every constraint holds exactly, that point is worth 18.91457,
+    and the best of the six published points 18.91369, both above discopt's value. So we
+    do not think a better feasible point was missed, but the row stays counted as wrong.
 - **SCIP**
   - `glider50`, `glider100`, `glider200`, `glider400`: claimed infeasible, but they
     have a known optimum.
@@ -350,7 +365,7 @@ The wrong answers:
   - `ex1252a`: stopped at the gap limit at 131453 against 128894, a 1.9% miss.
   - `ex8_5_4`, `ex8_5_3`, `st_qpc-m3b`: misses of 1e-6 to 5e-6 absolute, at or
     just past the tolerance.
-  - `emfl050_5_5`: claimed optimal at 18.9136 against 18.9117, relative 1e-4.
+  - `emfl050_5_5`: claimed optimal at 18.91358 against 18.91165, as above.
 - **BARON**
   - `hda`: claimed infeasible, but it has a known optimum.
   - `ex1252`, `ex7_3_5`, `nvs05`: misses of 42%, 39% and 7%. SCIP run through GAMS on
@@ -360,13 +375,35 @@ The wrong answers:
     relative.
   - `emfl050_5_5`: a bound that crosses the reference at the time limit.
 
+"One thread" is what each solver was asked for, not a limit the machine enforced. In
+discopt-solver the linear algebra of the interior-point solver can still use more cores,
+and SCIP was also seen above one core on some models. To see what that is worth to
+discopt, the 189 instances it had proved in 2 s or more were run again, once by default
+and once with `RAYON_NUM_THREADS=1`, which does hold it to one core: 186 and 182 of them
+were proved within 30 s. The default used clearly more than one core on 30 of the 189.
+Four instances depend on it (`clay0205hfsg`, `rsyn0840m04m`, `sssd22-08persp` and
+`watercontamination0303`), and the largest slowdown without it was 4.4 times
+(`sssd20-08persp`). SCIP was not held to one core in the same way.
+
 Which instances each solves:
 
 ![Instances each solver solves](_static/benchmarks/minlplib_venn.png)
 
-All three solve 655 instances, and together they solve 995. The ones only one of them
-solves are mostly whole model families: `autocorr_bern` and `sssd` for discopt,
-`gastrans` and `squfl` for SCIP, `crudeoil_lee` and `arki` for BARON.
+All three solve 677 instances, and together they solve 1,001. discopt-solver alone solves
+70, SCIP alone 30 and BARON alone 36. Many of those are whole model families:
+`autocorr_bern`, `rsyn` and `sssd` for discopt, `squfl`, `p_ball` and `gastrans` for SCIP,
+`crudeoil_lee` and `arki` for BARON.
+
+Three instances that discopt-solver proved before this release, `oil2`,
+`routingdelay_bigm` and `blend531`, now take longer than 30 s (issue #3006).
+
+The share each solves, by problem class. A class says whether the model has integer
+variables, whether it is quadratic or more general, and whether it is convex:
+
+![Share of instances solved, by problem class](_static/benchmarks/minlplib_class_dots.png)
+
+discopt-solver solves the most in five of the six classes; SCIP is ahead on convex
+integer quadratic models, 118 to 114.
 
 The figures are redrawn at each release (`docs/dev/minlplib-benchmark-runbook.md` §7–§9).
 
@@ -387,9 +424,12 @@ which is why the solve-time figures come first:
 
 ### At 60 s
 
-The same three solvers, binaries, machine and settings, with a 60 s limit (and so a
-kill at 90 s for discopt and SCIP). Every instance ran again from scratch; nothing was
-carried over from the 30 s run.
+**This run is of an earlier build**, `5c2243d95` (discopt 0.18.1.dev0, POUNCE 0.24.1, 27
+December 2026), and was not repeated for 0.19.0. At 30 s that build solved 876. Compare
+the three solvers within this section, not discopt here with discopt above.
+
+The machine and settings are the same, with a 60 s limit (and so a kill at 90 s for
+discopt and SCIP), and every instance ran from scratch.
 
 Solved, of 1,610 (60 s):
 
