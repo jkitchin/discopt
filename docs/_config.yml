@@ -8,6 +8,8 @@ logo: discopt-logo.png
 exclude_patterns:
   - dev
   - design
+  # Empty until it is run with benchmark data (#3003).
+  - notebooks/benchmark_dashboard.ipynb
 execute:
   execute_notebooks: "off"
 repository:

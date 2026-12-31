@@ -125,9 +125,10 @@ def test_a_constant_objective_gets_the_whole_budget():
 
 @pytest.mark.parametrize("constant", [True, False])
 def test_more_equations_than_columns(constant):
-    """The interior point solver refuses 3 equations on 2 columns, consistent or not. With a
+    """POUNCE up to 0.25.0 refuses 3 equations on 2 columns, consistent or not. With a
     constant objective the point is the answer, and the pass asks again with a width of 1e-6
-    around each (MINLPLib ``gancns``: 193 equations on 191 columns once it is presolved)."""
+    around each (MINLPLib ``gancns``: 193 equations on 191 columns once it is presolved).
+    A POUNCE with jkitchin/pounce#1497 solves the consistent ones, so there is a point."""
     m = dm.Model("overdetermined")
     x = m.continuous("x", lb=0.0, ub=5.0)
     y = m.continuous("y", lb=0.0, ub=5.0)
@@ -137,9 +138,8 @@ def test_more_equations_than_columns(constant):
     m.minimize(7.0 if constant else x * x)
     m.set_initial_point({x: 0.7, y: 2.4})
     seed = ep.run(m, deadline=time.perf_counter() + 5.0)
-    if not constant:
-        assert seed is None  # left to the search, which has a bound to prove as well
-        return
+    if not constant and seed is None:
+        return  # refused, and left to the search, which has a bound to prove as well
     assert seed is not None and seed.source.endswith("+subnlp")
     assert verify_point(m, seed.x).ok
     assert sorted(seed.x) == pytest.approx([1.0, 2.0], abs=1e-5)

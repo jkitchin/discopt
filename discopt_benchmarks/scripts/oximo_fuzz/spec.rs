@@ -146,7 +146,11 @@ impl E {
     /// The value at `x`, NaN where any part of it has none: infinity is no value.
     pub fn at(&self, x: &[f64]) -> f64 {
         let v = self.value(x);
-        if v.is_finite() { v } else { f64::NAN }
+        if v.is_finite() {
+            v
+        } else {
+            f64::NAN
+        }
     }
 
     fn value(&self, x: &[f64]) -> f64 {
@@ -234,7 +238,11 @@ impl E {
             E::Atan2(..) => return None,
             E::Min(a, b) | E::Max(a, b) => {
                 let (a, b) = (of(a)?, of(b)?);
-                let c = if matches!(self, E::Min(..)) { -0.5 } else { 0.5 };
+                let c = if matches!(self, E::Min(..)) {
+                    -0.5
+                } else {
+                    0.5
+                };
                 let mid = E::Mul(vec![E::N(0.5), E::Add(vec![a.clone(), b.clone()])]);
                 sum(mid, c, abs(sum(a, -1.0, b)))
             }
@@ -249,10 +257,7 @@ impl E {
                     F::Log2 => scaled(std::f64::consts::LOG2_E, E::f(F::Log, a)),
                     F::Log10 => scaled(std::f64::consts::LOG10_E, E::f(F::Log, a)),
                     F::Log1p => E::f(F::Log, E::Add(vec![a, E::N(1.0)])),
-                    F::Tan => E::Div(
-                        Box::new(E::f(F::Sin, a.clone())),
-                        Box::new(E::f(F::Cos, a)),
-                    ),
+                    F::Tan => E::Div(Box::new(E::f(F::Sin, a.clone())), Box::new(E::f(F::Cos, a))),
                     F::Sinh => scaled(0.5, sum(exp(1.0, &a), -1.0, exp(-1.0, &a))),
                     F::Cosh => scaled(0.5, sum(exp(1.0, &a), 1.0, exp(-1.0, &a))),
                     F::Tanh => {
@@ -279,8 +284,16 @@ impl E {
             _ => self.children().into_iter().cloned().collect(),
         };
         let pair = |a: &E, b: &E, make: fn(Box<E>, Box<E>) -> E, out: &mut Vec<E>| {
-            out.extend(a.smaller().into_iter().map(|s| make(Box::new(s), Box::new(b.clone()))));
-            out.extend(b.smaller().into_iter().map(|s| make(Box::new(a.clone()), Box::new(s))));
+            out.extend(
+                a.smaller()
+                    .into_iter()
+                    .map(|s| make(Box::new(s), Box::new(b.clone()))),
+            );
+            out.extend(
+                b.smaller()
+                    .into_iter()
+                    .map(|s| make(Box::new(a.clone()), Box::new(s))),
+            );
         };
         match self {
             E::Add(p) | E::Mul(p) => {
@@ -410,7 +423,10 @@ impl Spec {
     /// Whether a violation at `x` says something: past 1e12 numbers are further apart than the
     /// tolerance, and a row of large terms that cancel has no point that holds it.
     pub fn tells(&self, x: &[f64]) -> bool {
-        let rows = self.rows.iter().chain(self.switches.iter().map(|(_, _, r)| r));
+        let rows = self
+            .rows
+            .iter()
+            .chain(self.switches.iter().map(|(_, _, r)| r));
         let terms = self.cones.iter().flat_map(|(terms, _)| terms);
         let mut parts = rows.map(|r| &r.body).chain(terms);
         x.iter().all(|v| v.abs() <= 1e12) && !parts.any(|e| e.turns(x))
@@ -429,20 +445,36 @@ impl Spec {
                 let up = f(&y);
                 y[k] = x[k] - h;
                 let slope = (up - f(&y)) / (2.0 * h);
-                if slope.is_finite() { slope.abs() * x[k].abs().max(1.0) } else { 0.0 }
+                if slope.is_finite() {
+                    slope.abs() * x[k].abs().max(1.0)
+                } else {
+                    0.0
+                }
             };
-            if strict { 0.0 } else { (0..x.len()).map(one).sum() }
+            if strict {
+                0.0
+            } else {
+                (0..x.len()).map(one).sum()
+            }
         };
         let mut worst = 0.0_f64;
         let mut add = |v: f64| {
-            worst = if v.is_nan() || worst.is_nan() { f64::INFINITY } else { worst.max(v) };
+            worst = if v.is_nan() || worst.is_nan() {
+                f64::INFINITY
+            } else {
+                worst.max(v)
+            };
         };
         let side = |v: f64, lo: f64, hi: f64| {
             let below = (lo - v) / lo.abs().max(1.0);
             let above = (v - hi) / hi.abs().max(1.0);
             let below = if lo == f64::NEG_INFINITY { 0.0 } else { below };
             let above = if hi == f64::INFINITY { 0.0 } else { above };
-            if v.is_finite() { below.max(above).max(0.0) } else { f64::NAN }
+            if v.is_finite() {
+                below.max(above).max(0.0)
+            } else {
+                f64::NAN
+            }
         };
         let of_row = |r: &Row| match side(r.body.at(x), r.lo, r.hi) {
             v if v > 0.0 => {
@@ -487,16 +519,25 @@ impl Spec {
             let most = usize::from(*most);
             let outside = |k: usize| {
                 let all = size.iter().enumerate();
-                all.filter(|(j, _)| *j < k || *j >= k + most).map(|p| *p.1).fold(0.0, f64::max)
+                all.filter(|(j, _)| *j < k || *j >= k + most)
+                    .map(|p| *p.1)
+                    .fold(0.0, f64::max)
             };
-            add((0..size.len()).map(outside).fold(f64::INFINITY, f64::min).min(1e9));
+            add((0..size.len())
+                .map(outside)
+                .fold(f64::INFINITY, f64::min)
+                .min(1e9));
         }
         for (switch, when, r) in &self.switches {
             if (x[*switch] > 0.5) == *when {
                 add(of_row(r));
             }
         }
-        add(if self.objective.at(x).is_finite() { 0.0 } else { f64::NAN });
+        add(if self.objective.at(x).is_finite() {
+            0.0
+        } else {
+            f64::NAN
+        });
         worst
     }
 
@@ -509,7 +550,13 @@ impl Spec {
                 _ => false,
             }
         }
-        self.cones.is_empty() && self.rows.iter().map(|r| &r.body).chain([&self.objective]).all(linear)
+        self.cones.is_empty()
+            && self
+                .rows
+                .iter()
+                .map(|r| &r.body)
+                .chain([&self.objective])
+                .all(linear)
     }
 
     pub fn for_scip(&self) -> Option<Spec> {
@@ -523,7 +570,10 @@ impl Spec {
 
     pub fn size(&self) -> usize {
         let rows = self.rows.iter().map(|r| 3 + r.body.size()).sum::<usize>();
-        let cones = self.cones.iter().map(|c| 5 + c.0.iter().map(E::size).sum::<usize>());
+        let cones = self
+            .cones
+            .iter()
+            .map(|c| 5 + c.0.iter().map(E::size).sum::<usize>());
         let switches = self.switches.iter().map(|s| 5 + s.2.body.size());
         let sets = self.sets.iter().map(|s| 3 + s.1.len());
         3 * self.vars.len()
@@ -582,13 +632,23 @@ impl Spec {
             with(&|s| s.objective = smaller.clone());
         }
         let row = |r: &Row| {
-            let bodies = r.body.smaller().into_iter().map(|body| Row { body, ..r.clone() });
+            let bodies = r
+                .body
+                .smaller()
+                .into_iter()
+                .map(|body| Row { body, ..r.clone() });
             let lows = simpler(r.lo).into_iter().map(|lo| Row { lo, ..r.clone() });
             let highs = simpler(r.hi).into_iter().map(|hi| Row { hi, ..r.clone() });
             let mut all: Vec<Row> = bodies.chain(lows).chain(highs).collect();
             if r.lo.is_finite() && r.hi.is_finite() && r.lo != r.hi {
-                all.push(Row { lo: f64::NEG_INFINITY, ..r.clone() });
-                all.push(Row { hi: f64::INFINITY, ..r.clone() });
+                all.push(Row {
+                    lo: f64::NEG_INFINITY,
+                    ..r.clone()
+                });
+                all.push(Row {
+                    hi: f64::INFINITY,
+                    ..r.clone()
+                });
             }
             all
         };
@@ -621,7 +681,10 @@ impl Spec {
         };
         self.rows.iter().any(|r| has(&r.body, k))
             || has(&self.objective, k)
-            || self.cones.iter().any(|(t, h)| t.iter().any(|e| has(e, k)) || head(h))
+            || self
+                .cones
+                .iter()
+                .any(|(t, h)| t.iter().any(|e| has(e, k)) || head(h))
             || self.sets.iter().any(|s| s.1.iter().any(|m| m.0 == k))
             || self.switches.iter().any(|s| s.0 == k || has(&s.2.body, k))
     }
@@ -717,7 +780,11 @@ pub fn write_bodies<'a>(
         places.push(first..m.constraints().len());
     }
     for (k, (terms, head)) in spec.cones.iter().enumerate() {
-        let mut flat = |e: &E| write(e, xs, number).into_affine().expect("cones are affine");
+        let mut flat = |e: &E| {
+            write(e, xs, number)
+                .into_affine()
+                .expect("cones are affine")
+        };
         let terms: Vec<_> = terms.iter().map(&mut flat).collect();
         let name = format!("c{k}");
         match head {
@@ -732,12 +799,18 @@ pub fn write_bodies<'a>(
         }
     }
     for (k, (most, members)) in spec.sets.iter().enumerate() {
-        let kind = if *most == 1 { SosType::Sos1 } else { SosType::Sos2 };
+        let kind = if *most == 1 {
+            SosType::Sos1
+        } else {
+            SosType::Sos2
+        };
         let members: Vec<_> = members.iter().map(|(j, w)| (xs[*j].clone(), *w)).collect();
         m.add_sos_constraint(format!("s{k}"), kind, members);
     }
     for (k, (switch, when, r)) in spec.switches.iter().enumerate() {
-        let body = write(&r.body, xs, number).into_affine().expect("switched rows are affine");
+        let body = write(&r.body, xs, number)
+            .into_affine()
+            .expect("switched rows are affine");
         let name = format!("i{k}");
         let b = xs[*switch].clone();
         let when = u8::from(*when);
@@ -789,11 +862,15 @@ fn write<'a>(e: &E, xs: &[Ex<'a>], number: &mut dyn FnMut(f64) -> Ex<'a>) -> Ex<
         E::X(k) => xs[*k].clone(),
         E::Add(p) => {
             let all: Vec<Ex> = p.iter().map(of).collect();
-            all.into_iter().reduce(|a, b| (a + b).into_dynamic()).expect("a sum of something")
+            all.into_iter()
+                .reduce(|a, b| (a + b).into_dynamic())
+                .expect("a sum of something")
         }
         E::Mul(p) => {
             let all: Vec<Ex> = p.iter().map(of).collect();
-            all.into_iter().reduce(|a, b| (a * b).into_dynamic()).expect("a product of something")
+            all.into_iter()
+                .reduce(|a, b| (a * b).into_dynamic())
+                .expect("a product of something")
         }
         E::Div(a, b) => (of(a) / of(b)).into_dynamic(),
         E::Pow(a, p) => of(a).powf(*p),
