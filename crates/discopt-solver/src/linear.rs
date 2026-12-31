@@ -1079,7 +1079,7 @@ impl Milp {
                 MilpStop::Time => SolveStatus::TimeLimit,
                 // The engine stops up to a round before its limit: its nodes do not tell whose
                 // limit it was.
-                MilpStop::Nodes if no_end || self.most_nodes(opts, hooks) < opts.max_nodes => {
+                MilpStop::Nodes if self.most_nodes(opts, hooks) < opts.max_nodes => {
                     SolveStatus::Unresolved
                 }
                 MilpStop::Nodes | MilpStop::OpenNodes => SolveStatus::NodeLimit,
@@ -1586,7 +1586,8 @@ impl Milp {
             let _stop = without_bound(WithoutBound::StopAfter(nodes));
             self.run(run.clone(), opts)
         };
-        if first.stop != MilpStop::Nodes || first.nodes >= run.max_nodes {
+        // A node limit is not that stop, though the engine may reach it a node early.
+        if first.stop != MilpStop::NoBound {
             return (first, false);
         }
         if self.endless(opts, deadline) {
@@ -1600,7 +1601,7 @@ impl Milp {
         first.x.truncate(self.n_struct);
         let mut second = self.run(
             Run {
-                max_nodes: run.max_nodes - first.nodes,
+                max_nodes: run.max_nodes.saturating_sub(first.nodes),
                 time: left(deadline),
                 seed: held.then_some(first.x).or(run.seed),
                 ..run
@@ -1609,6 +1610,7 @@ impl Milp {
         );
         second.nodes += first.nodes;
         second.lp_iters += first.lp_iters;
+        second.bound = second.bound.max(first.bound);
         (second, false)
     }
 

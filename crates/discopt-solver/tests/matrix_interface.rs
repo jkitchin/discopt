@@ -911,6 +911,48 @@ fn a_node_limit_is_one_for_the_whole_solve() {
     }
 }
 
+/// Knapsacks that share a variable without an upper bound, which is what a search without a bound
+/// takes. The engine stops a node before the limit, and that was taken for such a search: another
+/// one began with the node that was left, and its bound was the answer.
+#[test]
+fn more_nodes_do_not_give_a_weaker_bound() {
+    let (mut dice, mut ended) = (Dice(0x77), 0);
+    for _ in 0..2 {
+        let n = 40;
+        let rows: Vec<Vec<f64>> = (0..5)
+            .map(|_| (0..n).map(|_| dice.within(5, 99)).collect())
+            .collect();
+        let worth = |j: usize| rows.iter().map(|row| row[j]).sum::<f64>() / 5.0;
+        let mut costs: Vec<f64> = (0..n)
+            .map(|j| -(worth(j).floor() + dice.within(-8, 8)))
+            .collect();
+        costs.push(1.0);
+        let mut vars = vec![(VarType::Binary, 0.0, 1.0); n];
+        vars.push(open(0.0, INF));
+        let rows = rows.into_iter().map(|mut row| {
+            let half = (row.iter().sum::<f64>() / 2.0).floor();
+            row.push(-1.0);
+            (-INF, row, half)
+        });
+        let rows = rows.collect();
+        let model = Dense { vars, rows, costs };
+        let mut last = -INF;
+        for limit in [900.0, 1100.0] {
+            // A model that is solved again keeps the bound it had.
+            let mut m = model.model();
+            m.set_option("deterministic", 1.0).unwrap();
+            m.set_option("max_nodes", limit).unwrap();
+            let s = m.solve().unwrap();
+            assert!(s.nodes as f64 <= limit, "{} of {limit}", s.nodes);
+            let bound = s.bound.unwrap();
+            assert!(bound >= last - 1e-6, "{limit}: {bound} after {last}");
+            last = bound;
+            ended += usize::from(s.status == SolveStatus::NodeLimit);
+        }
+    }
+    assert!(ended >= 2, "{ended} searches ended at their limit");
+}
+
 /// A sparse matrix that owns its numbers.
 #[derive(Default)]
 struct Lists {

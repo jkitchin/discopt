@@ -182,6 +182,8 @@ pub(super) enum Stop {
     Work,
     /// [`super::stop_without_exact_point`].
     NoExactPoint,
+    /// [`super::WithoutBound::StopAfter`].
+    NoBound,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
@@ -3215,7 +3217,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         } else if self.boundless >= self.lim.boundless_nodes {
             // A worker's stop ends its round, and the coordinator looks at the whole tree.
             self.boundless = 0;
-            self.stop = Some(Stop::Nodes);
+            self.stop = Some(Stop::NoBound);
         } else if super::reduced_abort_now(
             // #2720: a claim-mode reduced search that can no longer prove infeasibility.
             self.best.is_some(),

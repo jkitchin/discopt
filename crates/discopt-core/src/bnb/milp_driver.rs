@@ -141,6 +141,8 @@ pub enum MilpStop {
     /// The rows have no point in the box, and one within `1e-6` of them is not ruled out.
     /// Only under [`stop_without_exact_point`].
     NoExactPoint,
+    /// So many nodes had no lower bound. Only under [`WithoutBound::StopAfter`].
+    NoBound,
 }
 
 impl MilpStop {
@@ -156,6 +158,7 @@ impl MilpStop {
             MilpStop::Interrupted => "interrupted",
             MilpStop::HookFailed => "hook_failed",
             MilpStop::NoExactPoint => "no_exact_point",
+            MilpStop::NoBound => "no_bound",
         }
     }
 }
@@ -7056,7 +7059,7 @@ thread_local! {
 pub enum WithoutBound {
     /// It goes on.
     GoOn,
-    /// It stops after so many nodes, as at a node limit. An integer column without bounds and a
+    /// It stops after so many nodes, with [`MilpStop::NoBound`]. An integer column without bounds and a
     /// cost that goes down for ever keep a search busy for as long as it may run, and it proves
     /// nothing by that. The caller can look for the direction that has no end.
     StopAfter(usize),
@@ -17191,6 +17194,7 @@ fn highs_search_result(
                     | highs_env::Stop::ImprovingSols
                     | highs_env::Stop::Work
                     | highs_env::Stop::NoExactPoint
+                    | highs_env::Stop::NoBound
                     | highs_env::Stop::Restart
             )
         ),
@@ -17207,6 +17211,7 @@ fn highs_search_result(
             Some(highs_env::Stop::Stall) => MilpStop::Stall,
             Some(highs_env::Stop::Debugger) => MilpStop::Interrupted,
             Some(highs_env::Stop::NoExactPoint) => MilpStop::NoExactPoint,
+            Some(highs_env::Stop::NoBound) => MilpStop::NoBound,
             // The caller (`solve_presolved`) consumes the restart request and
             // re-solves; this result is only the pre-restart half.
             Some(highs_env::Stop::Restart) => MilpStop::Work,
