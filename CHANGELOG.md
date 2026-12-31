@@ -56,6 +56,11 @@ The release procedure that produces these entries is documented in
   `rust/nlp_solves`, `rust/nlp_iterations` and, for a MILP, `lp/iters` and `lp/driver_nodes` in `solver_stats`. What it does not
   count is `None` or has no key: `subnlp_feasible`, and the pivots of a nonconvex search. `rust_time` of `solver="rust"` was 0 as
   well. `solver="mip-nlp"` names its route in `algorithm_route`, and the documentation of `root_bound` says what it is on each route.
+- **`gdp_method="hull"` on a convex GDP is solved as a convex model (#3014).** The hull of a nonlinear disjunct divides by
+  `z + 1e-8`, and a decimal factor beside that quotient, as in `log(1 + F/10)`, was taken to be rounded by up to 6e-8. The solver
+  allowed for that with an extra variable, with which it could not prove the row convex, and searched the model as a nonconvex
+  one. It now reads from the rows `F <= 100*z` that the quotient is at most 100. A process network of 10 units takes 5 nodes and
+  1.3 s where it took 443 nodes and 8.6 s. A quotient without such a row is treated as before.
 
 ## [0.19.0] - 2026-12-30
 

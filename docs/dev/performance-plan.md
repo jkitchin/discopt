@@ -33739,3 +33739,21 @@ The rows of the polynomials change the nodes of 11 models that both prove, each 
 Models that end at the time limit in both (20 to 23) are not in the last column. Through `Model.solve()` at the default gap 11 go from `feasible` to `optimal`, and the 254 proved by both have equal values, bounds and nodes. The 11 bounds were compared with optima computed by scipy on the equalities that the squares stand for, and none is above. On the 163 `.nl` files of the repository, 4 s, no second search starts, 133 are proved by both, and all their answers are equal.
 
 *Still open.* At a gap of 1e-6 the model of the issue has no proof, as in 0.18.0.
+
+## 302. The hull of a convex disjunct was searched as a nonconvex model (2026-12-31, #3014)
+
+`gdp_method="hull"` writes a nonlinear row `g(x) <= 0` of a disjunct as `s g(x / s) <= 0` with `s = (1 - 1e-8) z + 1e-8`. The issue says that the convexity proof has no rule for a perspective. It has one (`Rules::curv` with `s`), and the lowered model as it stands is proven convex. The proof failed one step later. Without its fixed columns the model goes through `exact_sums`, which looks at what the rounding of a factor is worth. In `log(1 + F/10)` that is 5.6e-18 for the 0.1, times the largest `F / s`: 100 / 1e-8 by the ranges of the two, so 5.6e-8. More than 1e-9 gets a column of its own within the function (`rounding 11`), and `s log(1 + F / (10 s) + r)` is not convex in `r` with `s`, for `s r` is a product.
+
+*Entry experiment.* The same models with factors that are floating-point numbers (`F/8`, `F/16`): the hull is proven convex, 9 nodes.
+
+**Now** the size of a quotient of lines in one column each is also read from the rows over the two (`Reader::quotient`). With `F <= 100 z` it is 100 at most, and the rounding is 6e-16. The quotient of two lines in `z` is monotone, so the ends of `z` decide. The arithmetic is exact, and a row counts with a tolerance of 1e-6. Without such a row nothing changes.
+
+| process network of 10 units | nodes | time |
+|---|---|---|
+| big-M, before and now | 9 | 0.3 s |
+| hull before | 443 | 8.6 s |
+| hull now | 5 | 1.3 s |
+
+*Neutral elsewhere.* The 185 `.nl` files of the repository, the command, 4 s, `deterministic=1`: where both builds end by themselves, status, value, bound and nodes are equal to the last digit. The 20 that differ ended at the limit in one or both; the two of them with a proof in one build only have the same nodes with 40 s.
+
+*Tests.* The size of 300 random quotients is compared with points that keep the rows. Eight look-alikes of a perspective (another shift, another scale, a column beside the ratio, the wrong side) are refused, and for each a pair of points shows that it is not convex.
