@@ -5,7 +5,7 @@ discopt followed a 4-phase development plan. Phases 1-4 are complete. Phases 5-8
 > **These tables record each task as it was completed, not the architecture as it
 > stands.** Several were later superseded, and the rows are deliberately left
 > as-written rather than back-edited. Where they disagree with the tree, the tree
-> wins. The ones that mislead most often, as of v0.10.0:
+> wins. The ones that mislead most often, as of v0.19.0:
 >
 > - **JAX is optional, and it is not the default evaluator.** Since #1873 it is
 >   the `discopt[jax]` extra; `jax`/`jaxlib` are not in `[project] dependencies`.
@@ -41,6 +41,12 @@ discopt followed a 4-phase development plan. Phases 1-4 are complete. Phases 5-8
 >   for that fallback, the opt-ins and the convex route's SOC outer block. The
 >   convex-MINLP OA master is the in-house lazy master (#2237).
 >   Phase 8's "eliminate HiGHS" goal is superseded; see its header.
+> - **Most models are now solved by the Rust crate `discopt-solver`** (T11-T14),
+>   since v0.19.0 (#2610, #2914). `Model.solve()` sends it LPs, MILPs, convex and
+>   nonconvex nonlinear models, and models with declared logic or complementarity.
+>   The Python branch-and-bound loop of T14 takes the models the crate refuses and
+>   the options only it has. `solver="rust"` asks for the crate, and
+>   `SolveResult.algorithm_route` says which one ran.
 
 ## Phase 1: Working Solver (complete)
 

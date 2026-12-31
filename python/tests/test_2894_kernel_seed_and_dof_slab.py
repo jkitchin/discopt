@@ -70,11 +70,26 @@ def _nlp(m, slab=True):
         return solve_nlp(S._make_evaluator(m), np.array([0.6, 2.5]), options={"print_level": 0})
 
 
-def test_redundant_equalities_are_refused_without_the_slab(monkeypatch):
+def _pounce_refuses_redundant_rows() -> bool:
+    """POUNCE up to 0.25.0 refuses these models; jkitchin/pounce#1497 solves them."""
+    return _nlp(_redundant(5.0), slab=False).raw_status == _DOF
+
+
+def test_redundant_equalities_are_refused_or_solved_without_the_slab(monkeypatch):
+    """Without the slab the answer is POUNCE's own: a refusal, or the right point."""
+    from discopt.validation.feasibility import verify_point
+
     monkeypatch.delenv("DISCOPT_NLP_DOF_SLAB", raising=False)
-    assert _nlp(_redundant(5.0), slab=False).raw_status == _DOF
+    by_scope = _nlp(_redundant(5.0), slab=False)
     monkeypatch.setenv("DISCOPT_NLP_DOF_SLAB", "0")
-    assert _nlp(_redundant(5.0)).raw_status == _DOF
+    by_flag = _nlp(_redundant(5.0))
+    assert by_scope.raw_status == by_flag.raw_status
+    if by_scope.raw_status == _DOF:
+        return
+    for r in (by_scope, by_flag):
+        assert r.raw_status == 0
+        assert r.x == pytest.approx([1.0, 2.0], abs=1e-6)
+        assert verify_point(_redundant(5.0), r.x).ok
 
 
 def test_undercover_polishes_a_model_with_redundant_equalities(monkeypatch):
@@ -102,7 +117,10 @@ def test_undercover_polishes_a_model_with_redundant_equalities(monkeypatch):
         r = H.undercover(m, start=np.array([1.0, 3.0, 3.0, 6.0]), time_limit=20.0)
         assert r.x_flat is not None and verify_point(m, r.x_flat).ok
         objs[flag] = r.objective
-    assert objs["0"] > -3.99, "the premise: unpolished, the point stays at its fixing"
+    if _pounce_refuses_redundant_rows():
+        assert objs["0"] > -3.99, "the premise: unpolished, the point stays at its fixing"
+    else:
+        assert objs["0"] == pytest.approx(-4.02, abs=1e-3)
     assert objs["1"] == pytest.approx(-4.02, abs=1e-3)
 
 

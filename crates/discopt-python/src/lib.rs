@@ -47,6 +47,22 @@ fn version() -> &'static str {
 #[global_allocator]
 static GLOBAL: discopt_core::large_alloc::LargeMmap = discopt_core::large_alloc::LargeMmap;
 
+/// The C `getrusage` as the browser wheel has it: it always fails and writes nothing.
+///
+/// Rust's `libc::rusage` on emscripten lacks the C struct's `__reserved[16]`, so it is
+/// 88 bytes where emscripten's own `getrusage` clears `sizeof(struct rusage)`, 152. Each
+/// call therefore zeroes 64 bytes of its caller's stack. POUNCE reads its CPU clock with
+/// it at every iteration, and convex solves in the browser ended in "tried to drop a ref to
+/// Id(0)" or a trap. Linked here, this definition is the one POUNCE calls. On a failure
+/// POUNCE uses the wall clock, which also advances (emscripten's reports 1.000002 s always).
+///
+/// `examples_in_pyodide.mjs` checks that the extension does not import the original.
+#[cfg(target_os = "emscripten")]
+#[no_mangle]
+extern "C" fn getrusage(_who: std::ffi::c_int, _usage: *mut std::ffi::c_void) -> std::ffi::c_int {
+    -1
+}
+
 /// Allocate `n_bytes` through the extension's global allocator, touch every
 /// page, free it, and return the process's resident bytes before, while held
 /// and after the free (`None` where there is no reader), plus whether the

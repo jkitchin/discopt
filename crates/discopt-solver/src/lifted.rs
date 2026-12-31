@@ -8,7 +8,7 @@ use crate::kinks::Kink;
 use discopt_core::operator::Held;
 use pounce_nl::nl_reader::NlTnlp;
 use pounce_rs::pounce_nlp::tnlp::{
-    BoundsInfo, IpoptCq, IpoptData, NlpInfo, Solution, SparsityRequest, StartingPoint,
+    BoundsInfo, IpoptCq, IpoptData, IterStats, NlpInfo, Solution, SparsityRequest, StartingPoint,
 };
 use pounce_rs::{Index, Number, TNLP};
 
@@ -168,7 +168,17 @@ impl TNLP for Lifted {
         self.inner.finalize_solution(sol, ip_data, ip_cq);
     }
 
+    // Both only pass on the stop check of `NlTnlp`.
     fn wants_intermediate_callback(&self) -> bool {
-        false
+        self.inner.wants_intermediate_callback()
+    }
+
+    fn intermediate_callback(
+        &mut self,
+        stats: IterStats,
+        ip_data: &IpoptData,
+        ip_cq: &IpoptCq,
+    ) -> bool {
+        self.inner.intermediate_callback(stats, ip_data, ip_cq)
     }
 }

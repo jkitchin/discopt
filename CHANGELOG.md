@@ -10,6 +10,31 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Fixed
+
+- **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
+  flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
+  the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.
+- **A proof is not lost when the point is moved onto its rows (#2999).** Next to a row without a slope on its boundary, such as
+  `x**2 <= 0` or `complementarity(x**2, y)`, a point can use the tolerance of the row for more than the gap. The search closed on
+  the value of that point, `solve()` then moved the point onto the row, and the certificate was withdrawn. The search now goes on
+  from the moved point for at most 100 nodes and twice those it took. On 300 such models at the default gap, 11 of the 12 that
+  need it are proved and all others are unchanged; no model of the test corpus needs it.
+- **`solver="direct"` and `solver="surrogate"` on a `dm.external` block without `hess` print no errors (#3000).** The local solve
+  that refines their point asked for second derivatives and failed, up to 33 `ERROR` lines. It approximates them now, so the
+  point is refined as well. The warning about the missing bound says that a sampling search has none, and `algorithm_route`
+  names the search.
+- **The refusal of an opaque function with integers comes first and fits the function (#3001).** A model with a `dm.external`
+  block and integer variables printed the failures of five heuristics and then advice for `dm.custom`. It is now refused with
+  nothing printed before, and the message names the block and the solvers that take it; `dm.implicit` has its own advice. A
+  continuous model with a block without `hess` is refused as quietly. Where such a function leaves a model without a bound, the
+  warning names it and no longer suggests an epigraph form.
+- **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
+  1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
+  row's constant, on the side that loosens the row.
+
+## [0.19.0] - 2026-12-30
+
 ### Added
 
 - **Complementarity needs no bounds on its sides.** `Model.complementarity`, `Model.mcp` and models from `from_nl` used to be
@@ -51,8 +76,8 @@ The release procedure that produces these entries is documented in
   variables. In a `.nl` file it also reads complementarity constraints and SOS sets. Anything else is
   refused with a named reason. Every point it reports passed a check against the model itself. It accepts
   1,545 of the 1,546 MINLPLib models tried. Of the first 1,285 it could read it proved 546 in 5 to 10 s,
-  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for two classes of models
-  by default, or for any with `solver="rust"` (below).
+  and 36 of 212 further ones in 6 s, none wrong. It needs Rust 1.89. The Python package has it and uses it for most models
+    by default, or for any with `solver="rust"` (below).
   - *Three methods.* A linear model goes to the MILP engine. A model proven convex becomes a MILP that
     is refined with tangent cuts, as `Model.solve()` does. Any other goes to spatial branch and bound,
     with POUNCE, called directly from Rust, finding feasible points.
@@ -123,40 +148,30 @@ The release procedure that produces these entries is documented in
   `THIRD_PARTY_NOTICES.md` now lists the Rust crates in the extension with their licenses.
 - **Integer models that the Rust solver proves convex go to its LP/NLP branch and bound by default (#2610, #2914).** Over 371 convex
   MINLPLib models at 30 s it proves 282 where the earlier route proves 281, in 0.72 of the time. Three models that the earlier route
-  proves in 14 to 30 s mostly stay open at that limit (`p_ball_30b_5p_2d_m`, `rsyn0820m04m`, `rsyn0840m03m`). `DISCOPT_CONVEX_CRATE=0`
-  brings the earlier route back. Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
+  proves in 14 to 30 s mostly stay open at that limit (`p_ball_30b_5p_2d_m`, `rsyn0820m04m`, `rsyn0840m03m`). Fixed on the way, for every solve: the warm dual simplex could cycle on nearly empty columns, bound propagation took time
   quadratic in the length of a sum, and `rust_time + python_time` was not `wall_time` where presolve reduced the model.
 - **Models with products of 0/1 variables go to the Rust crate by default (#2914).** On all 214 MINLPLib models
-  with such products at 10 s it proves 85 where the earlier routes prove 84, in 0.71 of the time where both do. `DISCOPT_SPATIAL_CRATE=0`
-  brings the earlier routes back.
+  with such products at 10 s it proves 85 where the earlier routes prove 84, in 0.71 of the time where both do.
 - **Continuous convex models go to the Rust crate by default (#2914).** It is one local solve whose multipliers prove the bound, with the same
   multipliers, KKT residuals, solve report and warm start as before. Of the 14 such MINLPLib models at 20 s it proves all, where the earlier route
-  proves 12, in 0.67 of the time (`torsion75` 2.5 s, over 20 s before). `DISCOPT_CONTINUOUS_CRATE=0` brings the earlier routes back.
+  proves 12, in 0.67 of the time (`torsion75` 2.5 s, over 20 s before).
 - **Models with declared logic or complementarity go to the Rust solver by default (#2914).** Indicators,
   either-or, SOS sets, formulas and complementarity pairs. On 63 models at 20 s it proves all, where the
   earlier routes prove 61 in two to three times the time; on 20 larger ones at 10 s, 14 against 7.
-  `DISCOPT_LOGIC_CRATE=0` brings the earlier routes back.
 - **Pure LPs and geometric programs go to the Rust crate by default (#2914).** LPs use the same simplex as before and give the same
   values, in about the same time. Of 50 generated geometric programs at 10 s it proves 49 where the earlier route proves 42, about
-  20 times faster, and infeasible ones are proven in 0.03 s. `DISCOPT_LP_CRATE=0` and `DISCOPT_GEOMETRIC_CRATE=0` bring the earlier routes back.
+  20 times faster, and infeasible ones are proven in 0.03 s.
 - **`time_to_first_feasible` is told for a solve by the Rust crate (#2914).** `result.solver_stats["heuristics"]` had `None` for it.
 - **`Model.solve()` solves MILPs and nonconvex models with the Rust crate by default (#2610).** On 138 models at 30 s
   (38 of MIPLIB, 100 of MINLPLib) it proves 88 where the earlier routes prove 86, in 0.96 of the time on the linear ones and 0.65 on the others, and
-  no value or bound was wrong. A call with an option that the crate does not have, such as a callback or `deterministic`,
-  keeps the earlier routes. `DISCOPT_LINEAR_CRATE=0` and
-  `DISCOPT_SPATIAL_CRATE=0` bring the earlier routes back.
+  no value or bound was wrong. A call with an option that the crate does not have
+  keeps the earlier routes; `deterministic` is one the crate has (#2972).
 - **Some nonconvex quadratic models are settled without a search.** A continuous model whose objective and
   rows are at most quadratic first gets its semidefinite (Shor) relaxation solved. Its multipliers give a
   rigorous global bound, and one local solve from its point often meets it; when the relaxation is
   infeasible they can prove that the model is. Six MINLPLib `powerflow` models that were open at 30 s now
   finish, five optimal and one infeasible, in 0.3 to 7 s. On by default; `DISCOPT_SHOR_CERTIFICATE=0` opts
   out. The idea is from Zhang's MINLPLib certificates.
-- **More models with unbounded variables reach the Rust spatial kernel (#2610).** Once a
-  feasible point is known, only points at least as good matter, and that set is often bounded
-  when the variables are not. The kernel now runs on a box around it. On 97 such models at
-  30 s it proves 24 optimal instead of 19, with none lost. A model the kernel cannot finish gives up
-  some time (`tricp`: 10 s before, 16 to 28 s now). `DISCOPT_KERNEL_SUBLEVEL_BOX=0` turns
-  it off.
 - **A nonlinear term whose argument has one infinite end now has a range (#2610).** The Rust spatial
   kernel, which `Model.solve()` uses too, kept `1/d <= 1/d_min` on a box with `d >= 1e6`. ex8_1_6 went
   from no proof to 3 nodes in the Rust solver. On 570 models
@@ -169,11 +184,9 @@ The release procedure that produces these entries is documented in
   extension is reported as `STALE EXTENSION`, and fails only a PR that changes the Rust or the
   wheel. v0.18.0 was held up by a change that broke five
   examples on wasm32 and had passed every check.
-- **Principal-minor cuts at the root of the native spatial tree (#2896).** Where the model has a product
+- **Principal-minor cuts at the root of the Rust spatial search (#2896).** Where the model has a product
   `x*y` and both squares, the root LP is cut with the condition that the 3x3 moment matrix is positive
-  semidefinite. Rectangular power-flow models gain most: the 30 s bound of powerflow0014r goes from 0 to
-  8,046 (best known 8,083) and powerflow0030r from 0 to 572.8 (576.9). On by default;
-  `DISCOPT_KERNEL_MINOR_CUTS=0` opts out.
+  semidefinite. On by default.
 - **How to use a heuristic of your own (#2910).** `docs/notebooks/primal_heuristics.ipynb` shows how to run
   it first, for part of the time limit, and pass its best point as `initial_solution`. There is no heuristic
   callback: calling the same heuristics during the search was measured on 57 models and was no better. The
@@ -266,26 +279,130 @@ The release procedure that produces these entries is documented in
   ends `time_limit` with no incumbent; the Python spatial route still runs it and finds the 24537.24 schedule, but its
   exit gate refuses that point (a row near a pole) and withdraws it. `test_issue_2399_reproducer_recovers_an_incumbent`
   is skipped with this measurement until a route recovers it.
+- **Convex mixed-integer models that stall in the single-tree search now finish with plain MILP
+  solves (#2895).** After 1,000 nodes, a tree that is closing its gap slowly is handed to the Rust
+  MILP engine's main search, alternated with the usual tangent cuts. On 28 facility-layout models at
+  60 s it proves 4 optimal instead of 2 and ends with a smaller gap on 19 (larger on 7). At
+  short limits the bound of a model that stays open can be looser.
+  `DISCOPT_LP_NLP_BB_PLAIN_FINISH=0` turns it off.
+- **Convex mixed-integer models with separable nonlinear terms are solved faster (#2895).** Each term
+  gets its own tangents before the search starts. On 280 MINLPLib models at 30 s with one thread,
+  209 are proved optimal instead of 189 and the ones solved before take 27% less time. The MILP
+  solves of this route now use `DISCOPT_MILP_THREADS` too (up to four threads by default).
+  `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
+  `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
+- **The same models no longer need several searches (#2895).** The MILP engine adds the missing
+  tangents while its search runs, where it used to finish a search and start another. On
+  the 164 MINLPLib models this reaches, at 30 s with one thread, 115 and 117 are proved optimal in
+  two runs instead of 109 and 112, and the ones solved before take 25% less time. A model that
+  stays open can end with a looser bound, and `rsyn0840m03m` stays at the 30 s limit.
+  `DISCOPT_OA_IN_TREE_TERMS=0` turns it off.
+- **Large convex mixed-integer models with linear definitions are reduced before the solve (#2895).**
+  From 1,000 variables on, when at least 10% of them go, linear definitions are substituted out.
+  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 10 s.
+  `DISCOPT_PRESOLVE_APPLY=0` turns it off. Other nonlinear models get the full presolve (#2892, below).
+- **Products of integer variables that appear several times share one column (#2895).** The linear
+  relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
+  `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
+- **Nonlinear models are shrunk before they are solved (#2892).** Bound propagation, removal of redundant
+  and parallel rows, probing of the integer variables and substitution run in one loop until nothing
+  changes; the smaller model is solved and its point is mapped back and checked on yours. It applies when at
+  least 10% of the variables go, and not to LPs, MILPs or models that use whole arrays. A `gastrans582` model
+  goes from 2186 variables to about 706 in 0.3 s, and the feasible ones solve in 7 to 21 s where several
+  timed out. Over 183 models at 20 s, about 15% less time and 2 to 8 more certified. `algorithm_route` then starts
+  with `[presolve-apply N->M cols]`. `DISCOPT_PRESOLVE_APPLY=0` opts out.
+- **The Rust spatial search can dive while it searches (#2892).** After branching it solves the
+  child on the narrower side of the split next, as long as the gap is wide, instead of always the
+  node with the lowest bound. Off by default; the option `plunge` turns it on (#2925).
+- **Convex rows that sum many one-variable terms are cut term by term (#2892).** Where a binary
+  switches each term on, or the term's variable is integer, the outer-approximation master gets a
+  column per term. `ibs2`, which had no point at 30 s, is proved optimal in 10 s.
+  `DISCOPT_OA_SEPARABLE_ROWS=0` turns it off. Models without such a switch use the #2895 columns.
+- **Variables without a bound get one when the model implies it (#2892).** In mixed-integer nonconvex
+  models, a factor of a nonlinear term with an infinite bound is closed when the rows imply a bound or
+  when growing past it can never help. `wager`, which had no point, gets one within 2% of the optimum
+  in 30 s and is sometimes solved. The declared bounds are restored after the solve. `DISCOPT_OPEN_FACTOR_BOUNDS=0` opts out.
+- **The LP-guided dive uses the Rust simplex also when `highspy` is installed (#2892).** On the 20
+  gastrans582 instances, 12 are solved in 30 s instead of 7. `DISCOPT_LP_DIVE_ENGINE=highs` restores HiGHS.
+- **A constraint like `x**2 - x <= 5` no longer keeps the LP-guided dive off the Rust kernel's relaxation (#2892).** A row over a
+  power and its own variable was mistaken for part of the power's relaxation. `DISCOPT_KERNEL_POWER_ROWS=0` restores
+  the old behaviour.
+- **A point or proof the solve already has is used at once (#2892).** The dive's point ends the first
+  heuristics phase, and a model handed to the
+  convex route skips the phase.
+- **`deterministic=True` no longer takes a model away from the Rust solver (#2972, #2610).** It sent the model to
+  the search in Python. The Rust solver now takes the option: each share of time that decides how much work a step
+  does becomes a count, the search runs on one thread, and `time_limit` still stops it on the real clock. On the 62
+  in-repo models that the Rust solver certifies within 60 s, five solves of each beside two busy processes gave the
+  same status, nodes, objective and bound bits for all 62; without the option, 2 differed (`nvs13`, `tspn12`). At a
+  10 s limit over 162 models it certifies 114 with the option and 114 without, and none of 228 optimal values is
+  wrong. Under the option the relaxation MILP beside the tree and the dive of the relaxation are left out, because
+  only a share of time ends them.
+- **The Rust spatial search cuts its root LP with the MILP engine's c-MIR cuts (#2908, #2904).** Where the model
+  has integer variables, the root LP of the tree is cut by the MILP engine's c-MIR separators, and the cuts are kept
+  only when they close 20% of the root gap. On 223 MINLPLib models that reach the spatial search with integers, at
+  30 s, 91 are certified instead of 89, none lost and no bound past a reference; cuts are kept on 16 of them, and
+  `eniplac` goes from open to 13 s. Known cost: `cecil_13` ends with a looser, still valid, bound (-118,400 against
+  -116,700; the optimum is -115,656), narrowed by #2918 below. Measured on the native spatial kernel, before #2968
+  removed its Python entry; the Rust solver's default search runs the same cuts.
+- **Node LPs of the spatial search start warm more often, and strong branching starts earlier (#2918, #2911).** A
+  child LP whose parent's basis is singular now completes that basis with logical columns instead of starting cold
+  (`cecil_13`: 160 cold starts become 5). An optimum that misses the 1e-6 check only through unscaling is finished on
+  the original LP in about 0.4 ms instead of a cold primal solve of 2 to 7 s (`waterno2_03`). Strong branching runs
+  while 128 more nodes fit in the time left, not 512. On 223 MINLPLib models at 30 s, 93 are certified where 94 were,
+  no bound is past a reference, and the 92 certified by both take 664 s instead of 678 s. The certificate lost is
+  `crudeoil_lee1_07`, from the basis completion (certified at 30 s in 6 of 6 runs before, 6 of 11 after);
+  `graphpart_clique-50` at 120 s ends with a looser bound. `DISCOPT_KERNEL_NODE_LP_BASIS_COMPLETION=0` and
+  `DISCOPT_KERNEL_NODE_LP_UNSCALED_CLEANUP=0` opt out. Measured before #2968.
+- **More of the models SCIP proves get a closed bound (#2905, #2893).** Quotients with a constant numerator and
+  logistic terms are relaxed as atoms of their own, and bounds on them are carried back to their argument; log terms
+  with the same argument are collected, in exact rational arithmetic; RLT rows are formed through a product with a
+  sum; root tangent rounds run while they progress; the charge of the convexity check is measured against the gap
+  tolerance in force; and a convex NLP that stops at a kink gets a tangent-plane bound. Of 35 MINLPLib models that
+  SCIP proves and discopt left open, 7 now certify at 30 s through this change (`ann_compressor_exp`,
+  `ann_peaks_exp`, `emfl050_3_3`, `ex6_2_14`, `forest`, `gilbert`, `watercontamination0202r`). Over all 1,609
+  MINLPLib models at 10 s, 676 are certified instead of 672, nodes on the 662 certified by both fall from 212,632 to
+  180,378, and no value is wrong. The one bound past a MINLPLib reference, `emfl050_5_5` (18.91363 against 18.91165),
+  is past a reference that is itself too low: the reference point misses the cones by 1e-8. Known cost: `hda` ends
+  at 30 s with a looser bound (-141,697 against -52,890), level at 120 s. A Python tree that exits without a bound now
+  evaluates the interval bound of the root box once (`oil`: -3.0879 instead of none). `DISCOPT_RECIPROCAL_ATOMS=0`,
+  `DISCOPT_KERNEL_UNI_REVERSE=0`, `DISCOPT_COLLECT_LOG_TERMS=0`, `DISCOPT_RLT_LINEQ_FORMS=0`,
+  `DISCOPT_CONVEX_CHARGE_REL=0` and `DISCOPT_CONVEX_NORM_SLICES=0` opt out. Measured before #2968.
+- **Rust dependencies: feral 0.29.0 and the POUNCE crates 0.25.0 (#2963).** The two move together: POUNCE 0.25.0
+  needs feral 0.29, and two copies of feral cannot be linked. The upstream changes are on feral's multifrontal side,
+  not in the LU that the simplex uses. On 11 corpus models solved with `deterministic=True`, status, objective, bound
+  and node count are unchanged. The `pounce-solver` Python wheel stays at 0.24.1.
+
+### Removed
+
+- **The Python solve routes that the Rust solver duplicates (#2968).** The Rust solver now answers a model first, and
+  its answer is final. Deleted: the native spatial kernel's entry (with its clamped run on a box around a known
+  point, its own sublevel-box tightening and its hand-over of a rewritten model's start point), the convex
+  kernel and its early return (with its reuse of a parent node's work, #2894, and its node-bound fix,
+  #2952; the Rust code of that kernel stays in the tree but nothing calls it), the
+  geometric-programming fast path, and the automatic choice of NLP branch and bound for convex models, together with
+  63 `DISCOPT_*` flags. Among them are every `DISCOPT_*_CRATE` switch, so `DISCOPT_CONVEX_CRATE=0`,
+  `DISCOPT_SPATIAL_CRATE=0` and the like no longer bring an earlier route back, `DISCOPT_NATIVE_SPATIAL_KERNEL` and
+  `DISCOPT_LP_SPATIAL_FALLBACK`. The Python fallbacks the Rust solver still leans on stay: its rule for a model it
+  leaves open, the convexity check, the convex MINLP route of #1059 and its fallback, the convex NLP fast path and
+  the tangent-plane solve. Over all 1,610 MINLPLib models at 30 s, 922 are certified against 921 before, every
+  certified value matches `minlplib.solu`, and every certified point verifies. **What is lost** is on routes you
+  name, and on one class of model. `solver="bb"` and `lp_spatial=True` ran the native kernel and now run the search
+  in Python: `min 1e6*(t + z)` with `z/t >= 0.5` and `t >= 1e-7` was `optimal` and certified at 0.15 under
+  `solver="bb"`, and now ends `feasible`, uncertified, with bound 0.135, because the point found sits next to the pole
+  and is rightly refused; a row over a log past its domain ends `feasible` after 9 nodes on both routes. The default
+  route still certifies the pole model. A sum of `|.|` over an array, as in a lasso, is no longer certified on the
+  default route. The keys `linear_shift_repair`, `nlp_diving` and `mpec` of `heuristics={...}` lost their only reader
+  here and now raise (see "Retired heuristic keys raise" above). The PR also records a fault it did not
+  change: a MILP with a nearly inconsistent integer row can be certified `infeasible` by the default route although
+  `verify_point` accepts a point of it.
 
 ### Fixed
 
-- **A proof is not lost when the point is moved onto its rows (#2999).** Next to a row without a slope on its boundary, such as
-  `x**2 <= 0` or `complementarity(x**2, y)`, a point can use the tolerance of the row for more than the gap. The search closed on
-  the value of that point, `solve()` then moved the point onto the row, and the certificate was withdrawn. The search now goes on
-  from the moved point for at most 100 nodes and twice those it took. On 300 such models at the default gap, 11 of the 12 that
-  need it are proved and all others are unchanged; no model of the test corpus needs it.
-- **`solver="direct"` and `solver="surrogate"` on a `dm.external` block without `hess` print no errors (#3000).** The local solve
-  that refines their point asked for second derivatives and failed, up to 33 `ERROR` lines. It approximates them now, so the
-  point is refined as well. The warning about the missing bound says that a sampling search has none, and `algorithm_route`
-  names the search.
-- **The refusal of an opaque function with integers comes first and fits the function (#3001).** A model with a `dm.external`
-  block and integer variables printed the failures of five heuristics and then advice for `dm.custom`. It is now refused with
-  nothing printed before, and the message names the block and the solvers that take it; `dm.implicit` has its own advice. A
-  continuous model with a block without `hess` is refused as quietly. Where such a function leaves a model without a bound, the
-  warning names it and no longer suggests an epigraph form.
-- **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
-  1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
-  row's constant, on the side that loosens the row.
+- **Convex models solve in the browser page again.** With the Rust solver in the browser wheel, a default solve of a
+  convex QP or NLP panicked ("tried to drop a ref to Id(0)") or stopped Pyodide. Rust's `libc::rusage` is 64 bytes
+  shorter than emscripten's, so each reading of POUNCE's CPU clock zeroed part of the caller's stack. The extension now
+  has its own `getrusage` on that platform; other platforms are unchanged. The page's test also checks for it.
 - **The convex route of the Rust solver reports the optimum of its integers, not a point of its MILP.** A point of the
   outer-approximation master that kept every term to the tolerance could end the search as it was: within the gap, so
   the certificate held, but where the tangents meet. `min sum (x_i - i)^2 + sum z_i` with `x_i <= 5 z_i` and
@@ -461,8 +578,6 @@ The release procedure that produces these entries is documented in
 - **Several quotients over one divisor**, as in `x0/u` and `1/u`, ran to the limit without a proof where the divisor can
   change sign. They share one column for `1/u` now, and the search splits the range of `u` at the pole. Of 230 random models of this kind 229 are proved, 185 before. `DISCOPT_SHARED_POLES=0`
   opts out. The Rust searches also took the open side of a variable for the number 1e20 when they chose where to split.
-- **The convex kernel keeps the bound of a node** where a row over a variable without a bound left its slack open and
-  rounding took the bound away: it proves 64 of 120 random models with an epigraph variable, 33 before.
 - **Memory of dense linear programs.** With 1,200 rows and 2,500 columns POUNCE took more than 10 GB, and takes 1.2 to 1.4 GB
   now, with the same result. `import discopt` sets `POUNCE_FERAL_EARLY_ASSEMBLY=wide_parents` unless it is set.
 - **A proof of optimality is no longer withdrawn at the end of a solve because its point had to be moved a little.** The
@@ -671,8 +786,6 @@ The release procedure that produces these entries is documented in
 - **A solve whose best point closes the gap is reported `optimal` (#2896).** A point found before the
   tree and adopted after it was never compared with the final bound, so tricp could end `feasible`
   with objective and bound both 0.
-- **The clamped kernel run's screening LPs no longer use up the whole solve (#2896).** They now
-  share that run's part of the time limit.
 - **Loose big-M MILPs get right answers from the default Rust engine.** With M far larger than
   needed, a solve could report `optimal` at a wrong value, or return a point that breaks a
   constraint and beats the true optimum. Two changes: a row's own rounding error in `b + M` is
@@ -692,19 +805,10 @@ The release procedure that produces these entries is documented in
   handle now logs an INFO message unless the variable was set explicitly.
 - **Docs, docstrings and the root-presolve log line no longer name HiGHS as the default LP/MILP
   engine (#2900).**
-- **The native spatial kernel keeps the starting point the heuristics found when a rewrite
-  replaces the model (#2894).** The point was matched by model identity, so the factorable
-  reformulation and the multilinear split dropped it. `st_e32` now certifies in 34 to 45 s,
-  where it was still open at 60 s.
 - **Undercover's local NLP runs on models with redundant equality rows (#2894).** Ipopt's method
   refuses a problem with more equality rows than columns. A refused solve is repeated with each
   equality as a slab of half-width 5e-7, with room for 1,000 iterations. `pooling_foulds3stp`,
   `pooling_foulds4stp` and `pooling_foulds5stp` now certify in under 10 s. `DISCOPT_NLP_DOF_SLAB=0` turns it off.
-- **The convex kernel reuses its parent node's work (#2894).** It rebuilt every node's relaxation from
-  nothing, about 200 LPs a node on `p_ball_10b_5p_2d_h`. Children now start from the parent's binding
-  rows and basis. That model, `p_ball_15b_5p_2d_h`, `rsyn0830m04hfsg` and `rsyn0840m04hfsg` now certify
-  within 60 s, and most others the kernel solves take a half to a sixth of the time.
-  `DISCOPT_CONVEX_KERNEL_INHERIT=0` restores the old node loop.
 - **Node LPs no longer carry negligible coefficients (#2894).** A relaxation over a very narrow box
   could put coefficients as small as 1e-31 into the spatial kernel's node LPs, and the simplex broke
   down on them. They now move to the right-hand side, which cannot cut off a feasible point. Node LP
@@ -714,17 +818,10 @@ The release procedure that produces these entries is documented in
   tried last on a node LP had no limit, and could run for over 30 s without an answer. Below the root
   it now stops at a multiple of the work already spent, and the node is branched instead
   (`DISCOPT_KERNEL_LP_FALLBACK_BUDGET=0` restores the unlimited one).
-- **The native spatial kernel can hand its integer part to the MILP engine (#2894; off by default,
-  `DISCOPT_KERNEL_RELAX_MILP=1`).** A solve still open
-  after 3 s of tree search has its root relaxation solved as a MILP and refined where the solution
-  violates a nonlinear term. The bound is a floor for the tree, and a few small LPs turn the MILP's
-  point into a feasible one. It stays off because on 16 models at 60 s it gained no certificate and
-  took 1.13 times as long on those that close either way.
-- **The native spatial kernel finishes off points that are nearly solutions (#2894).** When a node's
+- **The Rust spatial search finishes off points that are nearly solutions (#2894).** When a node's
   LP point beats the best known point and almost satisfies the model, a short local solve now starts
-  from it, set up to stay close. `kall_diffcircles_6` certifies in 8 s; it was open at 30 s
-  with the optimum's value already proved. A point that already satisfies the model is taken as
-  it is. `DISCOPT_NATIVE_HOOK_NEAR=0` turns it off.
+  from it, set up to stay close. A point that already satisfies the model is taken as
+  it is. On by default; the option `near_points` turns it off (#2925).
 - **The primal simplex no longer pivots on a negligible entry while another column can enter
   (#2894).** One such pivot could ruin the basis, and the LP then ran for seconds without an answer.
   Of 35 hard node LPs from `crudeoil_lee2_07`, none now ends that way (before: 20), and
@@ -741,85 +838,74 @@ The release procedure that produces these entries is documented in
   4,096 terms is first tested for a degree above 2 with an exact modular check, and the
   entropy rule looks for its `log` before expanding. MINLPLib `johnall` spent its whole 30 s there;
   it now finds the optimal point and reports a bound.
-
-### Changed
-
-- **Convex mixed-integer models that stall in the single-tree search now finish with plain MILP
-  solves (#2895).** After 1,000 nodes, a tree that is closing its gap slowly is handed to the Rust
-  MILP engine's main search, alternated with the usual tangent cuts. On 28 facility-layout models at
-  60 s it proves 4 optimal instead of 2 and ends with a smaller gap on 19 (larger on 7). At
-  short limits the bound of a model that stays open can be looser.
-  `DISCOPT_LP_NLP_BB_PLAIN_FINISH=0` turns it off.
-- **Convex mixed-integer models with separable nonlinear terms are solved faster (#2895).** Each term
-  gets its own tangents before the search starts. On 280 MINLPLib models at 30 s with one thread,
-  209 are proved optimal instead of 189 and the ones solved before take 27% less time. The MILP
-  solves of this route now use `DISCOPT_MILP_THREADS` too (up to four threads by default).
-  `DISCOPT_OA_SEPARABLE_EPIGRAPH=0`, `DISCOPT_OA_ROOT_LP_ROUNDS=0` and
-  `DISCOPT_HIGHS_NODE_SEPA_BACKOFF=0` turn the parts off.
-- **The same models no longer need several searches (#2895).** The MILP engine adds the missing
-  tangents while its search runs, where it used to finish a search and start another. On
-  the 164 MINLPLib models this reaches, at 30 s with one thread, 115 and 117 are proved optimal in
-  two runs instead of 109 and 112, and the ones solved before take 25% less time. A model that
-  stays open can end with a looser bound, and `rsyn0840m03m` stays at the 30 s limit.
-  `DISCOPT_OA_IN_TREE_TERMS=0` turns it off.
-- **Large convex mixed-integer models with linear definitions are reduced before the solve (#2895).**
-  From 1,000 variables on, when at least 10% of them go, linear definitions are substituted out.
-  `watercontamination0202` goes from 106,711 variables to 1,021 and is proved optimal in about 10 s.
-  `DISCOPT_PRESOLVE_APPLY=0` turns it off. Other nonlinear models get the full presolve (#2892, below).
-- **Products of integer variables that appear several times share one column (#2895).** The linear
-  relaxation is tighter: `lop97icx` is proved optimal in 31 s, where it was open at 60 s.
-  `DISCOPT_INTEGER_PRODUCT_SHARED=0` turns it off.
-
-### Fixed
-
 - **Models that become linear by tabulating a function of one-hot variables are solved as MILPs
   (#2895).** The linear form was built and then dropped. `stockcycle` is solved in under a second.
 - **Large sparse convex models no longer spend minutes setting up their affine rows (#2895).** On
   `watercontamination0202` (107,000 variables) that step drops from 74 to 9 s.
-
-### Changed
-
-- **Nonlinear models are shrunk before they are solved (#2892).** Bound propagation, removal of redundant
-  and parallel rows, probing of the integer variables and substitution run in one loop until nothing
-  changes; the smaller model is solved and its point is mapped back and checked on yours. It applies when at
-  least 10% of the variables go, and not to LPs, MILPs or models that use whole arrays. A `gastrans582` model
-  goes from 2186 variables to about 706 in 0.3 s, and the feasible ones solve in 7 to 21 s where several
-  timed out. Over 183 models at 20 s, about 15% less time and 2 to 8 more certified. `algorithm_route` then starts
-  with `[presolve-apply N->M cols]`. `DISCOPT_PRESOLVE_APPLY=0` opts out.
-- **The native spatial kernel dives while it searches (#2892).** After branching it solves the
-  child on the narrower side of the split next, as long as the gap is wide, instead of always the
-  node with the lowest bound. It now finds points on models where it found none: `wastewater05m2`
-  is proved optimal in 12 s and `wastewater15m2` gets a point within 0.4% of the optimum in 30 s. Over 264
-  instances at 20 s, 182 are certified instead of 177. On about eleven that time out the bound is slightly
-  looser. `DISCOPT_KERNEL_PLUNGE=0` restores the old order.
-- **Convex rows that sum many one-variable terms are cut term by term (#2892).** Where a binary
-  switches each term on, or the term's variable is integer, the outer-approximation master gets a
-  column per term. `ibs2`, which had no point at 30 s, is proved optimal in 10 s.
-  `DISCOPT_OA_SEPARABLE_ROWS=0` turns it off. Models without such a switch use the #2895 columns.
-- **Variables without a bound get one when the model implies it (#2892).** In mixed-integer nonconvex
-  models, a factor of a nonlinear term with an infinite bound is closed when the rows imply a bound or
-  when growing past it can never help. `wager`, which had no point, gets one within 2% of the optimum
-  in 30 s and is sometimes solved. The declared bounds are restored after the solve. `DISCOPT_OPEN_FACTOR_BOUNDS=0` opts out.
-- **The LP-guided dive uses the Rust simplex also when `highspy` is installed (#2892).** On the 20
-  gastrans582 instances, 12 are solved in 30 s instead of 7. `DISCOPT_LP_DIVE_ENGINE=highs` restores HiGHS.
-- **A constraint like `x**2 - x <= 5` no longer keeps a model off the native spatial kernel (#2892).** A row over a
-  power and its own variable was mistaken for part of the power's relaxation. `DISCOPT_KERNEL_POWER_ROWS=0` restores
-  the old behaviour.
-- **A point or proof the solve already has is used at once (#2892).** The dive's point ends the first
-  heuristics phase, the spatial kernel searches only briefly for a start when it holds one, and a model handed to the
-  convex route skips the phase.
-
-### Fixed
-
 - **`tuning=` is kept when a solve hands a rewritten model to a nested solve (#2892).** The nested solve
   took the forwarded object for an absent one and went to the native kernel, which does not read it.
-- **An integer power above 2147483647 no longer reaches the native spatial kernel (#2892).** The
+- **An integer power above 2147483647 no longer reaches the Rust spatial search (#2892).** The
   kernel keeps the exponent in 32 bits: `x**1e19` in a constraint raised `OverflowError`, and
   `x**(2**32 + 2)` was read as `x**2`. Such a model is solved on the Python route.
 - **The spatial kernel no longer panics on a node box with a bound past 1e20 (#2892).** It read
   the "no bound" marker on the other side as a real bound and saw a crossed box (`ex8_4_6`).
-- **Convex models with very long expressions reach the convex MINLP route (#2892).** The check
-  that hands them over ran out of recursion depth, so the convex kernel kept them for the whole time limit.
+- **The convexity check no longer runs out of recursion depth on very long expressions (#2892).**
+- **A wrong bound in the Rust solver's spatial search is caught when a point lies below it (#2980, #1296).** The
+  Python trees withdraw their certificate when a feasible point comes in below a bound proved for a region that holds
+  it; the Rust spatial tree, the default for nonconvex models, had no such check. With the root bound raised by a test
+  hook to 1e-3 above the optimum, `dispatch` was certified `optimal` at 3155.6281 with a bound above its true optimum
+  3155.5582. Now a point is compared with its node's bound when it is accepted, the incumbent with the bound of each
+  closed node whose box holds it, and every incumbent with the reported bound at each exit. A contradiction ends the
+  solve `feasible`, with no bound, no certificate, `solver_stats["tree/bound_contradicted"]` and a warning. **Known
+  limit:** the check sees a wrong bound only when some point the search found lies below it. On `dispatch` with the
+  raised root, the best point found lies above the wrong bound, so that solve still certifies it. On the 74 in-repo
+  models the check fired 0 times, and nodes and objectives are unchanged.
+- **A warm solver daemon solves with the caller's `DISCOPT_*` settings (#2944).** The daemons of `discopt solve` and
+  of the GAMS link solved with the settings of the client that started them, so the second arm of a flag comparison
+  run through either measured nothing. The daemon's version now includes a digest of every `DISCOPT_*`, `POUNCE_*` and
+  `RAYON_NUM_THREADS` variable, apart from the daemons' own `DISCOPT_SOLVE_*` and `DISCOPT_GAMS_*`; a client with other
+  settings gets a new daemon, and a daemon refuses a request from such a client instead of serving it. **A stuck GAMS
+  daemon no longer holds up its job, and every job queued behind it, for ever:** it is stopped at `reslim` plus
+  120 s, and the client then solves in its own process. A client queued behind a daemon that exits now also solves in
+  its own process, without the warm start.
+- **A POUNCE node wave no longer starts after the solve's deadline (#2962, #2956).** The Python branch and bound read
+  the time left before preparing a batch of nodes and passed that allowance on, so the wave's deadline moved later by
+  however long the preparation took, and a wave could start after `time_limit` had passed with seconds still to run.
+  The wave's deadline is now capped at the solve's, and so are the serial fallback's and the convex polish re-solve's.
+  A node the fallback skips keeps its start point and stays open; it is never counted infeasible. When time does not
+  run out nothing changes: nodes, objective and status are identical on five models.
+- **`round_and_fix` does not solve the same projection twice (#2961, #2958).** When a round's random perturbation
+  missed every integer, it posed the start and fixing of an earlier round and solved the NLP again: in the issue's
+  example, 4 of 5 projections repeated round 0's infeasible solve. A projection that gave no verified point is now
+  remembered for the call. `stats["posed"]` counts the solves that ran and `stats["memo_skipped"]` the others. On the
+  44 in-repo models tried, the status and point returned are bit-identical, and on 6 of them fewer NLPs are solved
+  (`nvs05` 5 to 1). A solve with a time cap, a solve that raised and a user-supplied NLP backend are never
+  remembered, so inside `Model.solve` nothing changes. `DISCOPT_HEUR_FIXING_SCREEN=0` restores the old behaviour.
+- **`round_and_fix` keeps a verified point at which the NLP stopped on its iteration limit (#2967, #2957).** It
+  accepted only an optimal or time-limited NLP, so a point left at `ITERATION_LIMIT` was thrown away even when it met
+  the fixing, the bounds and every row, and the helper returned `None` when its repair failed too. Such a point is now
+  kept in reserve once `verify_point` and the pump's own row check pass on it, and it is returned only where the call
+  would otherwise return `None` (`stats["reserve"]`). On the issue's model it returns a point of objective 0.1600166
+  where it returned `None`. Over the 74 in-repo models, `Model.solve` used the reserve 0 times.
+- **A correct bound is no longer withdrawn because a point could not be moved onto its rows (#2965, #2959).** When a
+  point found during the solve lies below the proved bound, the solver moves it onto its rows to decide which of the
+  two is wrong. The move takes first-order steps, and where a row's derivative vanishes (`x == 1e-4`, `x*x <= d*d`,
+  minimize `d`, at `d = 0`) it stalled, the question stayed open, and the correct bound 1e-4 was withdrawn. The move
+  now also steps along negative curvature of the rows, and keeps a result only on its usual test. The rules for keeping
+  a bound are unchanged; against a false bound of 0.5 the same point now refutes it. The default route did not show the
+  fault on this model, because presolve removes `x` first; over the 74 in-repo models the check is reached 0 times.
+- **`deterministic=True` gives the same answer on a slow machine for convex models with integers (#2976, #2610).** Two
+  dives of the Rust MILP engine still ended after a share of the time, so `clay0303hfsg` on a clock slowed 10,000 and
+  30,000 times gave a different objective and bound in the last digits, with the same 307 nodes. Under the option they
+  now end on their own counts: `nvs13`, `tspn08`, `clay0303hfsg` and `tspn10` read the clock in the same order and give
+  the same bits at 1x and 1,000,000x. Without the option nothing changes.
+
+### Known issues
+
+- **Three MINLPLib models are slower in `discopt-solver` than on 27 December (#3006).** `oil2` takes 56 s where it took 2 s,
+  and `routingdelay_bigm` (10 s before) and `blend531` (38 s before) do not end in 60 s. No answer is wrong. Taking implied
+  variables and constraints out first is what holds them back in this release: with `shrink=0` they are proved in 8 s, 7 s and
+  19 s. Over the whole library the release proves 912 models in 30 s where 876 were proved before.
 
 ## [0.18.0] - 2026-12-24
 
@@ -10709,7 +10795,8 @@ git log v0.2.0..v0.2.1
 
 Going forward, every release will have a section above with curated entries.
 
-[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/jkitchin/discopt/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/jkitchin/discopt/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/jkitchin/discopt/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/jkitchin/discopt/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/jkitchin/discopt/compare/v0.15.0...v0.16.0

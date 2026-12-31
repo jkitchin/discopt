@@ -55,16 +55,20 @@ def _overdetermined(rhs: float):
     return _BoundOverrideEvaluator(ev, lb, ub), bounds
 
 
-def test_the_full_row_set_is_refused_for_degrees_of_freedom(monkeypatch):
-    # Guards the premise: without the retries (#1917, and #2894's slab) this NLP never
-    # starts.
+def test_the_full_row_set_is_refused_or_solved_by_pounce_itself(monkeypatch):
+    # Without the retries (#1917, and #2894's slab) the answer is POUNCE's own. Up to 0.25.0
+    # this NLP never starts; with jkitchin/pounce#1497 it is solved, and then to the optimum.
     monkeypatch.setenv("DISCOPT_NLP_DOF_SLAB", "0")
     import discopt.solvers.nlp_pounce as nlp_pounce
 
     monkeypatch.setattr(nlp_pounce, "_constant_row_retry", lambda *a, **k: None, raising=False)
     ev, bounds = _overdetermined(1.0)
     r = solve_nlp(ev, np.array([1.0, 1.0]), constraint_bounds=bounds)
-    assert r.raw_status == _NOT_ENOUGH_DEGREES_OF_FREEDOM
+    if r.raw_status == _NOT_ENOUGH_DEGREES_OF_FREEDOM:
+        return
+    assert r.status == SolveStatus.OPTIMAL
+    assert r.x == pytest.approx([1.0, 2.0], abs=1e-6)
+    assert r.objective == pytest.approx(1.0, abs=1e-6)
 
 
 def test_satisfied_constant_rows_are_dropped_and_the_nlp_solves():

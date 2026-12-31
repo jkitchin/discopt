@@ -15,7 +15,9 @@ use oximo_discopt::{Discopt, DiscoptOptions, DiscoptPersistent};
 use oximo_highs::{Highs, HighsOptions};
 #[cfg(feature = "others")]
 use oximo_scip::{Scip, ScipOptions};
-use oximo_solver::{Solver, SolverError, SolverResult, TerminationStatus as T, UniversalOptionsExt};
+use oximo_solver::{
+    Solver, SolverError, SolverResult, TerminationStatus as T, UniversalOptionsExt,
+};
 use spec::{Head, Spec, E};
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -66,17 +68,31 @@ struct Duals {
 impl Duals {
     /// `places` are the constraints that each row became, two for a nonlinear one with two sides.
     fn of(r: &SolverResult, spec: &Spec, places: &[std::ops::Range<usize>]) -> Option<Self> {
-        r.dual_status.eq(&oximo_solver::DualStatus::FeasiblePoint).then(|| {
-            let one = |k| r.dual.get(oximo_core::ConstraintId(k as u32)).unwrap_or(f64::NAN);
-            let row = |k: usize| places[k].clone().map(one).sum();
-            let own = |k| r.reduced_costs.get(oximo_core::VarId(k as u32)).unwrap_or(f64::NAN);
-            let cone = |k| r.soc_dual.get(oximo_core::SocConstraintId(k as u32)).map(<[f64]>::to_vec);
-            Duals {
-                rows: (0..spec.rows.len()).map(row).collect(),
-                reduced: (0..spec.vars.len()).map(own).collect(),
-                cones: (0..spec.cones.len()).map(cone).collect(),
-            }
-        })
+        r.dual_status
+            .eq(&oximo_solver::DualStatus::FeasiblePoint)
+            .then(|| {
+                let one = |k| {
+                    r.dual
+                        .get(oximo_core::ConstraintId(k as u32))
+                        .unwrap_or(f64::NAN)
+                };
+                let row = |k: usize| places[k].clone().map(one).sum();
+                let own = |k| {
+                    r.reduced_costs
+                        .get(oximo_core::VarId(k as u32))
+                        .unwrap_or(f64::NAN)
+                };
+                let cone = |k| {
+                    r.soc_dual
+                        .get(oximo_core::SocConstraintId(k as u32))
+                        .map(<[f64]>::to_vec)
+                };
+                Duals {
+                    rows: (0..spec.rows.len()).map(row).collect(),
+                    reduced: (0..spec.vars.len()).map(own).collect(),
+                    cones: (0..spec.cones.len()).map(cone).collect(),
+                }
+            })
     }
 }
 
@@ -84,7 +100,11 @@ impl Claim {
     fn of(r: &SolverResult, seconds: f64) -> Self {
         let vector = |s: &oximo_solver::SolutionPoint| {
             let n = s.primal.len();
-            let at = |k| s.primal.get(oximo_core::VarId(k as u32)).unwrap_or(f64::NAN);
+            let at = |k| {
+                s.primal
+                    .get(oximo_core::VarId(k as u32))
+                    .unwrap_or(f64::NAN)
+            };
             (0..n).map(at).collect::<Vec<f64>>()
         };
         let points: Vec<Vec<f64>> = r.solutions.iter().map(vector).collect();
@@ -125,7 +145,10 @@ fn build_with_places(spec: &Spec) -> (Model, Vec<std::ops::Range<usize>>) {
 }
 
 fn discopt_options(seed: u64, time: Duration) -> DiscoptOptions {
-    let plain = DiscoptOptions::default().time_limit(time).threads(1).duals(false);
+    let plain = DiscoptOptions::default()
+        .time_limit(time)
+        .threads(1)
+        .duals(false);
     match seed % 4 {
         0 => plain,
         1 => plain.rel_gap(1e-6),
@@ -182,7 +205,10 @@ fn others(spec: &Spec, time: Duration) -> Vec<(&'static str, Claim)> {
     }
     if spec.is_linear() && spec.sets.is_empty() && spec.switches.is_empty() {
         let m = build(spec);
-        let opts = HighsOptions::default().time_limit(time).threads(1).mip_gap(1e-7);
+        let opts = HighsOptions::default()
+            .time_limit(time)
+            .threads(1)
+            .mip_gap(1e-7);
         if Highs::default().validate_model(&m, &opts).is_supported() {
             if let Ok(c) = guarded(|| Highs::default().solve(&m, &opts)) {
                 out.push(("highs", c));
@@ -240,7 +266,11 @@ fn evidence(spec: &Spec, seen: &[Vec<f64>], seed: u64) -> Vec<Vec<f64>> {
                 let k = dice.below(y.len() as u64) as usize;
                 let v = &spec.vars[k];
                 y[k] += step * (2.0 * dice.unit() - 1.0) * (1.0 + y[k].abs());
-                y[k] = if v.kind.is_whole() { y[k].round() } else { y[k].clamp(v.lo, v.hi) };
+                y[k] = if v.kind.is_whole() {
+                    y[k].round()
+                } else {
+                    y[k].clamp(v.lo, v.hi)
+                };
             }
             if value(&y) < best && spec.violation(&y, true) <= STRICT {
                 best = value(&y);
@@ -282,7 +312,11 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
                     && (0..60).any(|_| {
                         let by = 0.5 * (inside + outside);
                         let v = after(k, by);
-                        *(if v == f64::INFINITY { &mut outside } else { &mut inside }) = by;
+                        *(if v == f64::INFINITY {
+                            &mut outside
+                        } else {
+                            &mut inside
+                        }) = by;
                         v <= POINT
                     })
             };
@@ -331,12 +365,21 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
     if let Some(x) = proof.first() {
         if matches!(c.status, T::Infeasible | T::InfeasibleOrUnbounded) {
             let worst = spec.violation(x, true);
-            hard("false infeasible", format!("{x:?} is feasible, off by {worst:e}"));
+            hard(
+                "false infeasible",
+                format!("{x:?} is feasible, off by {worst:e}"),
+            );
         }
-        let best = proof.iter().map(|x| sign * spec.objective.at(x)).fold(f64::INFINITY, f64::min);
+        let best = proof
+            .iter()
+            .map(|x| sign * spec.objective.at(x))
+            .fold(f64::INFINITY, f64::min);
         if let Some(b) = c.bound {
             if sign * b > best + 1e-7 * best.abs().max(1.0) {
-                hard("false bound", format!("{b}, but a point has {}", sign * best));
+                hard(
+                    "false bound",
+                    format!("{b}, but a point has {}", sign * best),
+                );
             }
         }
     }
@@ -354,17 +397,32 @@ fn compare(
     let sign = if spec.maximize { -1.0 } else { 1.0 };
     let mut soft = |kind: &str, text: String| out.push((Weight::Soft, kind.into(), text));
     let ends = |s: &T| matches!(s, T::Infeasible | T::Unbounded | T::InfeasibleOrUnbounded);
-    let good = |c: &Claim| c.point.as_ref().is_some_and(|x| spec.violation(x, false) <= POINT);
-    let known = proof.iter().map(|x| sign * spec.objective.at(x)).fold(f64::INFINITY, f64::min);
+    let good = |c: &Claim| {
+        c.point
+            .as_ref()
+            .is_some_and(|x| spec.violation(x, false) <= POINT)
+    };
+    let known = proof
+        .iter()
+        .map(|x| sign * spec.objective.at(x))
+        .fold(f64::INFINITY, f64::min);
     match (&c.status, &other.status) {
         (T::Optimal, T::Optimal) => {
-            let (Some(v), Some(w)) = (c.objective, other.objective) else { return };
+            let (Some(v), Some(w)) = (c.objective, other.objective) else {
+                return;
+            };
             let off = sign * (v - w);
             let room = 2e-4 * v.abs().max(w.abs()).max(1.0);
             if off > room && good(other) {
-                soft("worse than another solver", format!("{v}, {name} {w} at {:?}", other.point));
+                soft(
+                    "worse than another solver",
+                    format!("{v}, {name} {w} at {:?}", other.point),
+                );
             } else if off < -room && known >= sign * w - room {
-                soft("better than another solver", format!("{v} at {:?}, {name} {w}", c.point));
+                soft(
+                    "better than another solver",
+                    format!("{v} at {:?}, {name} {w}", c.point),
+                );
             }
         }
         (a, b) if a != b && (ends(a) || *a == T::Optimal) && (ends(b) || *b == T::Optimal) => {
@@ -376,7 +434,10 @@ fn compare(
             };
             let vague = (*a == either && ends(b)) || (*b == either && ends(a));
             if !refuted && !vague {
-                soft("another status", format!("{a:?}, {name} {b:?} {:?}", other.objective));
+                soft(
+                    "another status",
+                    format!("{a:?}, {name} {b:?} {:?}", other.objective),
+                );
             }
         }
         (T::TimeLimit | T::Feasible | T::Other(_), b) if ends(b) || *b == T::Optimal => {
@@ -424,11 +485,16 @@ fn audit_duals(spec: &Spec, x: &[f64], d: &Duals, out: &mut Vec<Finding>) -> boo
         (y > OFF * size && !low) || (y < -OFF * size && !high)
     };
     let of_objective: Option<Vec<f64>> = (0..x.len()).map(|k| slope(&spec.objective, k)).collect();
-    let Some(aim) = of_objective else { return false };
+    let Some(aim) = of_objective else {
+        return false;
+    };
     let size = aim.iter().fold(1.0f64, |m, v| m.max(v.abs()));
     for (k, (r, &y)) in spec.rows.iter().zip(&d.rows).enumerate() {
         let v = r.body.at(x);
-        let Some(steep) = (0..x.len()).map(|j| slope(&r.body, j)).collect::<Option<Vec<_>>>() else {
+        let Some(steep) = (0..x.len())
+            .map(|j| slope(&r.body, j))
+            .collect::<Option<Vec<_>>>()
+        else {
             return false;
         };
         let steep = steep.iter().fold(0.0f64, |m, v| m.max(v.abs())).max(1e-3);
@@ -443,7 +509,12 @@ fn audit_duals(spec: &Spec, x: &[f64], d: &Duals, out: &mut Vec<Finding>) -> boo
             Head::One(t) => vec![t],
             Head::Two(u, v) => vec![u, v],
         };
-        parts.extend(heads.into_iter().chain(terms).zip(z.iter().map(|z| sign * z)));
+        parts.extend(
+            heads
+                .into_iter()
+                .chain(terms)
+                .zip(z.iter().map(|z| sign * z)),
+        );
     }
     for (k, v) in spec.vars.iter().enumerate() {
         let own = d.reduced[k];
@@ -461,7 +532,11 @@ fn audit_duals(spec: &Spec, x: &[f64], d: &Duals, out: &mut Vec<Finding>) -> boo
         }
     }
     if !found.is_empty() {
-        out.push((Weight::Soft, "multipliers".into(), format!("{} at {x:?}: {d:?}", found.join("; "))));
+        out.push((
+            Weight::Soft,
+            "multipliers".into(),
+            format!("{} at {x:?}: {d:?}", found.join("; ")),
+        ));
     }
     true
 }
@@ -475,7 +550,12 @@ fn gaps(seed: u64) -> (f64, f64) {
 }
 
 /// Everything there is to find out about one model, and discopt's claim.
-fn examine(spec: &Spec, seed: u64, time: Duration, ask: Duration) -> (Vec<Finding>, Option<Claim>, usize) {
+fn examine(
+    spec: &Spec,
+    seed: u64,
+    time: Duration,
+    ask: Duration,
+) -> (Vec<Finding>, Option<Claim>, usize) {
     let mut out = Vec::new();
     let (m, places) = build_with_places(spec);
     let mut opts = discopt_options(seed, time);
@@ -499,14 +579,26 @@ fn examine(spec: &Spec, seed: u64, time: Duration, ask: Duration) -> (Vec<Findin
         // A function of a constant outside its domain.
         Err(why) if why.contains("is not finite") => return (out, None, 0),
         Err(why) => {
-            out.push((weight_of(&why), why.split(':').next().unwrap_or("").into(), why.clone()));
+            out.push((
+                weight_of(&why),
+                why.split(':').next().unwrap_or("").into(),
+                why.clone(),
+            ));
             return (out, None, 0);
         }
     };
     if claim.seconds > time.as_secs_f64() + 3.0 {
-        out.push((Weight::Hard, "over time".into(), format!("{:.1} s", claim.seconds)));
+        out.push((
+            Weight::Hard,
+            "over time".into(),
+            format!("{:.1} s", claim.seconds),
+        ));
     }
-    let others = if ask.is_zero() { Vec::new() } else { others(spec, ask) };
+    let others = if ask.is_zero() {
+        Vec::new()
+    } else {
+        others(spec, ask)
+    };
     let mut seen = claim.points.clone();
     seen.extend(others.iter().flat_map(|o| o.1.points.clone()));
     let proof = evidence(spec, &seen, seed);
@@ -525,7 +617,11 @@ fn examine(spec: &Spec, seed: u64, time: Duration, ask: Duration) -> (Vec<Findin
 }
 
 /// Solve a chain of edits of one model on a resident solver: each must end as a new solve does.
-fn examine_edits(spec: &Spec, seed: u64, time: Duration) -> (Vec<Finding>, Option<Claim>, usize, Vec<Spec>) {
+fn examine_edits(
+    spec: &Spec,
+    seed: u64,
+    time: Duration,
+) -> (Vec<Finding>, Option<Claim>, usize, Vec<Spec>) {
     let mut out = Vec::new();
     let mut dice = Dice::new(seed ^ 0xed17);
     let m = Model::untyped("edits");
@@ -546,7 +642,11 @@ fn examine_edits(spec: &Spec, seed: u64, time: Duration) -> (Vec<Finding>, Optio
         if round > 0 {
             now = generate::edited(&now, &mut dice);
             chain.push(now.clone());
-            for ((p, new), old) in params.iter().zip(now.numbers()).zip(chain[round - 1].numbers()) {
+            for ((p, new), old) in params
+                .iter()
+                .zip(now.numbers())
+                .zip(chain[round - 1].numbers())
+            {
                 if new != old {
                     p.set_param_value(new).expect("a finite number");
                 }
@@ -559,7 +659,11 @@ fn examine_edits(spec: &Spec, seed: u64, time: Duration) -> (Vec<Finding>, Optio
         let warm = match warm {
             Ok(c) => c,
             Err(why) => {
-                out.push((weight_of(&why), "resident error".into(), format!("round {round}: {why}")));
+                out.push((
+                    weight_of(&why),
+                    "resident error".into(),
+                    format!("round {round}: {why}"),
+                ));
                 break;
             }
         };
@@ -568,7 +672,11 @@ fn examine_edits(spec: &Spec, seed: u64, time: Duration) -> (Vec<Finding>, Optio
             Ok(c) => c,
             Err(why) => {
                 // The kept model has an answer for the same numbers.
-                out.push((weight_of(&why), "new solve error".into(), format!("round {round}: {why}")));
+                out.push((
+                    weight_of(&why),
+                    "new solve error".into(),
+                    format!("round {round}: {why}"),
+                ));
                 break;
             }
         };
@@ -582,7 +690,13 @@ fn examine_edits(spec: &Spec, seed: u64, time: Duration) -> (Vec<Finding>, Optio
         audit(&now, &warm, gaps(0), &proof, &mut found);
         compare(&now, &warm, "a new solve", &cold, &proof, &mut found);
         count += 1;
-        let place = |(w, kind, text): Finding| (w, format!("resident {kind}"), format!("round {round}: {text}"));
+        let place = |(w, kind, text): Finding| {
+            (
+                w,
+                format!("resident {kind}"),
+                format!("round {round}: {text}"),
+            )
+        };
         let stop = !found.is_empty();
         out.extend(found.into_iter().map(place));
         last = Some(warm);
@@ -609,7 +723,11 @@ fn shrink(spec: &Spec, seed: u64, time: Duration, kind: &str, ask: Duration) -> 
             if off.is_nan() || off > STRICT {
                 t.planted = None;
             }
-            if examine(&t, seed, time.min(Duration::from_secs(5)), ask).0.iter().any(|f| f.1 == kind) {
+            if examine(&t, seed, time.min(Duration::from_secs(5)), ask)
+                .0
+                .iter()
+                .any(|f| f.1 == kind)
+            {
                 best = t;
                 continue 'again;
             }
@@ -642,7 +760,12 @@ fn show(spec: &Spec) -> String {
         out += &format!("    sos{} {:?}\n", s.0, s.1);
     }
     for (b, when, r) in &spec.switches {
-        out += &format!("    x{b} = {when:?} -> {:?} <= {} <= {:?}\n", r.lo, e(&r.body), r.hi);
+        out += &format!(
+            "    x{b} = {when:?} -> {:?} <= {} <= {:?}\n",
+            r.lo,
+            e(&r.body),
+            r.hi
+        );
     }
     if let Some(p) = &spec.planted {
         out += &format!("    planted {p:?}\n");
@@ -759,7 +882,11 @@ fn main() {
             let opts = discopt_options(seed, args.time).verbose(true);
             let _ = guarded(|| Discopt::new().solve(&build(&spec), &opts));
             println!("{claim:?}");
-            for (name, c) in if edits { Vec::new() } else { others(&spec, args.time) } {
+            for (name, c) in if edits {
+                Vec::new()
+            } else {
+                others(&spec, args.time)
+            } {
                 println!("{name}: {c:?}");
             }
         }
@@ -779,7 +906,10 @@ fn main() {
                 let ask = if soft { args.others } else { Duration::ZERO };
                 let small = shrink(&spec, seed, args.time, first, ask);
                 let again = examine(&small, seed, args.time, ask).0;
-                let why = again.iter().find(|f| f.1 == *first).map_or("gone", |f| &f.2);
+                let why = again
+                    .iter()
+                    .find(|f| f.1 == *first)
+                    .map_or("gone", |f| &f.2);
                 text += &format!("  as small as it gets ({first}: {why})\n{}", show(&small));
             }
             println!("{text}");
@@ -792,7 +922,12 @@ fn main() {
             *t.kinds.entry((f.0, f.1)).or_default() += 1;
         }
         if let Some(c) = claim {
-            let decided = [T::Optimal, T::Infeasible, T::Unbounded, T::InfeasibleOrUnbounded];
+            let decided = [
+                T::Optimal,
+                T::Infeasible,
+                T::Unbounded,
+                T::InfeasibleOrUnbounded,
+            ];
             t.decided += usize::from(decided.contains(&c.status));
             *t.statuses.entry(format!("{:?}", c.status)).or_default() += 1;
             t.seconds += c.seconds;
@@ -828,5 +963,9 @@ fn main() {
         comparisons += t.comparisons;
     }
     println!("{comparisons} comparisons, {hard} hard findings");
-    std::process::exit(if comparisons == 0 { 2 } else { i32::from(hard > 0) });
+    std::process::exit(if comparisons == 0 {
+        2
+    } else {
+        i32::from(hard > 0)
+    });
 }
