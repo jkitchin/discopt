@@ -21,6 +21,7 @@ use crate::bnb::feas_jump::feasibility_jump_rows;
 use crate::bnb::lp_dive::LpDive;
 use crate::bnb::neighborhoods;
 use crate::bnb::nonconvex_pump::nonconvex_pump;
+use crate::bnb::obj_floor::box_floor;
 use crate::bnb::point_check::{
     declared_bounds, operands, CheckedPoint, Completion, PointCheck, Region,
 };
@@ -37,7 +38,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{relaxation_milp, slp};
+use crate::bnb::{poly_cuts, relaxation_milp, sides, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -119,6 +120,10 @@ const HUNT_SHARE: f64 = 0.15;
 /// before the search is worth more: with this share a pooling model ended at 5,430 where the
 /// later looks alone gave 4,242 (#2981).
 const FIRST_SHARE: f64 = 0.1;
+/// And of [`LocalSearch::by_sides`], before that. The second is for its first point: on the
+/// largest pooling models that is one linear program of 2 s, with half of 30 s left.
+const SIDES_SHARE: f64 = 0.2;
+const SIDES_FIRST: f64 = 0.4;
 /// How long it goes on during the search, against the time since the last look for a point. Of
 /// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
 /// were up to 0.4% looser than without any of it, and up to 0.2% with this.
@@ -610,6 +615,10 @@ pub struct SolveOptions {
     /// Rows of the model stand for a condition where an integer switches them on, and points
     /// are judged by the condition ([`PointCheck::switched`]).
     pub switched: bool,
+    /// A point counts where the steps onto its rows bring it although they still gain
+    /// ([`PointCheck::on_the_way`]). For a search after one that ended on a point whose value
+    /// the move takes away (#2999).
+    pub on_the_way: bool,
     /// Columns that others determine. The spatial search judges its points with these at the
     /// values that this gives them. For [`Self::start`] and [`Self::finder`] too.
     pub completion: Option<Completion>,
@@ -755,6 +764,7 @@ impl Default for SolveOptions {
             trial: false,
             deterministic: false,
             switched: false,
+            on_the_way: false,
             completion: None,
             others_follow: false,
             extra: Extra::default(),
@@ -1273,11 +1283,17 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
 
     /// Before the search: from the caller's `start`, if the model did not accept it as
     /// it is, and from the middle of the box. Returns the better internal value.
-    pub(super) fn open(&mut self, start: Option<&[f64]>, points: &mut Points) -> Option<f64> {
+    /// `spec` is the lifted model, for the first points that come from linear programs.
+    pub(super) fn open(
+        &mut self,
+        start: Option<&[f64]>,
+        spec: Option<&SpatialKernelSpec>,
+        points: &mut Points,
+    ) -> Option<f64> {
         let quick = self.quick_point(start, points);
         self.room = !self.pairs.is_empty();
         let given = start.and_then(|s| self.complete_start(s, points));
-        let first = self.first_point(points);
+        let first = self.first_point(spec, points);
         self.room = false;
         [quick, given, first].into_iter().flatten().reduce(f64::min)
     }
@@ -1290,7 +1306,9 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         incumbent: Option<f64>,
         points: &mut Points,
     ) -> Option<(f64, Vec<f64>)> {
-        let found = self.improve_near(x, self.near_points, incumbent, points);
+        let found = self
+            .beside_best(x, points)
+            .or_else(|| self.improve_near(x, self.near_points, incumbent, points));
         if found.is_some() {
             return found;
         }
@@ -1314,6 +1332,29 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         self.hunt(points)?;
         let best = points.best.as_ref()?;
         Some((points.value()?, best.x.clone()))
+    }
+
+    /// The best point with the variables that have both bounds as in `x`, a point of a node's
+    /// relaxation, if that is better, and what a local solve makes of it.
+    ///
+    /// Of a variable without one of its bounds `x` may say nothing: `x e^x` is a column of the
+    /// relaxation that no row ties to `x`, so there `x` is any number. A local solve from
+    /// `x = -3e7` ended at once, and the optimum of `x e^x + cos y` was found after 23 nodes.
+    fn beside_best(&mut self, x: &[f64], points: &mut Points) -> Option<(f64, Vec<f64>)> {
+        let before = points.value()?;
+        let mut mixed = points.best.as_ref()?.x.clone();
+        let closed = |j: usize| self.lo[j].is_finite() && self.hi[j].is_finite();
+        let (closed, open): (Vec<usize>, Vec<usize>) = (0..mixed.len()).partition(|&j| closed(j));
+        if open.is_empty() || closed.iter().all(|&j| mixed[j] == x[j]) {
+            return None;
+        }
+        closed.into_iter().for_each(|j| mixed[j] = x[j]);
+        let value = points.offer(&mixed)?;
+        if value >= before - 1e-12 {
+            return None;
+        }
+        let better = self.improve_near(&mixed, self.near_points, Some(value), points);
+        better.or_else(|| Some((points.value()?, points.best.as_ref()?.x.clone())))
     }
 
     /// The time since this began: under [`crate::clock::determine`], the time its work would
@@ -1650,6 +1691,23 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             });
         }
         best
+    }
+
+    /// Before the search: no local solve has a point yet, so look for one by linear programs,
+    /// where the products of the model have two sides ([`sides::search`]).
+    fn by_sides(&mut self, spec: &SpatialKernelSpec, points: &mut Points) -> Option<f64> {
+        let mark = self.mark();
+        let left = (self.whole()).map(|whole| whole.saturating_sub(self.elapsed_at(mark.0)));
+        let share = |s: f64| left.map_or(HUNT_MAX, |left| HUNT_MAX.min(left.mul_f64(s)));
+        let time = share(SIDES_SHARE);
+        let ends = [share(SIDES_FIRST), time].map(|t| stage_end(mark.0 + t));
+        let over = || crate::clock::past(ends[1]) || self.since(mark) >= time;
+        let n = self.lo.len();
+        let mut judge = |x: &[f64]| points.offer(&x[..n]);
+        let found = sides::search(spec, &lp_options(), ends, &over, &mut judge);
+        self.spent += self.since(mark);
+        self.improvements += usize::from(found.is_some());
+        found
     }
 
     /// Before the search: the first local solve was stopped without a point, so go on with it.
@@ -2151,7 +2209,11 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     }
 
     /// Before the search: solve with the integers free, then from that point.
-    fn first_point(&mut self, points: &mut Points) -> Option<f64> {
+    fn first_point(
+        &mut self,
+        spec: Option<&SpatialKernelSpec>,
+        points: &mut Points,
+    ) -> Option<f64> {
         let x0 = self.middle(0.0);
         if !self.integer.contains(&true) {
             let found = self.improve_near(&x0, false, None, points).map(|(v, _)| v);
@@ -2162,7 +2224,8 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 self.starts_within((&lo, &hi), end, self.few_starts(), points)
             });
             // These are short, and where one of them has a point the search can begin.
-            return found.or_else(|| self.first_turn(points));
+            return (found.or_else(|| self.by_sides(spec?, points)))
+                .or_else(|| self.first_turn(points));
         }
         let now = self.mark();
         let before = self.work();
@@ -2667,6 +2730,16 @@ pub fn work_time(work: u64) -> Duration {
     Duration::from_nanos(work.saturating_mul(1_000_000_000 / SECOND))
 }
 
+/// `DISCOPT_UNI_WIDTH_SHARE`: [`SpatialTreeConfig::uni_width_share`] of the search. Default ON; `0` opts
+/// out, for a comparison (performance-plan section 300).
+fn uni_width_share_enabled() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_UNI_WIDTH_SHARE") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_UNI_WIDTH_SHARE", &v),
+    })
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -2690,6 +2763,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         mip_cut_rounds_root: 40,
         int_fix_probe: true,
         spatial_score: true,
+        uni_width_share: uni_width_share_enabled(),
         spatial_pscost_weight: 0.9,
         spatial_midpull: 0.75,
         no_side: NO_SIDE,
@@ -2841,7 +2915,7 @@ pub fn first_point(
     if let Some(bounds) = bounds {
         let mut search = LocalSearch::new(model, local, bounds, deadline);
         search.limit = crate::clock::limit();
-        search.open(start, &mut points);
+        search.open(start, None, &mut points);
         if points.best.is_none() {
             search.hunt(&mut points);
         }
@@ -2898,7 +2972,9 @@ fn search_spatial(
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };
     let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
-    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
+    let mut check = (check.switched(opts.switched))
+        .on_the_way(opts.on_the_way)
+        .completed(opts.completion.clone());
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
         let detail = "the start has not one value per variable".into();
@@ -3002,13 +3078,23 @@ fn search_spatial(
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
         let _part = within("first points");
-        let found = s.open(start.filter(|_| !accepted), &mut points.borrow_mut());
+        let start = start.filter(|_| !accepted);
+        let found = s.open(start, Some(&build.spec), &mut points.borrow_mut());
         incumbent = found.map_or(incumbent, |v| Some(incumbent.map_or(v, |h| h.min(v))));
     }
     let part = within("root tightening");
+    let meet = |spec: &mut SpatialKernelSpec| {
+        let best = points.borrow().best.as_ref().map(|p| p.x.clone());
+        poly_cuts::add(spec, &best.unwrap_or_else(|| box_centre(&lo, &hi)));
+    };
+    meet(&mut build.spec);
     let limit = Instant::now() + tightening_time(deadline);
     let work = is_deterministic().then(tightening_work);
-    let tight = (root_tighten_enabled())
+    // No point of the box is worth more: the tree says so before its first LP.
+    let best_of_box = incumbent.is_some_and(|v| {
+        v <= box_floor(&build.spec.c, &build.spec.global_lo, &build.spec.global_hi)
+    });
+    let tight = (root_tighten_enabled() && !best_of_box)
         .then(|| tighten_root_within(&build.spec, incumbent, &lp, Some(limit), work))
         .flatten();
     if let Some((lo, hi, _)) = tight {
@@ -3017,6 +3103,7 @@ fn search_spatial(
             if (tight.sense_sign, tight.offset) == (sign, offset) {
                 attach_form_row_ranges(&mut tight.spec);
                 tight.spec.zeros = zeros.to_vec();
+                meet(&mut tight.spec);
                 build = tight;
             }
         }
@@ -3329,6 +3416,39 @@ mod tests {
             ..SolveOptions::default()
         };
         solve_spatial(m, &opts).unwrap()
+    }
+
+    /// The box alone bounds the objective, so a point of that value needs no node, no LP, and
+    /// no bound a little below it: any point under a constant objective, and one without
+    /// residual under a square. MINLPLib camcns had its point at 2 s and searched until 10 s.
+    #[test]
+    fn a_point_at_the_least_value_of_the_box_ends_the_search() {
+        let head = "g3 1 1 0\n 2 1 1 0 1\n 1 1\n 0 0\n 2 2 2\n 0 0 0 1\n 0 0 0 0 0\n 2 2\n 0 0\n \
+                    0 0 0 0 0\nC0\no2\nv0\nv1\n";
+        let tail = "r\n4 2\nb\n0 0 5\n0 0 5\nk1\n1\nJ0 2\n0 0\n1 0\nG0 2\n0 0\n1 0\n";
+        let square = "o5\no0\no2\nv0\nv1\nn-2\nn2\n";
+        for (sense, objective, value) in [
+            (0, "n3\n".to_string(), 3.0),
+            (1, "n3\n".to_string(), 3.0),
+            (0, square.to_string(), 0.0),
+            (1, format!("o16\n{square}"), 0.0),
+        ] {
+            let m = parse_nl(&format!("{head}O0 {sense}\n{objective}{tail}")).unwrap();
+            let opts = SolveOptions {
+                start: Some(vec![1.0, 2.0]),
+                ..SolveOptions::default()
+            };
+            let s = solve_spatial(&m, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert_eq!(
+                (s.nodes, s.objective, s.bound),
+                (0, Some(value), Some(value))
+            );
+            // Without the point the search has to find one, and ends with the same value.
+            let s = solve(&m);
+            assert_eq!(s.status, SolveStatus::Optimal, "{sense} {objective}");
+            assert!((s.objective.unwrap() - value).abs() <= 1e-6);
+        }
     }
 
     /// #2925: a point 5e-7 outside the row of `min c (x - 2), x >= 2` counts as 0. Where a gap of
@@ -4202,12 +4322,65 @@ mod tests {
             let mut search = LocalSearch::new(&m, &mut solver, bounds, None);
             search.limit = crate::clock::limit();
             search.size = 30_000;
-            search.open(None, &mut points);
+            search.open(None, None, &mut points);
             assert_eq!(points.best.is_some(), found, "{need}");
             assert!(search.solver.resumed > 0, "{need}");
             // One that has not ended is kept for the search.
             assert_eq!(search.unfinished.is_none(), found, "{need}");
         }
+    }
+
+    /// Where no local solve has a point before the search, linear programs find one of a model
+    /// whose products have two sides. A model with a point from them is not looked at.
+    #[test]
+    fn a_pooling_model_has_a_first_point_without_a_local_solve() {
+        let m = load("haverly");
+        let bounds = root_box(&m, None).unwrap();
+        let build = build_spatial_spec(&m, &bounds.0, &bounds.1, None).unwrap();
+        for (answer, spec, found) in [
+            (vec![1e6; m.n_vars], Some(&build.spec), Some(400.0)),
+            (vec![1e6; m.n_vars], None, None),
+            (vec![0.0; m.n_vars], Some(&build.spec), Some(0.0)),
+        ] {
+            let _determined = crate::clock::determine(true, Some(Duration::from_secs(600)));
+            let mut points = no_points(&m);
+            (points.sign, points.offset) = (build.sense_sign, build.offset);
+            let mut solver = Stoppable::new(1, answer, false);
+            let mut search = LocalSearch::new(&m, &mut solver, bounds.clone(), None);
+            search.limit = crate::clock::limit();
+            let value = search.open(None, spec, &mut points);
+            assert_eq!(value.is_some(), found.is_some());
+            let best = points.best.map(|p| p.objective.abs());
+            let near = |v: f64| (v - best.unwrap_or(f64::NAN)).abs() < 1e-3;
+            assert!(found.map_or(best.is_none(), near), "{best:?} {found:?}");
+        }
+    }
+
+    /// The same in the whole search, at its first node. The local solver never has a point, so
+    /// this does not depend on what one finds on the machine at hand.
+    #[test]
+    fn a_pooling_model_is_solved_from_that_point() {
+        struct Never(usize);
+        impl LocalSolver for Never {
+            fn solve(&mut self, _: &[f64], _: &[f64], _: &[f64], _: Effort) -> Option<Vec<f64>> {
+                self.0 += 1;
+                None
+            }
+        }
+        let m = load("haverly");
+        let opts = SolveOptions {
+            max_nodes: 1,
+            ..SolveOptions::default()
+        };
+        let mut local = Never(0);
+        let s = solve_spatial_with(&m, &opts, Some(&mut local)).unwrap();
+        assert!(local.0 > 0);
+        let best = s.objective.unwrap();
+        assert!((best.abs() - 400.0).abs() < 1e-3, "{best}");
+        assert!(PointCheck::new(&m).unwrap().check(&s.x.unwrap()).is_ok());
+        // Without a local solver there is no such look, and the first node has no point.
+        let s = solve_spatial(&m, &opts).unwrap();
+        assert!(s.x.is_none(), "{:?}", s.objective);
     }
 
     /// The first look is half as long as what went before it: 10 s after 20 of 40 here, for a
@@ -4301,7 +4474,7 @@ mod tests {
             let mut worker = Worker::new(20, Duration::from_millis(pause));
             let mut search = LocalSearch::new(&m, &mut worker, root_box(&m, None).unwrap(), None);
             search.size = size;
-            assert!(search.first_point(&mut points).is_none());
+            assert!(search.first_point(None, &mut points).is_none());
             worker.asked.len()
         };
         assert_eq!(run(0, 100), 1 + FEW_STARTS_ITERATIONS / 20);
@@ -4348,7 +4521,7 @@ mod tests {
                 first: None,
                 gap: (1e-4, 1e-6),
             };
-            search.first_point(&mut points);
+            search.first_point(None, &mut points);
             assert_eq!(worker.asked[0], first);
         }
     }
@@ -4543,7 +4716,7 @@ mod tests {
                 (Duration::ZERO, 0)
             );
             assert_eq!(search.calls, starts);
-            search.open(None, &mut points);
+            search.open(None, None, &mut points);
             // In the search a solve starts where it is told to.
             let last = search.solver.asked.len();
             search.improve_near(&[0.25, 0.5], false, None, &mut points);

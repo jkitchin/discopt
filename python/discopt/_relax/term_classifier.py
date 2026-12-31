@@ -88,6 +88,9 @@ ROUTE_RUST = "rust"
 ROUTE_PY_EXPANDABLE_SQUARE = "python:expandable_square"
 #: ``discopt._rust`` could not be imported (extension not built).
 ROUTE_PY_IMPORT_FAILED = "python:rust_import_failed"
+#: The model calls an opaque function (``dm.custom``, ``dm.external``), which the Rust
+#: expression graph cannot hold (#3001).
+ROUTE_PY_OPAQUE_FUNCTION = "python:opaque_function"
 #: ``model_to_repr``/``classify_nonlinear_terms`` raised.
 ROUTE_PY_CLASSIFY_RAISED = "python:rust_classify_raised"
 #: Payload reports ``general_nl`` terms, whose public API needs Python objects.
@@ -1805,6 +1808,11 @@ def _classify_nonlinear_terms_rust(model: Model) -> _RustAttempt:
         from discopt._rust import model_to_repr
     except ImportError as exc:
         return _RustAttempt(None, ROUTE_PY_IMPORT_FAILED, repr(exc))
+
+    from discopt.solver import _model_contains_custom_call
+
+    if _model_contains_custom_call(model):
+        return _RustAttempt(None, ROUTE_PY_OPAQUE_FUNCTION)
 
     # Named ``model_repr``, not ``repr``: assigning the builtin's name makes it a
     # local for the WHOLE function, so the ``repr(exc)`` calls in these arms would

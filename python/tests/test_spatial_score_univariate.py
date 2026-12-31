@@ -125,8 +125,10 @@ def test_reduced_ann_fermentation_certifies_only_with_univariate_terms(
     """Fail-before pair: with ``x6`` eliminated the gap-scored rule needs the exp
     terms to split ``x0``/``x1``; without them it only splits ``x2`` and stalls. Its
     ``c/(exp(u) + 1)`` quotients are ``tanh`` atoms by default since #2893, which leaves no
-    exp term to score, so that rewrite is pinned off."""
+    exp term to score, so that rewrite is pinned off. The rule is one of the Python tree, and
+    the Rust crate takes a deterministic solve as well since #2972, so that is off too."""
     monkeypatch.setenv(FLAG, flag)
+    monkeypatch.setenv("DISCOPT_SPATIAL_CRATE", "0")
     monkeypatch.setenv("DISCOPT_RECIPROCAL_ATOMS", "0")
     monkeypatch.delenv("DISCOPT_PRESOLVE_APPLY", raising=False)
     r = _ann_fermentation(drop_x6=True).solve(time_limit=200, max_nodes=200, deterministic=True)

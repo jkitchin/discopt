@@ -442,8 +442,8 @@ mod tests {
 
     #[test]
     fn spatial_sequences_agree_with_new_models() {
-        let [optimal, infeasible, short, trees, _, _] = sequences(Class::Spatial, 5, 14, 7);
-        assert!(optimal > 40 && infeasible > 5 && short > 4 && trees > 12);
+        let [optimal, infeasible, short, trees, _, _] = sequences(Class::Spatial, 5, 20, 7);
+        assert!(optimal > 57 && infeasible > 5 && short > 4 && trees > 17);
     }
 
     /// Minimise an indefinite quadratic over a box and one row, which takes many nodes.

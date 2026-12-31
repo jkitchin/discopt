@@ -13,6 +13,7 @@ dispatches on, and reports which parts were proven.
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -63,12 +64,25 @@ class ConvexityReport:
         return [name for name, ok in self.constraints if not ok]
 
 
+def _rewritten(model: Model, deadline: float | None) -> tuple[Model, tuple[str, ...]]:
+    """*model* with the exact rewrites of the solve, and their names. Each pass that is not
+    through at ``deadline`` leaves the model as it was, so only a proof can be lost."""
+    from discopt.solver import _convexity_rewrites
+
+    if deadline is None:
+        return _convexity_rewrites(model)
+    # The cone pass reads its deadline from the model, where the last solve left its own.
+    model = copy.copy(model)
+    setattr(model, "_solve_deadline", deadline)
+    return _convexity_rewrites(model, deadline=lambda: time.perf_counter() >= deadline)
+
+
 def convexity(model: Model, *, time_limit: float | None = 15.0) -> ConvexityReport:
     """Classify *model* the way :meth:`Model.solve` does. See :class:`ConvexityReport`."""
     from discopt._relax.convexity.rules import ConvexityBudgetExceeded, classify_model_parts
-    from discopt.solver import _convexity_rewrites
 
-    rewritten, applied = _convexity_rewrites(model)
+    deadline = None if time_limit is None else time.perf_counter() + float(time_limit)
+    rewritten, applied = _rewritten(model, deadline)
     if len(rewritten._constraints) != len(model._constraints):
         # Both rewrites replace constraints one for one; the names below are read
         # from the caller's model, so a count change would misattribute verdicts.
@@ -76,7 +90,6 @@ def convexity(model: Model, *, time_limit: float | None = 15.0) -> ConvexityRepo
             "convexity rewrites changed the constraint count "
             f"({len(model._constraints)} -> {len(rewritten._constraints)})"
         )
-    deadline = None if time_limit is None else time.perf_counter() + float(time_limit)
     try:
         obj_convex, mask = classify_model_parts(rewritten, use_certificate=True, deadline=deadline)
     except ConvexityBudgetExceeded:
@@ -88,3 +101,19 @@ def convexity(model: Model, *, time_limit: float | None = 15.0) -> ConvexityRepo
         constraints=tuple(zip(names, (bool(v) for v in mask))),
         rewrites=applied,
     )
+
+
+def proved_convex(model: Model, time_limit: float) -> bool:
+    """Whether :func:`convexity` proves *model* convex within ``time_limit``: the same verdict,
+    but the look ends at the first part without a proof."""
+    from discopt._relax.convexity.rules import ConvexityBudgetExceeded, classify_model_parts
+
+    deadline = time.perf_counter() + float(time_limit)
+    rewritten, _ = _rewritten(model, deadline)
+    try:
+        obj_convex, mask = classify_model_parts(
+            rewritten, use_certificate=True, deadline=deadline, until_unproven=True
+        )
+    except ConvexityBudgetExceeded:
+        return False
+    return bool(obj_convex and all(mask) and len(mask) == len(rewritten._constraints))

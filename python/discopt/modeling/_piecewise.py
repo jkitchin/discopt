@@ -454,8 +454,7 @@ def _lin(coeffs, terms, constant: float = 0.0) -> "Expression":
     return expr + float(constant) if constant != 0.0 else expr
 
 
-#: Smallest nonzero coefficient a centred value row may carry. The same floor
-#: ``_pwl_transform._COEF_FLOOR`` keeps band coefficients above: an entry at or
+#: Smallest nonzero coefficient a centred value row may carry: an entry at or
 #: below HiGHS's ``small_matrix_value`` (1e-12 at the most permissive) is dropped
 #: on the way in, and the verified HiGHS route then refuses the whole model.
 _TINY_COEF = 1e-11

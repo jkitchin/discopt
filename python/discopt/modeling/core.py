@@ -1303,6 +1303,32 @@ def _deep_model_call(fn):
     return wrapper
 
 
+def _raises_recursion_limit(fn):
+    """Raise the recursion limit for ``Model.solve`` of a model with a deep expression.
+
+    ``solve_model`` has had a thread with room for it since #271. What runs before it does
+    not, and that has grown to whole routes: the presolve route, and the convexity proof
+    that opens the Rust solver's. Each of their walkers raised ``RecursionError`` on a sum
+    of 1,000 terms, which its caller took for "nothing known". Same gate and headroom.
+
+    Inside :func:`_stops_setup_at_deadline`: finding the depth walks the whole model.
+    """
+
+    @_functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        from discopt._relax.convexity.rules import raised_recursion_limit
+        from discopt._relax.factorable_reform import _max_expr_node_count
+        from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
+
+        depth = _max_expr_node_count(self)
+        if depth <= _DEEP_SOLVE_DEPTH_GATE:
+            return fn(self, *args, **kwargs)
+        with raised_recursion_limit(min(4000 + 8 * depth, 1_000_000)):
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 def _expr_template(node):
     """The composite class whose ``__repr__`` template ``node`` uses, else None.
 
@@ -4536,15 +4562,63 @@ def _is_linear_model(model: "Model") -> bool:
     answers NLP/MINLP (never LP/MILP) when it cannot analyse a model, so a model
     it cannot read keeps the generic diagnostic. So does one that is not read at once:
     1.7 s for the objective of a dense QP, after the time limit.
+
+    The classifier reads the model's ordinary rows only. The rows inside a disjunction
+    (``either_or``, ``add_disjunction``) or behind an indicator (``if_then``) are not
+    among them, so a GDP whose disjuncts hold ``exp`` rows classified as an LP and was
+    called linear. Those rows are checked here as well; a structured item this
+    function does not know makes it answer ``False`` rather than guess.
     """
     from discopt import _setup_clock
     from discopt._relax.problem_classifier import ProblemClass, classify_problem
 
     try:
         with _setup_clock.setup_clock(_time.perf_counter()):
-            return classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+            if classify_problem(model) not in (ProblemClass.LP, ProblemClass.MILP):
+                return False
+            return _structured_rows_are_linear(model)
     except _setup_clock.SetupExpired:
         return False
+
+
+def _structured_rows_are_linear(model: "Model") -> bool:
+    """Whether every row in ``model``'s disjunctions and indicator constraints is affine.
+
+    It runs under the caller's setup clock and polls it once a row, so a large GDP model
+    cannot hold the diagnostic past the time limit (``SetupExpired`` is not an
+    ``Exception`` and passes the handler below). A row the reader fails on is
+    logged and counts as nonlinear, the conservative answer for this diagnostic.
+    """
+    import logging
+
+    from discopt._relax.gdp_reformulate import _extract_body_terms
+
+    # ``builtins_sum``: this module's ``sum`` builds an expression.
+    n = int(builtins_sum(int(v.size) for v in model._variables))
+
+    def linear(item: Any) -> bool:
+        if isinstance(item, Constraint):
+            _poll_setup_clock()
+            try:
+                return _extract_body_terms(item.body, model, n) is not None
+            except Exception as exc:  # a diagnostic: answer "not linear" and say why
+                logging.getLogger("discopt.solver").warning(
+                    "Could not read a structured row of model %r for the no-bound "
+                    "diagnostic (%s: %s); it is treated as nonlinear.",
+                    model.name,
+                    type(exc).__name__,
+                    exc,
+                )
+                return False
+        if isinstance(item, _DisjunctiveConstraint):
+            return all(linear(row) for group in item.disjuncts for row in group)
+        if isinstance(item, _IndicatorConstraint):
+            return linear(item.constraint)
+        # Boolean logic and SOS sets add no nonlinear term.
+        return isinstance(item, (_LogicalConstraint, _SOSConstraint))
+
+    # An ordinary ``Constraint`` is a row the classifier has already read.
+    return all(linear(c) for c in model._constraints if not isinstance(c, Constraint))
 
 
 def _objective_poles_or_none(model: "Model") -> list:
@@ -11466,6 +11540,7 @@ class Model:
     @_counts_solve_depth
     @_takes_debugger
     @_stops_setup_at_deadline
+    @_raises_recursion_limit
     @_solve_leaves_model_unchanged
     def solve(
         self,
@@ -13280,6 +13355,11 @@ class Model:
         # a route's. ``None`` (a model in no class of the crate, or one it refuses) and an
         # option it does not honour leave the model to the Python routes of ``solve_model``.
         _crate_res: Optional[SolveResult] = None
+        #: The verified point of the early pass, whoever asked for it: adopted below where the
+        #: solve ends without a point or with a worse one.
+        _early_seeds: list = []
+        #: ``[True]`` if the look before the Rust crate proved the model convex.
+        _convex_already: list = []
         #: A crate answer with no proof and a budget left (``_crate_left_open``): the Python
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
@@ -13324,6 +13404,9 @@ class Model:
                 lazy_constraints=lazy_constraints,
                 incumbent_callback=incumbent_callback,
                 cut_callback=cut_callback,
+                spent=_spent,
+                keep=_early_seeds.append,
+                on_convex=lambda: _convex_already.append(True),
             )
             if debug is not None:
                 _t_solve0 += debug.held - _held  # a pause takes no time of the solve
@@ -13523,10 +13606,21 @@ class Model:
         # searches and the relaxation, which decline or stay weak on an open factor.
         # The box is restored on exit and the result is judged on the declared model.
         # Not with callbacks (their condition on a column shows in no row) or a
-        # caller's start (which may lie past such a bound).
+        # caller's start (which may lie past such a bound). Nor for a model proved convex
+        # above: the pass leaves those alone, but its own quick look does not write rows as
+        # cones and closed 59 bounds of ``ndcc12persp`` in 1 s of its 10.
         _setup_clock.checkpoint("the declared-box check")
+        # #3001: a model ``solve_model`` will refuse for an opaque function skips the phases
+        # below. Each failed on the function with a log line of its own, ahead of the refusal.
+        from discopt.solver import _opaque_function_names, _opaque_refusal_ahead
+
+        _refusal_ahead = (
+            _crate_res is None and solver in (None, "bb") and _opaque_refusal_ahead(self)
+        )
         if (
             _crate_res is None
+            and not _refusal_ahead
+            and not _convex_already
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
@@ -13554,6 +13648,7 @@ class Model:
         _fbbt_refuted = False
         if (
             _crate_res is None
+            and not _refusal_ahead
             and _x0_flat is None
             and _warm_start_state is None
             and solver in (None, "bb")
@@ -13570,11 +13665,13 @@ class Model:
 
                 if _fb_classify(self) not in (_FBClass.LP, _FBClass.QP, _FBClass.MILP):
                     _fbbt_refuted = _declared_box_fbbt_refutes(self, time_limit)
-        _early_seed = None
+        _early_seed = _early_seeds[0] if _early_seeds else None
         _setup_clock.checkpoint("the early point pass")
         if (
             _crate_res is None
+            and _early_seed is None
             and not _fbbt_refuted
+            and not _refusal_ahead
             and _x0_flat is None
             and _warm_start_state is None
             and solver is None
@@ -13620,7 +13717,10 @@ class Model:
             _ep_classify(self)
             _ep_d = _ep_depth(self)
             _ep_left = time_limit - (_time.perf_counter() - _t_solve0)
-            _ep_budget = min(_ep.budget_seconds(time_limit), 0.5 * max(0.0, _ep_left))
+            _ep_point_only = _scalar_constant_objective(self) is not None
+            _ep_budget = min(
+                _ep.budget_seconds(time_limit, _ep_point_only), 0.5 * max(0.0, _ep_left)
+            )
             if _ep_budget > 0.0:
                 from discopt._relax.convexity.rules import _run_with_deep_recursion
                 from discopt.solver import _DEEP_SOLVE_DEPTH_GATE
@@ -13664,6 +13764,7 @@ class Model:
         _pre_setup_ok = (
             _crate_res is None
             and not _fbbt_refuted
+            and not _refusal_ahead
             and _early_seed is None
             and _x0_flat is None
             and _warm_start_state is None
@@ -14479,6 +14580,28 @@ class Model:
             and result.bound is None
             and result.status not in ("infeasible", "unbounded")
             and not _no_bound_by_design
+            and (_gdp_why := (result.solver_stats or {}).get("lb_invalid_reason"))
+        ):
+            # A GDP algorithm (``gdp_method=``) that gave up its bound records why
+            # (``GDPAlgorithm.lb_invalid_reason``): LD-SDA is a local search and proves
+            # none by design; LOA/GLOA withdraw theirs when a subproblem was not solved
+            # globally. That reason is the cause. The linear-model and envelope
+            # diagnostics below guess at one, and the linear one was wrong: the
+            # notebook's LD-SDA solve of a GDP with ``exp`` disjunct rows was told
+            # "the model is linear".
+            _logging.getLogger("discopt.solver").warning(
+                "No valid dual bound was produced for model %r (status=%s): %s. The "
+                "result cannot be certified globally optimal. Route: %s.",
+                self.name,
+                result.status,
+                _gdp_why,
+                result.algorithm_route,
+            )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
             and (_poles := _objective_poles_or_none(self))
         ):
             # #1493: a POLE, not a missing envelope. ``min 1/x`` on ``[-5, 5]``
@@ -14553,6 +14676,24 @@ class Model:
                     self.name,
                     result.status,
                 )
+        elif (
+            isinstance(result, SolveResult)
+            and result.bound is None
+            and result.status not in ("infeasible", "unbounded")
+            and not _no_bound_by_design
+            and (_opaque := _opaque_function_names(self))
+        ):
+            # #3000: the relaxation layer sees no expression in an opaque function, so the
+            # epigraph advice below cannot help it.
+            _logging.getLogger("discopt.solver").warning(
+                "No valid dual bound was produced for model %r (status=%s): it calls %s, "
+                "which discopt evaluates without a relaxation. The result cannot be "
+                "certified globally optimal. The function written in dm.* operations would "
+                "give the relaxation something to bound.",
+                self.name,
+                result.status,
+                ", ".join(_opaque),
+            )
         elif (
             isinstance(result, SolveResult)
             and result.bound is None

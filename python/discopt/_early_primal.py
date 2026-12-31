@@ -102,10 +102,14 @@ _MILP_SHARE = 0.75
 _POLISH_ORDER = ("clique", "shift", "fj", "lock", "zero", "lower", "upper", "start")
 
 
-def budget_seconds(time_limit: float) -> float:
-    """The pass's wall budget for a solve with ``time_limit``."""
+def budget_seconds(time_limit: float, point_only: bool = False) -> float:
+    """The pass's wall budget for a solve with ``time_limit``.
+
+    ``point_only``: the objective is a constant, so the first point ends the solve and the
+    pass is worth its whole maximum (the caller keeps half of what is left for the others).
+    """
     tl = float(time_limit)
-    if not math.isfinite(tl):
+    if point_only or not math.isfinite(tl):
         return _BUDGET_MAX_S
     return min(_BUDGET_MAX_S, max(_BUDGET_MIN_S, _BUDGET_FRAC * max(tl, 0.0)))
 
@@ -566,7 +570,7 @@ def milp_point(r: LinearRows, deadline: float) -> Optional[np.ndarray]:
     # HiGHS's ``time_limit`` counts from the object's creation, so the set-up above is
     # charged to it.
     h.setOptionValue("time_limit", max(1e-3, deadline - time.perf_counter() + h.getRunTime()))
-    run_highs(h, mip=True)  # #2766: charged to the ``highs`` timing bucket
+    run_highs(h)  # #2766: charged to the ``highs`` timing bucket
     if h.getInfo().primal_solution_status != 2:  # kSolutionStatusFeasible
         return None
     x = np.asarray(h.getSolution().col_value, dtype=np.float64)
@@ -587,6 +591,7 @@ def run(
     evaluator=None,
     verify: Optional[Verify] = None,
     maximize: bool = False,
+    latest: Optional[float] = None,
 ) -> Optional[EarlySeed]:
     """The pass: the best verified candidate as an :class:`EarlySeed`, or ``None``.
 
@@ -602,6 +607,10 @@ def run(
     up to one sub-NLP's cap past it. A polish NLP whose first KKT factorization
     cannot fit its cap is not started (#2476, ``discopt.solvers._factor_budget``;
     telecomsp_metro: it had run 9.9 s under a 1 s cap).
+
+    ``latest``: reading the rows and building the evaluator, which the solve keeps for its
+    own checks, move ``deadline`` by what they take, but not past this. MINLPLib
+    pooling_sppc1pq took 1.3 s for them out of a budget of 1 s, and then a point in 0.7 s.
     """
     t0 = time.perf_counter()
     STATS["runs"] += 1
@@ -618,7 +627,7 @@ def run(
         if classify_problem(model) in (ProblemClass.LP, ProblemClass.QP, ProblemClass.MILP):
             logger.debug("early primal: declined on an LP / QP / MILP")
             return None
-    r = linear_rows(model, deadline=deadline)
+    r = linear_rows(model, deadline=deadline if latest is None else latest)
     if r is None:
         return None
     all_rows_linear = not r.truncated and r.n_linear == r.m_all
@@ -630,7 +639,7 @@ def run(
         from discopt.validation.feasibility import verify_point
 
         evaluator = make_evaluator(model)
-        if time.perf_counter() >= deadline:
+        if time.perf_counter() >= (deadline if latest is None else latest):
             # The build is not interruptible; on a large model it can take the whole
             # budget (telecomsp_metro standalone: 3.0 s of a 3 s budget).
             logger.debug("early primal: evaluator build used the budget")
@@ -641,6 +650,8 @@ def run(
             vr = verify_point(model, x, with_objective=True, evaluator=_ev)
             return bool(vr.ok), vr.objective
 
+    if latest is not None:
+        deadline = min(deadline + time.perf_counter() - t0, latest)
     sign = -1.0 if maximize else 1.0
     best: Optional[tuple[float, np.ndarray, str]] = None
     pool: dict[str, np.ndarray] = {}
@@ -658,8 +669,14 @@ def run(
         if time.perf_counter() >= deadline:
             break
     from discopt._relax.primal_heuristics import subnlp
+    from discopt.modeling.core import _scalar_constant_objective
     from discopt.solvers.nlp_backend import available_backends
+    from discopt.solvers.nlp_pounce import dof_slab_scope
 
+    # With a constant objective the point is the answer, so the polish may also take the slow
+    # way on a model with more equations than columns, which the presolve leaves of a system
+    # that determines its point (MINLPLib ``gancns``: 193 on 191).
+    point_only = _scalar_constant_objective(model) is not None
     if best is None and evaluator is not None:
         # A minimal install may have no NLP backend (CI's AMP-coverage lane had
         # neither POUNCE nor cyipopt); ``subnlp`` would raise ``ImportError`` and take
@@ -679,13 +696,14 @@ def run(
             # The refutation and the NLP each run up to ``time_budget``, so one call
             # gets half of what is left (``waste``: 1.9 s FBBT + 2.0 s NLP on a 2 s
             # budget carried the pass 1.7 s past its deadline).
-            out = subnlp(
-                model,
-                x0,
-                evaluator=evaluator,
-                time_budget=0.5 * min(_SUBNLP_CAP_S, left),
-                bound_refutation=True,
-            )
+            with dof_slab_scope(point_only):
+                out = subnlp(
+                    model,
+                    x0,
+                    evaluator=evaluator,
+                    time_budget=0.5 * min(_SUBNLP_CAP_S, left),
+                    bound_refutation=True,
+                )
             if out is None:
                 continue
             xp = np.asarray(out[0], dtype=np.float64).ravel()

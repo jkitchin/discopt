@@ -208,6 +208,8 @@ pub struct PointCheck<'m> {
     is_int: Vec<bool>,
     /// By [`PointCheck::switched`].
     switched: bool,
+    /// By [`PointCheck::on_the_way`].
+    on_the_way: bool,
     /// The rows that do not count in [`PointCheck::undecided`]. Empty for none.
     off: Vec<bool>,
     /// By [`PointCheck::completed`].
@@ -222,6 +224,7 @@ pub struct PointCheck<'m> {
     high: Vec<f64>,
     low: Vec<f64>,
     adj: Vec<f64>,
+    seen: Vec<bool>,
     grad: Vec<f64>,
     /// The roots that hold a node without a value for some operands.
     partial: Vec<usize>,
@@ -501,6 +504,7 @@ impl<'m> PointCheck<'m> {
             ub,
             is_int,
             switched: false,
+            on_the_way: false,
             off: Vec::new(),
             completion: None,
             order,
@@ -509,6 +513,7 @@ impl<'m> PointCheck<'m> {
             high: vec![0.0; n_nodes],
             low: vec![0.0; n_nodes],
             adj: vec![0.0; n_nodes],
+            seen: vec![false; n_nodes],
             grad: vec![0.0; n],
             partial,
             poles,
@@ -526,6 +531,14 @@ impl<'m> PointCheck<'m> {
     /// without.
     pub fn switched(mut self, on: bool) -> Self {
         self.switched = on;
+        self
+    }
+
+    /// [`Self::cleaned`] gives the last of the steps also where they still gain (#2999). That
+    /// is next to a row whose slope vanishes on its boundary, `x^2 <= 0`: Newton's steps halve
+    /// the distance and have no end, and the last is on the row to rounding.
+    pub fn on_the_way(mut self, on: bool) -> Self {
+        self.on_the_way = on;
         self
     }
 
@@ -789,13 +802,35 @@ impl<'m> PointCheck<'m> {
     /// Reverse sweep of root `r` after [`Self::value`]: returns the columns it
     /// reads, with the partials left in `self.grad`.
     fn gradient(&mut self, r: usize) -> Vec<usize> {
-        self.gradient_of(r, self.order[r].len())
+        let order = std::mem::take(&mut self.order[r]);
+        let columns = self.gradient_over(&order);
+        self.order[r] = order;
+        columns
     }
 
-    /// [`Self::gradient`] of the last of the first `upto` nodes of root `r`.
-    fn gradient_of(&mut self, r: usize, upto: usize) -> Vec<usize> {
+    /// Node `t` and all below it, in ascending order.
+    fn below(&mut self, t: ExprId) -> Vec<usize> {
+        let (mut out, mut stack) = (Vec::new(), vec![t.0]);
+        while let Some(k) = stack.pop() {
+            if std::mem::replace(&mut self.seen[k], true) {
+                continue;
+            }
+            out.push(k);
+            if self.column[k].is_none() {
+                let under = operands(self.model.arena.get(ExprId(k)));
+                stack.extend(under.expect("checked by `new`").iter().map(|t| t.0));
+            }
+        }
+        for &k in &out {
+            self.seen[k] = false;
+        }
+        out.sort_unstable();
+        out
+    }
+
+    /// [`Self::gradient`] of the last node of `order`: all below it, in ascending order.
+    fn gradient_over(&mut self, order: &[usize]) -> Vec<usize> {
         let (val, adj, grad) = (&self.val, &mut self.adj, &mut self.grad);
-        let order = &self.order[r][..upto];
         for &k in order {
             adj[k] = 0.0;
         }
@@ -1266,16 +1301,18 @@ impl<'m> PointCheck<'m> {
         self.off.get(row).is_some_and(|off| *off)
     }
 
-    /// How far a column is from where node `t` of root `r` has the size `pole`, by its steepest
-    /// slope and after [`Self::value`]. A divisor of 0.006 may be a mesh width, and nowhere
+    /// How far a column is from where node `t` has the size `pole`, by its steepest slope and
+    /// after [`Self::value`] of its root. A divisor of 0.006 may be a mesh width, and nowhere
     /// near 0.
-    fn distance_from_pole(&mut self, r: usize, t: ExprId, pole: f64) -> f64 {
+    fn distance_from_pole(&mut self, t: ExprId, pole: f64) -> f64 {
         let gap = (self.val[t.0].abs() - pole).abs();
         if self.column[t.0].is_some() || gap == 0.0 {
             return gap;
         }
-        let upto = self.order[r].partition_point(|&k| k <= t.0);
-        let columns = self.gradient_of(r, upto);
+        // Of what is below it alone: the objective of MINLPLib elec200 has 19,900 poles, and
+        // with a sweep of all before each of them one point took 35 s.
+        let below = self.below(t);
+        let columns = self.gradient_over(&below);
         let steepest = (columns.iter().map(|&j| self.grad[j].abs())).fold(0.0, f64::max);
         gap / steepest // infinite where no column moves it
     }
@@ -1362,7 +1399,7 @@ impl<'m> PointCheck<'m> {
             let mut nearest = f64::INFINITY;
             for k in 0..self.poles[at].1.len() {
                 let (t, pole) = self.poles[at].1[k];
-                nearest = nearest.min(self.distance_from_pole(r, t, pole));
+                nearest = nearest.min(self.distance_from_pole(t, pole));
             }
             if nearest <= NEAR_POLE {
                 near.push((r, nearest));
@@ -1509,12 +1546,14 @@ impl<'m> PointCheck<'m> {
     ///
     /// There is none where the point it comes to is [open](Self::open_near_a_pole) near a pole.
     ///
-    /// There is none while the steps still gain. Next to a point where the slopes of its rows
-    /// vanish or depend on each other, a miss of 3e-8 can be worth 4e-4 of the objective. The
-    /// tree misses rows by that much too, and would never prove the value of the point moved.
+    /// There is none while the steps still gain, except by [`Self::on_the_way`]. Next to a
+    /// point where the slopes of its rows vanish or depend on each other, a miss of 3e-8 can be
+    /// worth 4e-4 of the objective. The tree misses rows by that much too, and may never prove
+    /// the value of the point moved.
     pub fn cleaned(&mut self, p: &CheckedPoint) -> Option<CheckedPoint> {
+        let any = self.on_the_way;
         let way = self.steps(p)?;
-        let x = way.x.filter(|_| way.ended)?;
+        let x = way.x.filter(|_| way.ended || any)?;
         self.judge_away_from_poles(&x)
     }
 
@@ -2070,6 +2109,10 @@ mod tests {
         let there = c.settled(&p).unwrap();
         assert!(there.point.x[0] < 1e-6 && there.point.x[0] > 0.0);
         assert!(there.off > there.point.x[0], "{there:?}");
+        // Unless asked for (#2999). It is never further from the row than the point was.
+        let near = c.on_the_way(true).cleaned(&p).unwrap();
+        assert!(near.x[0] > 0.0 && near.x[0] < 1e-6, "{near:?}");
+        assert!(near.excess < 1e-3 * p.excess, "{near:?}");
     }
 
     /// What is left of the way to the only point of `x^m + y^m <= 0` is never more than it says,
@@ -3142,6 +3185,47 @@ mod tests {
 
     /// Floating point goes on from a pole to a finite value; the model has none there. A
     /// value that only overflows on the way is one.
+    /// The distance to a pole reads what is below its divisor and nothing else: MINLPLib
+    /// elec200, with 19,900 in one sum, took 35 s for each point.
+    #[test]
+    fn a_pole_is_looked_at_by_itself() {
+        let divisors = std::cell::RefCell::new(Vec::new());
+        let ends = [(0.0, 1e4), (0.0, 1.0)];
+        let m = model(
+            VarType::Continuous,
+            ends,
+            ConstraintSense::Le,
+            1e9,
+            |a, x, y| {
+                let one = a.add(ExprNode::Constant(1.0));
+                let mut sum = one;
+                for k in 1..=50 {
+                    let c = a.add(ExprNode::Constant(f64::from(k)));
+                    let own = bin(a, BinOp::Mul, c, x);
+                    let own = bin(a, BinOp::Mul, own, x);
+                    let t = bin(a, BinOp::Add, own, y); // k x^2 + y
+                    divisors.borrow_mut().push(t);
+                    let term = bin(a, BinOp::Div, one, t);
+                    sum = bin(a, BinOp::Add, sum, term);
+                }
+                sum
+            },
+        );
+        let mut c = PointCheck::new(&m).unwrap();
+        assert!(c.order[1].len() > 250);
+        c.value(1, &[3.0, 0.5]);
+        for (k, t) in (1..=50).zip(divisors.into_inner()) {
+            let below = c.below(t);
+            assert_eq!(below.len(), 6); // x, y, k, k x, k x^2 and the sum
+            assert!(below.is_sorted());
+            let k = f64::from(k);
+            assert_eq!(c.gradient_over(&below), [0, 1]);
+            assert_eq!(c.grad[..2], [6.0 * k, 1.0]);
+            assert_eq!(c.distance_from_pole(t, 0.0), (9.0 * k + 0.5) / (6.0 * k));
+        }
+        assert!(c.seen.iter().all(|seen| !seen));
+    }
+
     #[test]
     fn a_point_at_a_pole_is_rejected() {
         type Body = fn(&mut ExprArena, ExprId) -> ExprId;

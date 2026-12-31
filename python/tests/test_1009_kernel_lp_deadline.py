@@ -32,6 +32,7 @@ from __future__ import annotations
 import time
 
 import discopt.modeling as dm
+import numpy as np
 import pytest
 from discopt._relax.spatial_producer import build_spatial_kernel_spec
 
@@ -41,6 +42,8 @@ _rust = pytest.importorskip("discopt._rust")
 # hardware (4 005 lifted terms), small enough to keep the file under ~15 s.
 _N = 90
 _BUDGET = 1.0
+# For the LP that is cut in flight: one node LP takes about 0.1 s.
+_N_CUT = 130
 
 
 def _dense_bilinear(n: int):
@@ -147,7 +150,9 @@ def test_a_node_lp_costlier_than_the_budget_does_not_set_the_wall_clock_floor():
 def test_an_interrupted_node_lp_contributes_no_bound_and_no_fathom():
     """What a deadline-cut LP is allowed to say.
 
-    A budget far below the cost of the root LP cuts it mid-solve. The kernel must then
+    A budget far below the cost of the root LP cuts it mid-solve. The budget is a fifth of
+    what that LP takes here: a fixed 0.05 s was more than the 0.04 s it had come down to,
+    and the bound of the finished LP read as one of a cut LP. The kernel must then
     report ``time_limit`` with NO dual bound (``-inf``) and NO incumbent: an
     interrupted simplex iterate is not a certified dual value, and reading one as a
     bound is the shape of bug that yields a certified-``optimal`` false bound. The
@@ -156,9 +161,19 @@ def test_an_interrupted_node_lp_contributes_no_bound_and_no_fathom():
     The core's `an_interrupted_node_lp_is_undecided_never_fathomed` pins the same
     contract with a deadline that expired before pivot 0; this one cuts a real LP in
     flight, across the PyO3 boundary.
+
+    The products have no lower bound of their own, though their rows give them one. With
+    it the box alone says that their sum is at least 0, which the tree reports before any
+    LP (``DISCOPT_BOX_FLOOR``) and which would hide what a cut LP added.
     """
-    spec = _spec(_dense_bilinear(_N))
-    res, wall = _solve(spec, time_limit_s=0.05, max_nodes=10**9)
+    spec = _spec(_dense_bilinear(_N_CUT))
+    lo = np.array(spec["global_lo"], dtype=np.float64)
+    lo[np.asarray(spec["c"]) > 0.0] = -1e20
+    spec["global_lo"] = lo
+    whole, _ = _solve(spec, time_limit_s=None, max_nodes=1)
+    assert whole["bound"] > float("-inf"), "the LP has no bound to lose"
+    budget = 0.2 * min(_one_node_lp_cost(spec) for _ in range(3))
+    res, wall = _solve(spec, time_limit_s=budget, max_nodes=10**9)
 
     assert res["status"] == "time_limit"
     assert res["bound"] == float("-inf"), (
@@ -169,7 +184,7 @@ def test_an_interrupted_node_lp_contributes_no_bound_and_no_fathom():
         "the interrupted LP was not recorded as undecided — it was either never cut "
         "(the probe did not fire) or it was fathomed, which would be unsound"
     )
-    assert wall < 1.0, f"a 0.05s budget took {wall:.2f}s"
+    assert wall < 1.0, f"a {budget:.3f}s budget took {wall:.2f}s"
 
 
 def test_a_non_binding_budget_matches_the_uncapped_search():

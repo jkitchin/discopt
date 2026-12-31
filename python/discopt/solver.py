@@ -54,6 +54,7 @@ from discopt._relax.problem_classifier import dense_A as _dense_A
 from discopt._relax.problem_classifier import dense_Q as _dense_Q
 
 if TYPE_CHECKING:
+    from discopt._early_primal import EarlySeed
     from discopt._evaluator_cache import Fingerprint as _EvaluatorFingerprint
     from discopt._relax.nlp_evaluator import NLPEvaluator
     from discopt.debug import DebugSession
@@ -4072,6 +4073,23 @@ def _interval_bound_past_deadline(iteration, deadline):
     return iteration >= 1 and time.perf_counter() >= deadline
 
 
+def _sentinel_fathom_enclosure_enabled() -> bool:
+    """``DISCOPT_SENTINEL_FATHOM_ENCLOSURE`` (default ``"1"``; ``"0"`` opts out).
+
+    A node whose relaxation and NLP both fail on an unbranchable box is fathomed
+    non-rigorously (C-1), and its POP-TIME bound is kept as a floor of the reported
+    global bound. That bound was proved at the parent, over a box the root fixpoint
+    may since have collapsed to a point, so it can sit far below anything the box
+    holds and block a correct certificate (p10_case1 under #2994: floor -663.68,
+    box of width <= 4e-8 at the optimum -644.616). The outward-rounded interval
+    enclosure of the objective over the node's own box is an equally valid lower
+    bound on that box, so the floor takes the larger of the two -- the same rule
+    #1510 applies to tight fathoms (``raise_tight_fathom_floor``), and the same
+    #2071 deadline guard. ``=0`` restores the pop-time floor alone.
+    """
+    return os.environ.get("DISCOPT_SENTINEL_FATHOM_ENCLOSURE", "1") != "0"
+
+
 def _compute_interval_bound(model, node_lb, node_ub, negate):
     """Sound interval-arithmetic lower bound on the objective over a node box.
 
@@ -6947,6 +6965,28 @@ def _row_duals_admissible(
     )
 
 
+def _without_bound_residue(
+    model: Model, x_flat: np.ndarray, lower: np.ndarray, upper: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The multipliers ``lower`` and ``upper`` of the bounds of ``model`` at ``x_flat``, with
+    the residue of the method on a bound that does not hold the point set to 0.
+
+    An interior point leaves 4e-10 on the bound of a variable declared without one, which is
+    1e20 away: 4e10 off complementary slackness. Only the stationarity of its own column has
+    the multiplier in it, so taking out one within that tolerance keeps the rest of the KKT
+    system. A larger one is no residue, and is left.
+    """
+    lb, ub = flat_variable_bounds(model)
+    kept = []
+    for dual, away in ((lower, x_flat - lb), (upper, ub - x_flat)):
+        dual = np.asarray(dual, dtype=np.float64)
+        slack = np.zeros_like(dual)  # 0 times an infinite distance is no violation
+        np.multiply(np.abs(dual), np.abs(away), out=slack, where=dual != 0.0)
+        idle = (slack > _DECLARED_DUAL_CS_TOL) & (np.abs(dual) <= _DECLARED_DUAL_STAT_TOL)
+        kept.append(np.where(idle, 0.0, dual))
+    return kept[0], kept[1]
+
+
 def _duals_against_declared_box(
     *,
     model: Model,
@@ -9177,6 +9217,95 @@ def _external_blocks_without_hessian(model: Model) -> list[str]:
     return missing
 
 
+def _opaque_function_names(model: Model) -> list[str]:
+    """The opaque functions *model* calls, each under the name of what built it:
+    ``dm.external 'sim'``, ``dm.implicit 'reactor'``, ``dm.custom 'f'``.
+
+    All three are ``CustomCall`` nodes, and a message that says ``dm.custom`` names a
+    function the caller of the other two never used (#3001)."""
+    from discopt.modeling.external import external_spec
+    from discopt.modeling.implicit import is_implicit_solve
+
+    names: list[str] = []
+    for node in _model_custom_calls(model):
+        fn = getattr(node, "fn", None)
+        if external_spec(fn) is not None:
+            kind = "dm.external"
+        elif is_implicit_solve(fn):
+            kind = "dm.implicit"
+        else:
+            kind = "dm.custom"
+        label = f"{kind} {node.name!r}"
+        if label not in names:
+            names.append(label)
+    return names
+
+
+def _opaque_refusal_ahead(model: Model) -> bool:
+    """Whether :func:`solve_model` will refuse *model* for an opaque function (#3001).
+
+    The refusal depends on the model alone, but it comes after ``Model.solve``'s point
+    searches, which failed one by one on the function first. ``Model.solve`` asks here and
+    leaves them out. ``solve_model`` still runs: it refuses in one place, with the message,
+    and a model that is infeasible by its other rows still gets that proof.
+
+    Only on the declared model: a disjunction that brings its binaries in later is refused
+    all the same, after the searches."""
+    if not _model_contains_custom_call(model):
+        return False
+    if _is_pure_continuous(model):
+        return bool(_external_blocks_without_hessian(model))
+    n_vars = int(sum(v.size for v in model._variables))
+    return model._objective is None or not _custom_call_reduced_admissible(model, n_vars)
+
+
+def _opaque_integer_refusal(model: Model) -> str:
+    """Why global branch and bound refuses *model*, whose opaque function has no
+    relaxation, together with integers, and what the caller can do."""
+    names = _opaque_function_names(model)
+    external = [n for n in names if n.startswith("dm.external")]
+    implicit = [n for n in names if n.startswith("dm.implicit")]
+    if external:
+        first_order = _external_blocks_without_hessian(model)
+        local = (
+            "solver='direct' or solver='surrogate' (a sampling search)"
+            if first_order
+            else "solver='mip-nlp' (outer approximation over local NLP subproblems), "
+            "solver='direct' or solver='surrogate' (a sampling search)"
+        )
+        return (
+            f"Model contains {', '.join(external)} together with integer/binary variables. "
+            "discopt calls an external function and cannot look inside it, so it has no "
+            "relaxation of the function, and global branch-and-bound needs one at every "
+            "node. For a solution without a global certificate, call Model.solve with "
+            f"{local}. For a global solve, write the function in dm.* operations. Without "
+            "the integer/binary variables the default solve returns a local solution."
+        )
+    if implicit:
+        return (
+            f"Model contains {', '.join(implicit)} together with integer/binary variables. "
+            "The solve inside the block is OUTSIDE the sound reduced-space (MCBox) scope, so "
+            "it has no relaxation, and global branch-and-bound needs one at every node. "
+            "Write the residual in dm.* operations and pass formulation='full_space' (the "
+            "unknowns become variables) or formulation='reduced' with bounds=..., or remove "
+            "the integer/binary variables. For a solution without a global certificate, "
+            "Model.solve(solver='mip-nlp') accepts this model."
+        )
+    return (
+        "Model contains a dm.custom(...) AD-only user function that is "
+        "OUTSIDE the sound reduced-space (MCBox) scope, together with "
+        "integer/binary variables. Global branch-and-bound needs a valid "
+        "node relaxation, which a non-MCBox-relaxable opaque callable cannot "
+        "provide. Express the body with MCBox-compatible ops (arithmetic + "
+        "the discopt._relax.mcbox intrinsic namespace), rebuild it from dm.* "
+        "primitives (see dm.udf), or remove the integer/binary variables. "
+        "If a local solution without a global certificate is acceptable, "
+        "Model.solve(solver='mip-nlp') accepts this model (outer "
+        "approximation over local NLP subproblems; status='feasible', "
+        "no bound/gap)."
+    )
+
+
 def _external_block_failure(model: Model) -> Optional[BaseException]:
     """The first error raised by any ``dm.external`` callable in *model*, or None.
 
@@ -9460,6 +9589,7 @@ def _convexity_rewrites(
     soc: bool = True,
     epigraph: bool = True,
     entropy_deadline: Optional[Callable[[], bool]] = None,
+    deadline: Optional[Callable[[], bool]] = None,
 ) -> tuple[Model, tuple[str, ...]]:
     """Apply the exact rewrites ``solve_model`` runs before classifying convexity.
 
@@ -9481,25 +9611,29 @@ def _convexity_rewrites(
     They are the reason the solve can prove a model convex that the bare
     classifier does not, so this is the single definition
     shared by the solve and by :meth:`discopt.modeling.core.Model.convexity`.
+
+    ``deadline`` says when a pass has to give up; it then leaves the model as it was.
+    ``entropy_deadline`` is that of the first one alone.
     """
     applied: list[str] = []
     if entropy:
         from discopt._relax.factorable_reform import canonicalize_entropy
 
-        new = canonicalize_entropy(model, entropy_deadline)
+        new = canonicalize_entropy(model, entropy_deadline or deadline)
         if new is not model:
             applied.append("entropy")
             model = new
-    if soc:
+    late = deadline or (lambda: False)
+    if soc and not late():
         from discopt._relax.soc_rewrite import rewrite_squared_soc
 
-        model, changed = rewrite_squared_soc(model)
+        model, changed = rewrite_squared_soc(model, deadline)
         if changed:
             applied.append("squared_soc")
-    if epigraph:
+    if epigraph and not late():
         from discopt._relax.objective_epigraph import relax_objective_defining_equality
 
-        model, changed = relax_objective_defining_equality(model)
+        model, changed = relax_objective_defining_equality(model, deadline)
         if changed:
             applied.append("objective_epigraph")
     return model, tuple(applied)
@@ -10441,7 +10575,7 @@ def _convex_route_preempts_kernel(
         )
     }
     if time_limit is not None:
-        model._convexity_time_budget = min(max(0.2 * float(time_limit), 0.5), 20.0)
+        model._convexity_time_budget = _convexity_budget(time_limit)
         model._solve_deadline = time.perf_counter() + float(time_limit)
     try:
         # #2892: this probe runs before ``solve_model``'s ``_scoped_deep_recursion``,
@@ -15590,6 +15724,8 @@ def _start_concurrent_lp_dive(
         return None
     if not any(v.var_type.name != "CONTINUOUS" for v in model._variables):
         return None
+    if _model_contains_custom_call(model):
+        return None  # the dive declines it (#3001): not worth a process
     if _max_expr_node_count(model) > _DEEP_SOLVE_DEPTH_GATE:
         return None
     if not _os_threads_available():
@@ -17694,7 +17830,7 @@ def solve_model(
     from discopt._relax.uniform_relax import clear_analysis_cache
 
     clear_analysis_cache(model)
-    _convexity_time_budget = min(max(0.2 * float(time_limit), 0.5), 20.0)
+    _convexity_time_budget = _convexity_budget(time_limit)
     model._convexity_time_budget = _convexity_time_budget
     # #654: absolute solve deadline, anchored at ``_solve_t0`` (before all
     # preprocessing), so an uninterruptible pre-B&B phase can decline to *start*
@@ -20647,19 +20783,7 @@ def solve_model(
         _cc_has_integers = not _is_pure_continuous(model)
         if not _cc_admissible:
             if _cc_has_integers:
-                raise ValueError(
-                    "Model contains a dm.custom(...) AD-only user function that is "
-                    "OUTSIDE the sound reduced-space (MCBox) scope, together with "
-                    "integer/binary variables. Global branch-and-bound needs a valid "
-                    "node relaxation, which a non-MCBox-relaxable opaque callable cannot "
-                    "provide. Express the body with MCBox-compatible ops (arithmetic + "
-                    "the discopt._relax.mcbox intrinsic namespace), rebuild it from dm.* "
-                    "primitives (see dm.udf), or remove the integer/binary variables. "
-                    "If a local solution without a global certificate is acceptable, "
-                    "Model.solve(solver='mip-nlp') accepts this model (outer "
-                    "approximation over local NLP subproblems; status='feasible', "
-                    "no bound/gap)."
-                )
+                raise ValueError(_opaque_integer_refusal(model))
             # A dm.external block whose caller supplied no Hessian cannot answer
             # the NLP path's second-derivative request. Refuse here, naming both
             # fixes, rather than let it fail inside the callback: that failure is
@@ -25640,12 +25764,23 @@ def solve_model(
                         tree.node_lower_bounds(np.asarray(result_ids, dtype=np.int64)),
                         dtype=np.float64,
                     )
-                _taint_floor_internal = min(_taint_floor_internal, float(_taint_pop_lbs[i]))
+                # #2994: the box's own interval enclosure is an equally valid
+                # floor; keep the larger (see ``_sentinel_fathom_enclosure_enabled``).
+                _floor_i = float(_taint_pop_lbs[i])
+                if _sentinel_fathom_enclosure_enabled() and not _interval_bound_past_deadline(
+                    iteration, _deadline
+                ):
+                    _floor_i = max(
+                        _floor_i,
+                        _compute_interval_bound(model, batch_lb[i], batch_ub[i], _obj_negate),
+                    )
+                _taint_floor_internal = min(_taint_floor_internal, _floor_i)
                 logger.debug(
                     "Non-rigorous sentinel fathom at node %d (iteration %d): "
-                    "pop-time bound %.6g kept as a floor of the reported global bound",
+                    "floor %.6g (pop-time bound %.6g) kept under the reported global bound",
                     int(result_ids[i]),
                     iteration,
+                    _floor_i,
                     float(_taint_pop_lbs[i]),
                 )
 
@@ -40726,6 +40861,11 @@ _CRATE_PROOF_MAX_S = 2.0
 #: The same for the ``continuous`` class, which has little left to do once it is proven.
 _CONVEX_LOOK_SHARE = 0.15
 _CONVEX_LOOK_MAX_S = 5.0
+#: The part of a solve's limit after which the early point is looked for before the spatial
+#: search, and not by it. The pass takes 25 ms on the median model and at most a tenth of the
+#: limit, but the search asks for it last: on 24 of MINLPLib's models that this pass has a
+#: point for, the set-up or the first relaxation took all of 30 s.
+_EARLY_POINT_AFTER = 0.05
 #: A coordinate past this stands on a side the user did not write (the EFFECTIVE_INF of
 #: ``Model._withhold_default_box_certificate``).
 _CRATE_OPEN_SIDE = 1e19
@@ -40825,6 +40965,13 @@ def _plainly_nonconvex(model: Model, time_limit: float) -> bool:
         return False
 
 
+def _convexity_budget(time_limit: float) -> float:
+    """Seconds of a solve with this limit that a proof of convexity may take, before the crate
+    is asked and on the routes for convex models alike: with less in front, a model that they
+    solve went to the spatial search (arki0021: 4.6 s for the proof, 6 s here, 4.3 s there)."""
+    return min(max(0.2 * float(time_limit), 0.5), 20.0)
+
+
 def _proved_convex_here(
     model: Model, time_limit: float, gap_tolerance: float = 1e-4, abs_gap_tolerance: float = 1e-6
 ) -> bool:
@@ -40835,13 +40982,14 @@ def _proved_convex_here(
         convexity_charge_scope,
         set_charge_scope_abs_gap_tol,
     )
+    from discopt.convexity_report import proved_convex
 
     try:
         if _convex_but_for_rounding(model):
             return True
         with convexity_charge_scope():
             set_charge_scope_abs_gap_tol(abs_gap_tolerance, gap_tolerance)
-            return model.convexity(time_limit=time_limit).is_convex is True
+            return proved_convex(model, time_limit)
     except Exception as exc:  # as in ``_classify_model_convexity`` (#1520)
         _warn_fallback_once("Convexity detection failed", exc, "treating convexity as unknown")
         return False
@@ -40869,6 +41017,9 @@ def _solve_by_crate(
     lazy_constraints: Optional[Callable] = None,
     incumbent_callback: Optional[Callable] = None,
     cut_callback: Optional[Callable] = None,
+    spent: float = 0.0,
+    keep: Optional[Callable[["EarlySeed"], None]] = None,
+    on_convex: Optional[Callable[[], None]] = None,
 ) -> Optional[SolveResult]:
     """Solve ``model`` with the Rust crate if it belongs to one of its classes.
 
@@ -40891,6 +41042,15 @@ def _solve_by_crate(
     ``cut_callback`` is asked for cuts at the open nodes of a class in :data:`_CRATE_TREES`;
     alone on a MILP, a separator the Rust MILP engine has built in (``native_milp_spec``,
     #2157) is left to ``_solve_milp_simplex(relu_cuts=...)``.
+
+    ``spent`` seconds of the solve's limit were gone before ``time_limit`` began. Where they
+    and what this function takes are a good part of it, the early point is looked for before
+    the spatial search and not by it (:data:`_EARLY_POINT_AFTER`), and ``keep`` is told: the
+    caller has it to report if the solve ends without a point or with a worse one. The search
+    does not hear of it unless it asks, so its nodes are the same.
+
+    ``on_convex`` is called where ``None`` is the answer because the model is convex: the
+    proof then need not be made again.
     """
     from discopt import _rust
 
@@ -40927,6 +41087,13 @@ def _solve_by_crate(
         return _crate_cut_hook(cut_callback, work, t0, cuts_asked)
 
     steers = judged or cut_callback is not None
+    find = None
+    wanted = _tuning().heuristic_runs("early_primal")
+    if wanted and start is None and warm_start is None and not deterministic:
+        # Once: the crate may search in turns.
+        whole = spent + float(time_limit)
+        find = functools.cache(functools.partial(_early_seed, model, whole, left))
+    held_back: Optional["EarlySeed"] = None
     for which in _crate_class_of(model):
         if _highs_engine_named(which):
             continue  # the caller asked for HiGHS, an engine the crate does not have
@@ -40955,20 +41122,27 @@ def _solve_by_crate(
         if which == "convex" and judged and cut_callback is not None:
             continue  # with both the crate has one search for every nonlinear model
         # The routes of a convex MINLP ask no callback about its points or for cuts.
+        if which == "spatial" and find is not None and keep is not None and not steers:
+            gone = spent + time.perf_counter() - t0
+            if gone > _EARLY_POINT_AFTER * (spent + float(time_limit)):
+                held_back = find()
+            if held_back is not None:
+                _setup_clock.disarm()  # to stop now would lose it
+                keep(held_back)
+                if left() <= 0.0:
+                    return _limit_with_point(model, held_back, time.perf_counter() - t0)
         if which == "spatial" and not (steers and not _is_pure_continuous(model)):
             # A convex model keeps the convex routes, which certify it by its multipliers;
             # the spatial search spends the whole limit on arki0019 and the ndcc perspectives.
             prove = left()
             if not deterministic:
-                prove = min(_CONVEX_LOOK_SHARE * prove, _CONVEX_LOOK_MAX_S)
+                prove = min(prove, _convexity_budget(spent + float(time_limit)))
             if not _plainly_nonconvex(model, prove) and _proved_convex_here(
                 model, prove, float(gap_tolerance), abs_gap_tol
             ):
+                if on_convex is not None:
+                    on_convex()
                 return None
-        find = None
-        if which == "spatial" and start is None and warm_start is None and not deterministic:
-            # Once: the crate may search in turns.
-            find = functools.cache(functools.partial(_early_point, model, float(time_limit), left))
         held = 0.0 if debug is None else debug.held
         before = time.perf_counter() - t0
         with _refusing_after_a_callback():
@@ -40980,7 +41154,7 @@ def _solve_by_crate(
                 abs_gap_tol,
                 max_nodes,
                 start,
-                find,
+                None if find is None or which != "spatial" else lambda: _flat_point(find()),
                 warm_start,
                 debug,
                 asked_threads,
@@ -40994,6 +41168,8 @@ def _solve_by_crate(
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
         if result is None:
+            if held_back is not None and left() <= 0.0:
+                return _limit_with_point(model, held_back, time.perf_counter() - t0)
             continue
         if result.root_time is not None:
             result.root_time += before  # what the classes asked first took
@@ -41022,20 +41198,21 @@ def _solve_by_crate(
     return None
 
 
-def _early_point(
+def _early_seed(
     model: Model, time_limit: float, left: Callable[[], float]
-) -> Optional[list[float]]:
+) -> Optional["EarlySeed"]:
     """The verified point of :mod:`discopt._early_primal`, or ``None``.
 
     The crate asks for it where its own search has found none (``waterno2_12``); most
-    models do not need it.
+    models do not need it. ``time_limit`` is the whole solve's.
     """
     from discopt import _early_primal
     from discopt._relax.convexity.rules import _run_with_deep_recursion
     from discopt._relax.factorable_reform import _max_expr_node_count
     from discopt.modeling.core import objective_sense_sign
 
-    budget = min(_early_primal.budget_seconds(time_limit), 0.5 * left())
+    most = 0.5 * left()
+    budget = min(_early_primal.budget_seconds(time_limit), most)
     if budget <= 0.0:
         return None
     depth = _max_expr_node_count(model)
@@ -41043,11 +41220,31 @@ def _early_point(
         _early_primal.run,
         model,
         deadline=time.perf_counter() + budget,
+        latest=time.perf_counter() + most,
         maximize=objective_sense_sign(model) < 0,
     )
     # Always on a thread with a deep stack: the crate calls from one of its own.
-    seed = _run_with_deep_recursion(call, depth_need=min(4000 + 8 * depth, 1_000_000))
+    return _run_with_deep_recursion(call, depth_need=min(4000 + 8 * depth, 1_000_000))
+
+
+def _flat_point(seed: Optional["EarlySeed"]) -> Optional[list[float]]:
     return None if seed is None else np.asarray(seed.x, dtype=np.float64).tolist()
+
+
+def _limit_with_point(model: Model, seed: "EarlySeed", wall: float) -> SolveResult:
+    """The answer of a solve whose limit ran out before a search, but not before ``seed``."""
+    from discopt._early_primal import seed_as_result_x
+
+    return SolveResult(
+        status="time_limit",
+        objective=seed.objective,
+        x=seed_as_result_x(seed, model),
+        wall_time=wall,
+        node_count=0,
+        bound_valid=False,
+        algorithm_route="none: no engine ran; early primal point, then time_limit in the set-up",
+        termination="time_limit",
+    )
 
 
 def _logic_as_rows(model: Model, method: str = "big-m") -> Optional[Model]:
@@ -41627,9 +41824,11 @@ def _crate_single_solve(model: Model, raw: Mapping[str, Any], result: SolveResul
         part = np.asarray(raw["rows"][at : at + size], dtype=np.float64)
         duals[name] = part if size > 1 else part.reshape(())
         at += size
+    x_flat = np.asarray(raw["x"], dtype=np.float64)
+    lower, upper = _without_bound_residue(model, x_flat, raw["lower"], raw["upper"])
     result.constraint_duals = duals or None
-    result.bound_duals_lower = _unpack_bound_duals(model, raw["lower"])
-    result.bound_duals_upper = _unpack_bound_duals(model, raw["upper"])
+    result.bound_duals_lower = _unpack_bound_duals(model, lower)
+    result.bound_duals_upper = _unpack_bound_duals(model, upper)
     if raw["at_domain_end"] is not None:
         # The multiplier is of ``x >= 2`` for a ``log(x - 2)``, which the model has nowhere.
         logger.warning(
@@ -41671,9 +41870,13 @@ def _crate_vertex(model: Model, raw: Mapping[str, Any], result: SolveResult) -> 
         duals[name] = part.reshape(shape if size > 1 else ())
         at += size
     reduced = np.asarray(raw["reduced"], dtype=np.float64)
+    x_flat = np.asarray(raw["x"], dtype=np.float64)
+    lower, upper = _without_bound_residue(
+        model, x_flat, np.maximum(reduced, 0.0), np.maximum(-reduced, 0.0)
+    )
     result.constraint_duals = duals or None
-    result.bound_duals_lower = _unpack_bound_duals(model, np.maximum(reduced, 0.0))
-    result.bound_duals_upper = _unpack_bound_duals(model, np.maximum(-reduced, 0.0))
+    result.bound_duals_lower = _unpack_bound_duals(model, lower)
+    result.bound_duals_upper = _unpack_bound_duals(model, upper)
     result.convex_fast_path = True
     result.bound_source = "lp_dual"
     result.root_bound = result.root_gap = result.root_time = None

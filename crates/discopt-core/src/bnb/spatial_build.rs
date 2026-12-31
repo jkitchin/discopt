@@ -1174,6 +1174,32 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
     }
 }
 
+/// The values of `s^k e^(a s + b)` for `s` in `on`, with `k > 0` and `a` not 0.
+///
+/// It turns only at `s = 0` and `s = -k / a`, and goes to 0 where the exponent goes to `-inf`:
+/// `x e^x` is at least `-1/e` for every `x`. The product of the two ranges has no lower end
+/// there, and no split of `x` gives the open part one.
+fn power_exp_range(on: Iv, k: i32, a: f64, b: f64) -> Iv {
+    let value = |s: Iv, exponent: Iv| iv_mul(iv_pow_of(s, k, true), iv_exp(exponent));
+    let at = |s: f64| match s.is_infinite() {
+        true if a * s < 0.0 => (0.0, 0.0),
+        true => iv_pow_of((s, s), k, true),
+        false => value((s, s), iv_add(iv_mul((a, a), (s, s)), (b, b))),
+    };
+    let hull = |p: Iv, q: Iv| (p.0.min(q.0), p.1.max(q.1));
+    let mut out = hull(at(on.0), at(on.1));
+    if on.0 <= 0.0 && 0.0 <= on.1 {
+        out = hull(out, (0.0, 0.0));
+    }
+    let k = f64::from(k);
+    let turn = iv_div((-k, -k), a);
+    if turn.0 <= on.1 && on.0 <= turn.1 {
+        out = hull(out, value(turn, iv_add((-k, -k), (b, b))));
+    }
+    // An end that overflowed says no more than the largest number.
+    (out.0.min(f64::MAX), out.1.max(-f64::MAX))
+}
+
 /// Enclosure of `atom` over the part of `a` in its domain. An end of `a` may be infinite.
 pub(super) fn atom_range(atom: Univariate, a: Iv) -> Iv {
     let f = match atom {
@@ -1338,15 +1364,28 @@ impl Lift<'_, '_> {
                     .iter()
                     .map(|&(ch, e)| iv_power(self.argument(ch, Univariate::Pow(e)), e))
                     .collect();
-                if parts.len() > FOLD_WIDTH {
+                let out = if parts.len() > FOLD_WIDTH {
                     balanced(parts, iv_mul)
                 } else {
                     parts[1..].iter().fold(parts[0], |a, &b| iv_mul(a, b))
+                };
+                match self.power_exp(factors) {
+                    Some((scale, own)) => {
+                        let own = iv_mul(scale, own);
+                        (out.0.max(own.0), out.1.min(own.1))
+                    }
+                    None => out,
                 }
             }
         };
         self.bounds[node] = Some(out);
         out
+    }
+
+    /// `c^k` and the range of `s^k e^(a s + b)` for factors that are their product.
+    fn power_exp(&mut self, factors: &[(NodeId, f64)]) -> Option<(Iv, Iv)> {
+        let t = power_times_exp(self.canon, factors).filter(|_| open_side_terms())?;
+        Some((t.scale, power_exp_range(self.bounds(t.s), t.k, t.a, t.b)))
     }
 
     /// The range of `node` as the argument of `atom`: its enclosure, or a smaller one that
@@ -1681,6 +1720,8 @@ impl Lift<'_, '_> {
         // Positive integer powers of one variable collect in `vars`, their scales in
         // `scale`; the rest stay factors. A quotient keeps every factor.
         let mut scale = 1.0;
+        // What `scale` stands for, which it is rounded from.
+        let mut taken: Iv = (1.0, 1.0);
         let mut vars: Vec<(usize, i32)> = Vec::new();
         let mut parts: Vec<(Form, Iv)> = Vec::with_capacity(factors.len());
         let mut general = Vec::new();
@@ -1704,6 +1745,7 @@ impl Lift<'_, '_> {
             match (f.terms[..].as_ref(), int_exp(e)) {
                 (&[(j, c)], Some(n)) if f.cst == 0.0 && j < self.n_orig => {
                     scale *= c.powi(n);
+                    taken = iv_mul(taken, iv_power((c, c), f64::from(n)));
                     match vars.iter_mut().find(|v| v.0 == j) {
                         Some(v) => v.1 += n,
                         None => vars.push((j, n)),
@@ -1742,7 +1784,16 @@ impl Lift<'_, '_> {
         if scale != 1.0 {
             // `w` is the product without its scale, which the form carries.
             let whole = parts.iter().map(|p| p.1).reduce(iv_mul);
-            (self.lo[w], self.hi[w]) = whole.expect("a product has factors");
+            let (lo, hi) = whole.expect("a product has factors");
+            // The range of the whole product, over what was taken out of `w`. How the product
+            // is read (`power_times_exp`) says nothing on where its scale went: the range of
+            // `(c x)^4 e^(-(c x)^2)` was once the box of `x^4 e^(-(c x)^2)`, and cut the
+            // optimum off for `c < 1`.
+            let own = match self.power_exp(factors) {
+                Some((c, own)) => iv_mul(iv_mul(c, own), iv_power(taken, -1.0)),
+                None => EVERYTHING,
+            };
+            (self.lo[w], self.hi[w]) = (lo.max(own.0), hi.min(own.1));
         }
         self.fold(w, parts)?;
         Ok(Form {
@@ -1938,6 +1989,56 @@ fn entropy_argument(canon: &Canon<'_>, factors: &[(NodeId, f64)]) -> Option<Node
     }
 }
 
+/// `c` and `t` of a node `c t + b`, with its `b`; `t` is the node itself where it is no such.
+fn one_term(canon: &Canon<'_>, node: NodeId) -> (f64, NodeId, f64) {
+    match &canon.nodes[node] {
+        Node::Sum(terms, b) if terms.len() == 1 => (terms[0].0, terms[0].1, *b),
+        _ => (1.0, node, 0.0),
+    }
+}
+
+/// `c^k s^k e^(a s + b)` with a whole `k > 0`.
+struct PowerExp {
+    /// `c^k`, one value where it is exact.
+    scale: Iv,
+    s: NodeId,
+    k: i32,
+    a: f64,
+    b: f64,
+}
+
+/// The factors as a [`PowerExp`]. `s` may be a power itself, as in `x^2 e^(-x^2)`.
+fn power_times_exp(canon: &Canon<'_>, factors: &[(NodeId, f64)]) -> Option<PowerExp> {
+    let &[first, second] = factors else {
+        return None;
+    };
+    let read = |(base, p): (NodeId, f64), (f, e): (NodeId, f64)| {
+        let Node::Call(Func::Exp, u) = canon.nodes[f] else {
+            return None;
+        };
+        let (a, t, b) = one_term(canon, u);
+        let (c, own, shift) = one_term(canon, base);
+        let whole = |k: f64| int_exp(k).filter(|&k| k > 0);
+        let found = |c: f64, s, k: i32, a, b| PowerExp {
+            scale: iv_power((c, c), f64::from(k)),
+            s,
+            k,
+            a,
+            b,
+        };
+        let out = match canon.nodes[t] {
+            _ if own == t && shift == 0.0 => found(c, t, whole(p)?, a, b),
+            _ if base == u => found(1.0, base, whole(p)?, 1.0, 0.0),
+            Node::Pow(under, m) if under == base && (p / m) * m == p => {
+                found(1.0, t, whole(p / m)?, a, b)
+            }
+            _ => return None,
+        };
+        (e == 1.0 && out.a != 0.0 && out.a.is_finite() && out.b.is_finite()).then_some(out)
+    };
+    read(first, second).or_else(|| read(second, first))
+}
+
 // ---------------------------------------------------------------------------
 // Linear forms of the declared constraints
 // ---------------------------------------------------------------------------
@@ -2079,17 +2180,53 @@ pub(super) fn poly(canon: &Canon<'_>, node: NodeId) -> Option<Poly> {
     }
 }
 
+/// The polynomial part of `obj`, and its other terms with their factors.
+fn goal_parts(canon: &Canon<'_>, obj: NodeId) -> Option<(Poly, Vec<(f64, NodeId)>)> {
+    if let Some(all) = poly(canon, obj) {
+        return Some((all, Vec::new()));
+    }
+    if !open_side_terms() {
+        return None;
+    }
+    let Node::Sum(terms, c) = &canon.nodes[obj] else {
+        return Some((Poly::new(), vec![(1.0, obj)]));
+    };
+    let mut acc = Poly::from([(vec![], (*c, *c))]);
+    let mut others = Vec::new();
+    for &(k, ch) in terms {
+        let Some(own) = poly(canon, ch) else {
+            others.push((k, ch));
+            continue;
+        };
+        for (m, v) in own {
+            poly_add(&mut acc, m, exact_mul((k, k), v));
+        }
+        if acc.len() > MAX_FLOOR_TERMS {
+            return None;
+        }
+    }
+    Some((acc, others))
+}
+
 /// The separable minorant of `sign * objective` over the box (see
-/// [`crate::bnb::obj_floor`]), or `None` when the objective is not a sum of
-/// one-variable monomials and bilinears.
+/// [`crate::bnb::obj_floor`]), or `None` when the polynomial part of the objective is not a
+/// sum of one-variable monomials and bilinears. `forms` has the columns of its other terms.
 fn objective_floor(
     canon: &Canon<'_>,
     obj: NodeId,
-    sign: f64,
-    offset: f64,
+    forms: &[Option<Rc<Form>>],
+    (sign, offset): (f64, f64),
     (lo, hi): (&[f64], &[f64]),
 ) -> Option<ObjFloor> {
+    let (polynomial, others) = goal_parts(canon, obj)?;
     let mut constant = 0.0;
+    let mut columns = Vec::new();
+    for (k, node) in others {
+        let form = forms[node].as_ref()?;
+        let k = (sign * k, sign * k);
+        constant = add_down(constant, exact_mul(k, (form.cst, form.cst)).0);
+        columns.extend((form.terms.iter()).map(|&(j, c)| (j, exact_mul(k, (c, c)))));
+    }
     let mut uni: BTreeMap<usize, Vec<Iv>> = BTreeMap::new();
     let mut add = |v: usize, p: usize, c: Iv| {
         let row = uni.entry(v).or_default();
@@ -2098,7 +2235,7 @@ fn objective_floor(
         }
         row[p] = exact_add(row[p], c);
     };
-    for (m, c) in poly(canon, obj)? {
+    for (m, c) in polynomial {
         let c = if sign < 0.0 { (-c.1, -c.0) } else { c };
         if !(c.0.is_finite() && c.1.is_finite()) {
             return None;
@@ -2142,11 +2279,14 @@ fn objective_floor(
         }
         terms.push((v, out));
     }
-    let finite = constant.is_finite() && terms.iter().flat_map(|t| &t.1).all(|c| c.is_finite());
-    (finite && !terms.is_empty()).then_some(ObjFloor {
+    let finite = constant.is_finite()
+        && terms.iter().flat_map(|t| &t.1).all(|c| c.is_finite())
+        && (columns.iter()).all(|(_, c): &(usize, Iv)| c.0.is_finite() && c.1.is_finite());
+    (finite && !(terms.is_empty() && columns.is_empty())).then_some(ObjFloor {
         constant,
         offset,
         terms,
+        columns,
     })
 }
 
@@ -2599,6 +2739,20 @@ fn poles_share() -> bool {
     })
 }
 
+/// `DISCOPT_OPEN_SIDE_TERMS`: what a term over a variable without a bound is worth.
+/// `s^k e^(a s + b)` has its own range ([`power_exp_range`]), and an objective with other terms
+/// beside a polynomial has the floor of the polynomial plus the ranges of their columns
+/// ([`objective_floor`]). Default ON, `0` gives the product of the ranges and no floor:
+/// `min x e^x` and `min e^x + x^4 - x^2 / 2` over all `x` then have no bound at any node.
+/// Performance-plan section 298 has the measurement.
+fn open_side_terms() -> bool {
+    static F: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *F.get_or_init(|| match std::env::var("DISCOPT_OPEN_SIDE_TERMS") {
+        Err(_) => true,
+        Ok(v) => not_zero("DISCOPT_OPEN_SIDE_TERMS", &v),
+    })
+}
+
 /// Whether `value`, that of the switch `name`, is empty or `1`, and not `0`.
 pub(super) fn not_zero(name: &str, value: &str) -> bool {
     match value.trim() {
@@ -2927,7 +3081,7 @@ fn finish(
         .collect();
     let open = (0..n).any(|j| global_lo[j].abs() >= LP_INF || global_hi[j].abs() >= LP_INF);
     let obj_floor = if open {
-        objective_floor(canon, obj, sense_sign, offset, (lo, hi))
+        objective_floor(canon, obj, &lift.forms, (sense_sign, offset), (lo, hi))
     } else {
         None
     };
@@ -2992,6 +3146,10 @@ mod tests {
         fn pow(&mut self, a: ExprId, p: f64) -> ExprId {
             let p = self.c(p);
             self.op(BinOp::Pow, a, p)
+        }
+        fn neg(&mut self, operand: ExprId) -> ExprId {
+            let op = UnOp::Neg;
+            self.0.add(ExprNode::UnaryOp { op, operand })
         }
         fn call(&mut self, func: MathFunc, arg: ExprId) -> ExprId {
             let args = vec![arg];
@@ -3903,7 +4061,7 @@ mod tests {
         let m = e.model(obj, &[]);
         let mut canon = Canon::new(&m, None);
         let id = canon.canon(m.objective, 0).unwrap();
-        let f = objective_floor(&canon, id, 1.0, 0.0, (&[-9.0; 3], &[9.0; 3])).unwrap();
+        let f = objective_floor(&canon, id, &[], (1.0, 0.0), (&[-9.0; 3], &[9.0; 3])).unwrap();
         for x in [
             [0.0, 0.0, 0.0],
             [1.0, -4.0, 2.0],
@@ -3917,6 +4075,302 @@ mod tests {
                 .sum();
             assert!(f.constant + v <= m.evaluate_objective(&x) + 1e-9);
         }
+    }
+
+    /// `s^k e^(a s + b)` at many points of random intervals, open ones too: none is outside of
+    /// the range, and where the interval is short the range has nothing beside them.
+    #[test]
+    fn a_power_times_an_exponential_has_its_own_range() {
+        let mut state = 7u64;
+        let mut draw = |scale: f64| {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as f64 / f64::from(1u32 << 30) - 1.0) * scale
+        };
+        let (mut held, mut open_ends) = (0, 0);
+        for case in 0..600 {
+            let k = 1 + case % 4;
+            let (a, b) = (draw(3.0), draw(2.0));
+            let (p, q) = (draw(6.0), draw(6.0));
+            let mut on = (p.min(q), p.max(q));
+            match case % 5 {
+                3 => on.0 = f64::NEG_INFINITY,
+                4 => on.1 = f64::INFINITY,
+                _ => {}
+            }
+            let r = power_exp_range(on, k, a, b);
+            let f = |s: f64| s.powi(k) * (a * s + b).exp();
+            let ends = (on.0.max(-200.0), on.1.min(200.0));
+            let (mut least, mut most) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in 0..=2000 {
+                let v = f(ends.0 + (ends.1 - ends.0) * f64::from(i) / 2000.0);
+                let off = 1e-13 * v.abs();
+                assert!(
+                    r.0 <= v + off && v - off <= r.1,
+                    "{v} in {r:?}, {on:?} {k} {a} {b}"
+                );
+                (least, most) = (least.min(v), most.max(v));
+                held += 1;
+            }
+            if on.0.is_finite() && on.1.is_finite() {
+                let far = 1e-4 * (most - least) + 1e-12;
+                assert!(
+                    least - r.0 <= far && r.1 - most <= far,
+                    "{r:?} {least} {most}"
+                );
+            } else {
+                open_ends += usize::from(r.0.is_finite() || r.1.is_finite());
+            }
+        }
+        assert!(held > 1_000_000 && open_ends == 240, "{held} {open_ends}");
+        let whole = power_exp_range(EVERYTHING, 1, 1.0, 0.0);
+        assert!((whole.0 + (-1.0f64).exp()).abs() < 1e-15 && whole.1 > 1e300);
+        // Far out the factors leave the range of the numbers.
+        let far = power_exp_range((-1e90, -1e80), 3, 1.0, 0.0);
+        assert!(far.0 <= 0.0 && far.1 >= 0.0 && far.0 > -1e-30);
+        let up = power_exp_range((1e4, f64::INFINITY), 1, 1.0, 0.0);
+        assert!(up.0 > 1e300 && up.0.is_finite());
+    }
+
+    /// The ways to write such a product, each with the range of its values over all `x`.
+    #[test]
+    fn a_power_times_an_exponential_is_found_as_it_is_written() {
+        let top = (-1.0f64).exp();
+        type Write = fn(&mut E) -> ExprId;
+        let forms: [(Write, Iv); 9] = [
+            (
+                |e| {
+                    let f = e.call(MathFunc::Exp, X);
+                    e.mul(f, X)
+                },
+                (-top, f64::INFINITY),
+            ),
+            (
+                |e| {
+                    let n = e.neg(X);
+                    let f = e.call(MathFunc::Exp, n);
+                    e.mul(n, f)
+                },
+                (-top, f64::INFINITY),
+            ),
+            (
+                |e| {
+                    let n = e.neg(X);
+                    let f = e.call(MathFunc::Exp, n);
+                    e.mul(X, f)
+                },
+                (f64::NEG_INFINITY, top),
+            ),
+            (
+                |e| {
+                    let n = e.neg(X);
+                    let f = e.call(MathFunc::Exp, X);
+                    e.mul(n, f)
+                },
+                (f64::NEG_INFINITY, top),
+            ),
+            (
+                |e| {
+                    let q = e.pow(X, 2.0);
+                    let n = e.neg(q);
+                    let f = e.call(MathFunc::Exp, n);
+                    e.mul(q, f)
+                },
+                (0.0, top),
+            ),
+            (
+                |e| {
+                    let q = e.pow(X, 2.0);
+                    let n = e.neg(q);
+                    let f = e.call(MathFunc::Exp, n);
+                    e.mul(n, f)
+                },
+                (-top, 0.0),
+            ),
+            (
+                |e| {
+                    let two = e.c(2.0);
+                    let d = e.mul(two, X);
+                    let f = e.call(MathFunc::Exp, d);
+                    e.mul(d, f)
+                },
+                (-top, f64::INFINITY),
+            ),
+            (
+                |e| {
+                    let (n, one) = (e.neg(X), e.c(1.0));
+                    let up = e.add(n, one);
+                    let f = e.call(MathFunc::Exp, up);
+                    e.mul(n, f)
+                },
+                (-1.0, f64::INFINITY),
+            ),
+            (
+                |e| {
+                    let one = e.c(1.0);
+                    let up = e.add(X, one);
+                    let f = e.call(MathFunc::Exp, up);
+                    e.mul(up, f)
+                },
+                (-top, f64::INFINITY),
+            ),
+        ];
+        for (k, (write, (lo, hi))) in forms.into_iter().enumerate() {
+            let mut e = E::new();
+            let node = write(&mut e);
+            let m = e.model(node, &[]);
+            let mut canon = Canon::new(&m, None);
+            let id = canon.canon(m.objective, 0).unwrap();
+            let (scale, id, _) = one_term(&canon, id);
+            let Node::Prod(factors) = &canon.nodes[id] else {
+                panic!("form {k} is no product");
+            };
+            let t = power_times_exp(&canon, factors).expect("found");
+            let of_s = enclosed(&canon, t.s);
+            let r = iv_mul(t.scale, power_exp_range(of_s, t.k, t.a, t.b));
+            let r = iv_mul((scale, scale), r);
+            let near = |x: f64, y: f64| {
+                (x - y).abs() < 1e-14 || (y.is_infinite() && x * y.signum() > 1e300)
+            };
+            assert!(near(r.0, lo) && near(r.1, hi), "form {k}: {r:?}");
+            // The kernel's columns have it too, whatever scale they are written with.
+            let mut m = m.clone();
+            (m.variables[0].lb[0], m.variables[0].ub[0]) = EVERYTHING;
+            let spec = build_spatial_spec(&m, &[-1e20; 3], &[1e20; 3], None).unwrap();
+            let floor = (spec.spec.obj_floor.as_ref()).expect("an open side");
+            let least = floor.bound(&spec.spec.global_lo, &spec.spec.global_hi);
+            assert!(near(least, lo) || lo.is_infinite(), "form {k}: {least}");
+        }
+    }
+
+    /// `(c x)^p e^(a (d x)^m + b)` in all the ways its scales can be written: at points of the
+    /// box each lifted column has its value in its box, each row holds, and the cost is the
+    /// objective. The box of a column that holds the product without `c^p` was that of the
+    /// product, so `min -(0.1 x)^4 e^(-(0.1 x)^2)` had the "optimum" 0 and not -1/e.
+    #[test]
+    fn a_scaled_power_times_an_exponential_is_in_the_box_of_its_column() {
+        let scales = [0.1, 0.3, 0.5, 1.0, 3.0, -0.1, -0.7, -2.0, 1e-3, 40.0];
+        let (mut checked, mut products) = (0, 0);
+        for (case, &c) in scales.iter().cycle().take(1200).enumerate() {
+            let d = match case % 4 {
+                0 | 1 => c, // the base of the power and of the exponent are one node
+                2 => -c,
+                _ => scales[(case / 7) % scales.len()],
+            };
+            let p = [1.0, 2.0, 3.0, 4.0, 6.0][(case / 3) % 5];
+            let m = [1.0, 2.0, 3.0][(case / 11) % 3];
+            let a = [-1.0, 0.5, -0.02, 1.0][(case / 13) % 4];
+            let shift = [0.0, 0.0, 1.5][(case / 17) % 3];
+            let mut e = E::new();
+            let (kc, kd, ka, kb) = (e.c(c), e.c(d), e.c(a), e.c(shift));
+            let base = e.mul(kc, X);
+            let inner = e.mul(kd, X);
+            let inner = e.pow(inner, m);
+            let up = e.mul(ka, inner);
+            let up = e.add(up, kb);
+            let (f, q) = (e.call(MathFunc::Exp, up), e.pow(base, p));
+            let node = if case % 2 == 0 {
+                e.mul(q, f)
+            } else {
+                e.mul(f, q)
+            };
+            let node = if case % 5 == 0 { e.neg(node) } else { node };
+            let model = e.model(node, &[]);
+            let ends = [
+                (-2.0, 3.0),
+                (-1.0, 1.0),
+                (0.0, 2.0),
+                (-10.0, 10.0),
+                (0.5, 4.0),
+            ];
+            let b = ends[(case / 19) % 5];
+            let (lo, hi) = ([b.0, -2.0, -2.0], [b.1, 3.0, 3.0]);
+            let Ok(built) = build_spatial_spec(&model, &lo, &hi, None) else {
+                continue; // a value past the largest number of the kernel
+            };
+            let s = &built.spec;
+            products += usize::from(!s.blf_terms.is_empty() || !s.terms.is_empty());
+            for i in 0..=40 {
+                let x = [b.0 + (b.1 - b.0) * f64::from(i) / 40.0, 0.5, 0.5];
+                if a * (d * x[0]).powf(m) + shift > 600.0 {
+                    continue; // past the largest number
+                }
+                let z = lift(s, &x);
+                let what = || format!("({c} x)^{p} e^({a} ({d} x)^{m} + {shift}) at {}", x[0]);
+                for (j, &v) in z.iter().enumerate() {
+                    let slack = 1e-9 * v.abs() + 1e-300;
+                    let (l, h) = (s.global_lo[j], s.global_hi[j]);
+                    let l = if l <= -LP_INF { f64::NEG_INFINITY } else { l };
+                    let h = if h >= LP_INF { f64::INFINITY } else { h };
+                    assert!(
+                        l - slack <= v && v <= h + slack,
+                        "{}: {v:e} {l:e} {h:e} column {j}",
+                        what()
+                    );
+                }
+                for r in &s.fixed_rows {
+                    let terms = r.cols.iter().zip(&r.coeffs).map(|(&j, k)| k * z[j]);
+                    let (act, size) =
+                        terms.fold((0.0, r.rhs.abs()), |(s, m), t: f64| (s + t, m + t.abs()));
+                    assert!(act <= r.rhs + 1e-9 * size, "{}: {act} {}", what(), r.rhs);
+                }
+                let cost: f64 = s.c.iter().zip(&z).map(|(c, z)| c * z).sum::<f64>() + built.offset;
+                let true_cost = model.evaluate_objective(&x);
+                assert!(
+                    (cost - true_cost).abs() <= 1e-9 * true_cost.abs() + 1e-300,
+                    "{}: {cost} {true_cost}",
+                    what()
+                );
+                checked += 1;
+            }
+        }
+        assert!(products > 1000 && checked > 40_000, "{products} {checked}");
+    }
+
+    /// The range of `x`, `-x`, `x^2` or `-x^2` over all `x`.
+    fn enclosed(canon: &Canon<'_>, s: NodeId) -> Iv {
+        match &canon.nodes[s] {
+            Node::Var(_) => EVERYTHING,
+            Node::Pow(b, p) => iv_power(enclosed(canon, *b), *p),
+            Node::Sum(terms, c) => {
+                let (k, t) = terms[0];
+                iv_add(iv_mul((k, k), enclosed(canon, t)), (*c, *c))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The columns of the terms that are no polynomial count with the least of their box, and
+    /// the floor is below the objective at the points of an open box.
+    #[test]
+    fn the_objective_floor_takes_other_terms_by_their_columns() {
+        // x e^x + z^4 - 3 z^2 + 2 e^y - 1
+        let mut e = E::new();
+        let ex = e.call(MathFunc::Exp, X);
+        let first = e.mul(X, ex);
+        let (four, two, three, one) = (e.c(4.0), e.c(2.0), e.c(3.0), e.c(1.0));
+        let z4 = e.op(BinOp::Pow, Z, four);
+        let z2 = e.op(BinOp::Pow, Z, two);
+        let z2 = e.mul(three, z2);
+        let ey = e.call(MathFunc::Exp, Y);
+        let ey = e.mul(two, ey);
+        let obj = e.add(first, z4);
+        let obj = e.op(BinOp::Sub, obj, z2);
+        let obj = e.add(obj, ey);
+        let obj = e.op(BinOp::Sub, obj, one);
+        let mut m = e.model(obj, &[]);
+        for v in &mut m.variables {
+            (v.lb[0], v.ub[0]) = (f64::NEG_INFINITY, f64::INFINITY);
+        }
+        let open = ([f64::NEG_INFINITY; 3], [f64::INFINITY; 3]);
+        let spec = build_spatial_spec(&m, &open.0, &open.1, None).unwrap().spec;
+        let floor = spec.obj_floor.as_ref().expect("a floor");
+        assert_eq!((floor.columns.len(), floor.terms.len()), (2, 1));
+        // -1/e - 9/4 + 0 - 1 in the objective, whose constant the kernel leaves out.
+        let least = floor.bound(&spec.global_lo, &spec.global_hi) + floor.offset;
+        let exact = -(-1.0f64).exp() - 2.25 - 1.0;
+        assert!(least <= exact && exact - least < 1e-5, "{least} {exact}");
     }
 
     /// Random expansions with inexact coefficients, both functions in exact arithmetic.
@@ -3950,7 +4404,7 @@ mod tests {
             let mut canon = Canon::new(&m, None);
             let id = canon.canon(m.objective, 0).unwrap();
             let (lo, hi) = [(-9.0, 9.0), (0.0, 9.0), (-9.0, 0.0)][k % 3];
-            let Some(f) = objective_floor(&canon, id, 1.0, 0.0, (&[lo; 3], &[hi; 3])) else {
+            let Some(f) = objective_floor(&canon, id, &[], (1.0, 0.0), (&[lo; 3], &[hi; 3])) else {
                 panic!("no floor");
             };
             inexact += usize::from(poly(&canon, id).unwrap().values().any(|c| c.0 < c.1));

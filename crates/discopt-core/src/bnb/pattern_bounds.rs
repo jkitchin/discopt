@@ -65,6 +65,8 @@ const MAX_BLOCK: usize = 100;
 /// Largest block whose integers are listed, and most of them.
 const MAX_LISTED_BLOCK: usize = 6;
 const MAX_LISTED: f64 = 20_000.0;
+/// Most terms of a row that [`refuted_on_integers`] reads.
+const MAX_ROW_TERMS: usize = 20_000;
 /// Most LPs, and the largest linear part they are solved for.
 const MAX_LPS: usize = 64;
 const MAX_LP_SIZE: usize = 5000;
@@ -95,6 +97,33 @@ struct Row {
     /// What a point may miss it by.
     slack: f64,
     quad: Option<Quad>,
+}
+
+/// The signs that make a row of this sense `<= 0`.
+fn signs(sense: ConstraintSense) -> impl Iterator<Item = f64> {
+    let list: &[f64] = match sense {
+        ConstraintSense::Le => &[1.0],
+        ConstraintSense::Ge => &[-1.0],
+        ConstraintSense::Eq => &[1.0, -1.0],
+    };
+    list.iter().copied()
+}
+
+impl Row {
+    /// `sign (body - rhs) <= 0`.
+    fn of(canon: &Canon<'_>, (body, rhs): (NodeId, f64), sign: f64, whole: &[bool]) -> Self {
+        let (mut poly, rest) = parts(canon, body, sign);
+        let side = -sign * rhs;
+        let at = poly.entry(vec![]).or_insert((0.0, 0.0));
+        *at = exact_add(*at, (side, side));
+        poly.retain(|_, c| *c != (0.0, 0.0));
+        Row {
+            quad: Quad::of(&poly, whole),
+            poly,
+            rest,
+            slack: ROW_SLACK * rhs.abs().max(1.0),
+        }
+    }
 }
 
 /// The bounds that hold for every point, and whether there is none.
@@ -1082,6 +1111,63 @@ fn periodic(canon: &Canon<'_>, roots: &[NodeId], whole: &[bool]) -> Vec<(usize, 
     out
 }
 
+/// The first row that no integer point of the box keeps, by the quadratic rule alone, on the
+/// rows with a product of two integer variables whose squares are there too.
+///
+/// `100 x^2 + 100 y^2 - 98 x - 98 y - 4 x y` is `-49` at `(0.5, 0.5)` and never negative on
+/// integers, so five of those pairs cannot add up to -1. A search has to refute each of the
+/// `2^10` corners around the middle to say so (MINLPLib `ball_mk4_05`; 20 and 30 variables in
+/// `ball_mk4_10` and `_15`). Only a proof: the box of a model that has a point stays as it is.
+pub fn refuted_on_integers(
+    model: &ModelRepr,
+    deadline: Option<Instant>,
+) -> Result<Option<usize>, BuildRefusal> {
+    if model.variables.iter().any(|v| v.size != 1) {
+        return Ok(None);
+    }
+    let whole: Vec<bool> = (model.variables.iter())
+        .map(|v| v.var_type != VarType::Continuous)
+        .collect();
+    let open = |v: f64| match v.abs() >= LP_INF {
+        true => v.signum() * f64::INFINITY,
+        false => v,
+    };
+    let mut canon = Canon::new(model, deadline);
+    for (i, con) in model.constraints.iter().enumerate() {
+        if !whole.contains(&true) || crate::clock::over(deadline) {
+            break;
+        }
+        let form = (model.arena).quadratic_form_until(con.body, MAX_ROW_TERMS, deadline);
+        let Some(q) = form.map(|f| f.quadratic) else {
+            continue;
+        };
+        let square = |j: usize| q.get(&(j, j)).copied().unwrap_or(0.0);
+        let pair = |&(a, b): &(usize, usize)| {
+            a != b && whole[a] && whole[b] && square(a) * square(b) > 0.0
+        };
+        if !q.keys().any(pair) {
+            continue;
+        }
+        let body = canon.canon(con.body, 0)?;
+        for sign in signs(con.sense) {
+            let row = Row::of(&canon, (body, con.rhs), sign, &whole);
+            let mut w = Work {
+                lo: model.variables.iter().map(|v| open(v.lb[0])).collect(),
+                hi: model.variables.iter().map(|v| open(v.ub[0])).collect(),
+                whole: &whole,
+                empty: false,
+            };
+            if let (Some(quad), true) = (&row.quad, row.rest.is_empty()) {
+                quad.hold(row.slack, 0.0, &mut w);
+            }
+            if w.empty {
+                return Ok(Some(i));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Bounds of `model`, every variable one column, by the rules of this module between
 /// rounds of propagation. `Ok(None)` when the time is up before anything is known. No open side
 /// of the columns `loose` is closed for being of no use
@@ -1120,24 +1206,7 @@ pub fn tighten(
         if crate::clock::over(deadline) {
             return Ok(None);
         }
-        let signs: &[f64] = match con.sense {
-            ConstraintSense::Le => &[1.0],
-            ConstraintSense::Ge => &[-1.0],
-            ConstraintSense::Eq => &[1.0, -1.0],
-        };
-        for &sign in signs {
-            let (mut poly, rest) = parts(&canon, body, sign);
-            let side = -sign * con.rhs;
-            let at = poly.entry(vec![]).or_insert((0.0, 0.0));
-            *at = exact_add(*at, (side, side));
-            poly.retain(|_, c| *c != (0.0, 0.0));
-            rows.push(Row {
-                quad: Quad::of(&poly, &whole),
-                poly,
-                rest,
-                slack: ROW_SLACK * con.rhs.abs().max(1.0),
-            });
-        }
+        rows.extend(signs(con.sense).map(|sign| Row::of(&canon, (body, con.rhs), sign, &whole)));
     }
     let linear: Vec<Option<Linear>> = (model.constraints.iter())
         .map(|c| linear_form(model, c.body))
@@ -1225,7 +1294,7 @@ pub fn tighten(
             break;
         }
         out.dominated
-            .extend(dominate(&rows, &goal, &hidden, &mut w));
+            .extend(dominate(&rows, &goal, &hidden, &mut w, deadline));
         let worth = moved(&before, &w) > 0;
         if !worth {
             break;
@@ -1287,7 +1356,8 @@ fn hold(
         q.hold(row.slack, rest.0, w);
     }
     for &(x, degree) in uses {
-        if w.empty {
+        // Each reads the whole row: one of MINLPLib parabol_p, over 4,000 variables, took 60 s.
+        if w.empty || crate::clock::over(deadline) {
             return;
         }
         if degree >= 2 {
@@ -1334,12 +1404,21 @@ fn hold(
 /// has `A >= 0`, so that a smaller `x` keeps it, or holds for all `x >= U` whatever the other
 /// variables are, a point with `x > U` stays feasible with `x = U`, and is no worse. The second
 /// holds for `A (x - R) <= 0` with `A <= 0` and `U = R`, and for `A < 0` with a bounded `B`.
-fn dominate(rows: &[Row], goal: &Row, hidden: &BTreeSet<usize>, w: &mut Work) -> Vec<usize> {
+fn dominate(
+    rows: &[Row],
+    goal: &Row,
+    hidden: &BTreeSet<usize>,
+    w: &mut Work,
+    deadline: Option<Instant>,
+) -> Vec<usize> {
     let mut out = Vec::new();
     for x in 0..w.lo.len() {
         let ends = (w.lo[x] == f64::NEG_INFINITY, w.hi[x] == f64::INFINITY);
         if hidden.contains(&x) || !(ends.0 || ends.1) {
             continue;
+        }
+        if crate::clock::over(deadline) {
+            break; // each reads every row
         }
         let Some((c, _)) = split(goal, x) else {
             continue;
@@ -1416,4 +1495,93 @@ fn root(a: &Poly, b: &Poly) -> Option<f64> {
         }
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{BinOp, ConstraintRepr, ExprArena, ExprNode, VarInfo};
+
+    /// `min x` with `x y >= 1`, `x >= 0` open above, and `1 <= y <= 2`.
+    fn model() -> ModelRepr {
+        let mut arena = ExprArena::new();
+        let mut ids = Vec::new();
+        for (index, name) in ["x", "y"].into_iter().enumerate() {
+            ids.push(arena.add(ExprNode::Variable {
+                name: name.into(),
+                index,
+                size: 1,
+                shape: vec![],
+            }));
+        }
+        let (op, left, right) = (BinOp::Mul, ids[0], ids[1]);
+        let body = arena.add(ExprNode::BinaryOp { op, left, right });
+        let var = |name: &str, offset, lb, ub| VarInfo {
+            name: name.into(),
+            var_type: VarType::Continuous,
+            offset,
+            size: 1,
+            shape: vec![],
+            lb: vec![lb],
+            ub: vec![ub],
+        };
+        ModelRepr {
+            arena,
+            objective: ids[0],
+            objective_sense: ObjectiveSense::Minimize,
+            constraints: vec![ConstraintRepr {
+                body,
+                sense: ConstraintSense::Ge,
+                rhs: 1.0,
+                name: None,
+            }],
+            variables: vec![var("x", 0, 0.0, f64::INFINITY), var("y", 1, 1.0, 2.0)],
+            n_vars: 2,
+        }
+    }
+
+    /// Each rule reads the whole row for each of its variables, and each row for each open
+    /// side: on MINLPLib parabol_p one call took 60 s of a limit of 30 s.
+    #[test]
+    fn the_rules_stop_at_the_deadline() {
+        let m = model();
+        let mut canon = Canon::new(&m, None);
+        let goal = canon.canon(m.objective, 0).unwrap();
+        let body = canon.canon(m.constraints[0].body, 0).unwrap();
+        let row = |id, sign, side: f64| {
+            let (mut poly, rest) = parts(&canon, id, sign);
+            if side != 0.0 {
+                poly.insert(vec![], (side, side));
+            }
+            Row {
+                poly,
+                rest,
+                slack: 0.0,
+                quad: None,
+            }
+        };
+        let (rows, goal) = ([row(body, -1.0, 1.0)], row(goal, 1.0, 0.0));
+        let whole = [false; 2];
+        let after = |deadline| {
+            let mut w = Work {
+                lo: vec![0.0, 1.0],
+                hi: vec![f64::INFINITY, 2.0],
+                whole: &whole,
+                empty: false,
+            };
+            hold(
+                &rows[0],
+                &[(0, 1), (1, 1)],
+                &canon,
+                &mut None,
+                &mut w,
+                deadline,
+            );
+            let closed = dominate(&rows, &goal, &BTreeSet::new(), &mut w, deadline);
+            (w.lo[0], w.hi[0], closed.len())
+        };
+        let (low, high, closed) = after(None);
+        assert!((low - 0.5).abs() < 1e-9 && high.is_finite() && closed == 1);
+        assert_eq!(after(Some(Instant::now())), (0.0, f64::INFINITY, 0));
+    }
 }

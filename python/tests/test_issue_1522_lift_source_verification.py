@@ -40,6 +40,23 @@ def _prob09() -> Model:
     return m
 
 
+def _prob09_multiplied_out() -> Model:
+    """``_prob09`` with ``e1``'s square multiplied out, for the lift's own test.
+
+    ``DISCOPT_LIFT_EVEN_SUM_POWERS`` (#2994) keeps ``(y - x**2) ** 2`` whole, and
+    with nothing else to lift the pass leaves ``_prob09`` at its 3 columns. This
+    is the body the pass built from the square before #2994, so the ``x**2``
+    column whose allowance the test is about is still appended.
+    """
+    m = Model("prob09")
+    x = m.continuous("x", lb=-2, ub=2)
+    y = m.continuous("y", lb=-2, ub=2)
+    t = m.continuous("t", lb=-100, ub=100)
+    m.subject_to(100 * y**2 - 200 * y * x**2 + 100 * x**4 + (1 - x) ** 2 - t == 0, name="e1")
+    m.minimize(t)
+    return m
+
+
 def _issue_point() -> tuple[np.ndarray, np.ndarray]:
     """``(source point, lifted point)``: the issue's point, with the aux exact."""
     f = 100 * (_Y - _X**2) ** 2 + (1 - _X) ** 2
@@ -54,7 +71,7 @@ def _flat(result, names=("x", "y", "t")) -> np.ndarray:
 def test_lift_alone_accepts_a_point_the_source_rejects():
     """The mechanism itself: the lift's scale-keyed allowance covers the residual."""
     src_model = _prob09()
-    lifted = factorable_reformulate(_prob09())
+    lifted = factorable_reformulate(_prob09_multiplied_out())
     assert [v.name for v in lifted._variables] == ["x", "y", "t", "_fr_aux_0"]
     src, lift = _issue_point()
 

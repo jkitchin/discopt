@@ -148,6 +148,9 @@ def _engines_of_a_rosenbrock_solve(monkeypatch):
     def recorded(self, *args, **kwargs):
         init(self, *args, **kwargs)
         built.append((self.ok, self.decline_reason))
+        idents.update(getattr(self, "col_identities", ()) or ())
+
+    idents: set = set()
 
     monkeypatch.setattr(Engine, "__init__", recorded)
     # The incremental engine is built by the Python spatial tree; keep the solve there.
@@ -157,8 +160,16 @@ def _engines_of_a_rosenbrock_solve(monkeypatch):
     m = dm.Model("rosenbrock")
     x = m.continuous("x", lb=-10, ub=5)
     y = m.continuous("y", lb=-10, ub=10)
-    m.minimize(100 * (y - x**2) ** 2 + (1 - x) ** 2)
+    # Rosenbrock written multiplied out, so the solve keeps the column this test is
+    # about: the monomial ``x**4`` over a box containing zero. Written as the square
+    # ``100 * (y - x**2) ** 2``, ``DISCOPT_LIFT_EVEN_SUM_POWERS`` (#2994) leaves the
+    # model unreformulated and it has no ``x**4`` column at all; the engine then
+    # declines on the even power's own aux column (sound: it falls back to the cold
+    # build), and both tests below would be answered by that decline instead.
+    m.minimize(100 * y**2 - 200 * y * x**2 + 100 * x**4 + (1 - x) ** 2)
     m.solve(max_nodes=3, time_limit=60)
+    # The probe fired: an engine was built over the monomial column under test.
+    assert ("monomial", (0, 4)) in idents, sorted(map(str, idents))
     return built
 
 

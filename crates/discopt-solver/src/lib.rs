@@ -158,6 +158,10 @@ pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
 const RACE_MAX: Duration = Duration::from_secs(5);
 /// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
 const SPARE_MAX: Duration = Duration::from_secs(1);
+/// Nodes for a search from a point moved onto its rows ([`again_from`]), beside twice those of
+/// the search before. On 300 models with a row like `x^2 <= 0`, at gaps of 1e-4, 2e-5 and 1e-6,
+/// a search that closed the gap took 14 at most (`docs/dev/performance-plan.md`, section 301).
+const AGAIN_NODES: usize = 100;
 /// Most time for a first point before the convex method, with a quarter of the whole.
 const FIRST_MAX: Duration = Duration::from_secs(10);
 
@@ -231,7 +235,7 @@ pub fn is_rounded(model: &ModelRepr) -> bool {
 ///
 /// It is for a caller with a method of its own for every other model: nothing is spent on
 /// one but the proof. An answer that is not final ([`SolveStatus::Unresolved`]) is handed
-/// back too, with its valid bound, and no second search is started.
+/// back too, with its valid bound, and no other method is tried.
 pub fn solve_if_convex(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -255,11 +259,11 @@ fn convex_only(
         BuildRefusal { kind, detail }
     })?;
     let model = expanded.as_ref().unwrap_or(whole);
+    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
+    let model = folded.as_ref().unwrap_or(model);
     if linear::is_linear(model) {
         return Ok(None);
     }
-    let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
-    let model = folded.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
@@ -284,8 +288,14 @@ fn convex_only(
     let watching = clock::watch(opts.interrupt.clone());
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
     let reading = poly::until(prove_by);
-    let answer = if_convex(model, &own, prove_by, deadline, how);
+    let alone = how.is_none();
+    let mut answer = if_convex(model, &own, prove_by, deadline, how);
     drop(reading);
+    if let Ok(Some(s)) = answer.as_mut().map(|s| s.as_mut().filter(|_| alone)) {
+        if let Some(p) = point_on_rows(model, s, &own) {
+            *s = again_from(p, model, s.clone(), &remaining(&own, started));
+        }
+    }
     let interrupted = clock::raised();
     drop(watching);
     let mut answer = match answer {
@@ -336,6 +346,10 @@ fn if_convex(
     if let Some(proven) = prove_convex_with(model, more, prove_by)? {
         if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
+        }
+        if let Some(mut answer) = (!outer).then(|| no_integer_point(model, opts)).flatten() {
+            answer.method = SolveMethod::Convex;
+            return Ok(Some(answer));
         }
         return solve(proven, model, opts, how).map(Some);
     }
@@ -447,6 +461,26 @@ fn in_order(
     Ok(found)
 }
 
+/// The answer for a model with a row that no integer point keeps
+/// ([`pattern_bounds::refuted_on_integers`]).
+fn no_integer_point(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    let _part = within("rows over integers");
+    let deadline = opts
+        .time_limit
+        .map(|t| Instant::now() + clock::budget(t / 20));
+    // An expression this has no rule for is no news here: the search may have one.
+    let row = pattern_bounds::refuted_on_integers(model, deadline).ok()??;
+    let mut answer = unstarted(model, opts);
+    if answer.x.is_some() {
+        return None; // a start within the tolerances says otherwise
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!("no integer point keeps row {row}"));
+    }
+    answer.status = SolveStatus::Infeasible;
+    Some(answer)
+}
+
 /// The search on the box that [`pattern_bounds`] leaves. An optimal point of the smaller box
 /// is one of `model`.
 fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
@@ -480,7 +514,7 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
             if found.empty { ", no point" } else { "" }
         ));
     }
-    let mut rest = remaining(opts, started);
+    let rest = remaining(opts, started);
     if found.empty {
         let mut answer = unstarted(model, opts);
         // A start within the tolerances says otherwise: then nothing is claimed.
@@ -490,26 +524,47 @@ fn in_pattern_bounds(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution,
         };
         return Ok(answer);
     }
-    let own = on_box(model, &found, &mut rest.start);
+    let (own, rest) = on_box(model, found, rest);
     let _form = stands_as_it_is(&own, model);
     search_nonlinear(&own, &rest)
 }
 
-/// `model` on the box of `found`, and `start` moved to where it is in there.
-fn on_box(model: &ModelRepr, found: &PatternBounds, start: &mut Option<Vec<f64>>) -> ModelRepr {
+/// `opts` with the caller's points, the start and what the finder finds, moved by `to`. One
+/// with not one value per variable of the `n` stays, for the search to refuse.
+fn with_points_moved(
+    mut opts: SolveOptions,
+    n: usize,
+    to: impl Fn(Vec<f64>) -> Vec<f64> + Send + Sync + 'static,
+) -> SolveOptions {
+    let to = move |x: Vec<f64>| if x.len() == n { to(x) } else { x };
+    opts.start = opts.start.map(&to);
+    opts.finder = opts.finder.map(|f| f.then(move |x| to(x.to_vec())));
+    opts
+}
+
+/// `model` on the box of `found`, and `opts` with the caller's points moved to where they are
+/// in there.
+fn on_box(
+    model: &ModelRepr,
+    found: PatternBounds,
+    opts: SolveOptions,
+) -> (ModelRepr, SolveOptions) {
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
         (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
     }
-    if let Some(x) = start {
+    let ends = |j: usize| (own.variables[j].lb[0], own.variables[j].ub[0]);
+    let closed: Vec<_> = found.dominated.iter().map(|&j| (j, ends(j))).collect();
+    let opts = with_points_moved(opts, model.n_vars, move |mut x| {
         for &(j, turn) in &found.periods {
             x[j] -= turn * ((x[j] - found.lo[j]) / turn).floor();
         }
-        for &j in &found.dominated {
-            x[j] = x[j].clamp(own.variables[j].lb[0], own.variables[j].ub[0]);
+        for &(j, (l, u)) in &closed {
+            x[j] = x[j].clamp(l, u);
         }
-    }
-    own
+        x
+    });
+    (own, opts)
 }
 
 /// By [`discopt_core::bnb::point_check::Completion::loose`].
@@ -590,13 +645,91 @@ fn without_value(model: &ModelRepr, opts: &SolveOptions) -> bool {
 }
 
 fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
     let mut answer = by_method(model, opts)?;
+    if let Some(p) = point_on_rows(model, &answer, opts) {
+        answer = again_from(p, model, answer, &remaining(opts, started));
+    }
     let open = answer.status == SolveStatus::Unresolved && answer.x.is_none();
     if open && without_value(model, opts) {
         answer.status = SolveStatus::Infeasible;
         answer.bound = None;
     }
     Ok(answer)
+}
+
+/// The point of an optimal answer moved onto the rows it misses within their tolerance, if the
+/// bound does not close the gap on it there (#2999).
+///
+/// Next to a row without a slope on its boundary, `x^2 <= 0`, a miss of 8e-9 is an error of
+/// 9e-5 in `x`, and that can be more of the objective than the gap. The answer is then right
+/// for the model with its tolerances and for no caller who moves the point, as
+/// `Model.solve()` does: it had to withdraw the proof.
+fn point_on_rows(model: &ModelRepr, s: &Solution, opts: &SolveOptions) -> Option<CheckedPoint> {
+    let (SolveStatus::Optimal, Some(x), Some(bound)) = (s.status, &s.x, s.bound) else {
+        return None;
+    };
+    if linear::is_linear(model) {
+        return None;
+    }
+    let check = PointCheck::new(model).ok()?;
+    let mut check = (check.switched(opts.switched))
+        .on_the_way(true)
+        .completed(opts.completion.clone());
+    let p = check.check(x).ok()?;
+    let moved = check.cleaned(&p)?;
+    let off = match model.objective_sense {
+        ObjectiveSense::Minimize => moved.objective - bound,
+        ObjectiveSense::Maximize => bound - moved.objective,
+    };
+    let gap = opts.abs_gap.max(opts.rel_gap * moved.objective.abs());
+    (off > gap).then_some(moved)
+}
+
+/// `first`, or the answer of a search that starts from `p`, its point on the rows, and counts
+/// every point where the move onto the rows brings it, if that one closes the gap.
+///
+/// The cutoff of `first` was a value that no point on the rows has, and it cut them off. The
+/// tree keeps its rows to a tolerance as well and may never come near the value of `p`, so the
+/// search has a number of nodes and `first` stands where they do not do.
+fn again_from(
+    p: CheckedPoint,
+    model: &ModelRepr,
+    mut first: Solution,
+    opts: &SolveOptions,
+) -> Solution {
+    let nodes = AGAIN_NODES.saturating_add(first.nodes.saturating_mul(2));
+    let own = SolveOptions {
+        max_nodes: nodes.min(opts.max_nodes.saturating_sub(first.nodes)),
+        start: Some(p.x),
+        on_the_way: true,
+        first_point: None,
+        memory: None,
+        ..opts.clone()
+    };
+    if own.max_nodes == 0 || own.time_limit.is_some_and(|t| t.is_zero()) {
+        return first;
+    }
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "the point is worth {} on its rows, which leaves the gap open: the search goes on \
+             from there",
+            p.objective
+        ));
+    }
+    let _part = within("from the point on its rows");
+    // An error is no news of the model: the first search had it whole.
+    let Ok(second) = by_method(model, &own) else {
+        return first;
+    };
+    if second.status == SolveStatus::Optimal && point_on_rows(model, &second, opts).is_none() {
+        return combine(first, second, model.objective_sense);
+    }
+    first.nodes += second.nodes;
+    first.rejected_points += second.rejected_points;
+    first.local_calls += second.local_calls;
+    first.local_improvements += second.local_improvements;
+    first
 }
 
 /// [`search`] by the first method that takes the model.
@@ -658,7 +791,8 @@ fn fall_back(s: &mut Solution, p: CheckedPoint, opts: &SolveOptions) {
 
 /// Take back that the model is infeasible, if `s` says so, as `p` is a point of it. Then
 /// nothing is known of a bound. A point that needs no tolerance shows a wrong proof: a defect
-/// of the method, which a debug build does not survive.
+/// of the method, which a debug build does not survive, or of the rows that a caller wrote for
+/// the nodes, which [`cuts::CutsAtNodes::solve`] finds out.
 pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &SolveOptions) {
     if s.status != SolveStatus::Infeasible {
         return;
@@ -671,7 +805,7 @@ pub(crate) fn withdraw_infeasible(s: &mut Solution, p: &CheckedPoint, opts: &Sol
     if let Some(log) = &opts.log {
         log.line(&what);
     }
-    debug_assert!(off > 0.0, "{what}");
+    debug_assert!(off > 0.0 || cuts::rest_on_rows(), "{what}");
     s.status = SolveStatus::Unresolved;
     s.refuted = Some(s.method);
     (s.bound, s.root_bound, s.infeasible_how) = (None, None, None);
@@ -730,7 +864,12 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
             None if opts.extra.pattern_bounds => {
                 return in_pattern_bounds(model, &remaining(opts, started))
             }
-            None => return search_nonlinear(model, &remaining(opts, started)),
+            None => {
+                return match no_integer_point(model, opts) {
+                    Some(answer) => Ok(answer),
+                    None => search_nonlinear(model, &remaining(opts, started)),
+                }
+            }
         },
     };
     if first.status != SolveStatus::Unresolved {
@@ -1284,8 +1423,13 @@ fn spatial(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let mut opts = opts.clone();
-    let smaller = closed_sides(model, &opts).map(|found| on_box(model, &found, &mut opts.start));
+    let (smaller, opts) = match closed_sides(model, opts) {
+        Some(found) => {
+            let (own, opts) = on_box(model, found, opts.clone());
+            (Some(own), opts)
+        }
+        None => (None, opts.clone()),
+    };
     let _form = smaller.as_ref().map(|own| stands_as_it_is(own, model));
     let model = smaller.as_ref().unwrap_or(model);
     // The search needs the time more.
@@ -1293,14 +1437,12 @@ fn spatial(
         .time_limit
         .and_then(|t| started.checked_add(clock::budget(t / 10)));
     let half = symmetry::halved(model, loose(&opts), share);
-    let mut own = remaining(&opts, started);
+    let own = remaining(&opts, started);
     let Some(half) = half else {
         return solve_spatial_with(model, &own, Some(local));
     };
-    own.start = own.start.map(|x| match x.len() == model.n_vars {
-        true => half.mirror(x),
-        false => x,
-    });
+    let flips = half.flips.clone();
+    let own = with_points_moved(own, model.n_vars, move |x| symmetry::mirror(&flips, x));
     let _part = within("half of the box, the rest is its mirror image");
     let _form = stands_as_it_is(&half.model, model);
     solve_spatial_with(&half.model, &own, Some(local))
@@ -1399,6 +1541,75 @@ mod tests {
     use discopt_core::expr::{
         BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprNode, IndexSpec, MathFunc, VarInfo,
     };
+
+    /// `min (x - 2)^2 + (y - 2)^2` with `x^2 <= 9 b` and `y <= 3 (1 - b)`, or the maximum of
+    /// the negative. The optimum is 4, at `(0, 2)` and at `(2, 0)`.
+    fn beside_a_square(maximize: bool) -> ModelRepr {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, -3.0, 3.0).unwrap();
+        let y = m.add_var(VarType::Continuous, 0.0, 3.0).unwrap();
+        let b = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+        m.add_constraint(f64::NEG_INFINITY, x * x - 9.0 * b, 0.0)
+            .unwrap();
+        m.add_constraint(f64::NEG_INFINITY, y + 3.0 * b, 3.0)
+            .unwrap();
+        let e = (x - 2.0) * (x - 2.0) + (y - 2.0) * (y - 2.0);
+        let sense = match maximize {
+            true => ObjectiveSense::Maximize,
+            false => ObjectiveSense::Minimize,
+        };
+        m.set_objective(sense, if maximize { -1.0 * e } else { e })
+            .unwrap();
+        crate::kept::Kept::of(&m, None).split().0
+    }
+
+    /// #2999: a point that misses `x^2 <= 0` by 3e-8 is worth 3.9993, and the search closed on
+    /// that value. On its row it is worth 4, which is 1.8 gaps from the bound.
+    #[test]
+    fn a_proof_holds_for_the_point_on_its_rows() {
+        for maximize in [false, true] {
+            let sign = if maximize { -1.0 } else { 1.0 };
+            let model = beside_a_square(maximize);
+            let opts = SolveOptions::default();
+            let once = by_method(&model, &opts).unwrap();
+            assert_eq!(once.status, SolveStatus::Optimal);
+            assert!(sign * once.objective.unwrap() < 4.0 - 4e-4, "{once:?}");
+            assert!(point_on_rows(&model, &once, &opts).is_some());
+
+            let by_convex = solve_if_convex(&model, &opts, None).unwrap().unwrap();
+            for s in [solve(&model, &opts).unwrap(), by_convex] {
+                assert_eq!(s.status, SolveStatus::Optimal);
+                let (value, bound) = (sign * s.objective.unwrap(), sign * s.bound.unwrap());
+                assert!((value - 4.0).abs() < 1e-4, "{s:?}");
+                assert!(bound <= 4.0 + 1e-9 && bound >= 4.0 - 4.1e-4, "{s:?}");
+                assert!(point_on_rows(&model, &s, &opts).is_none());
+                assert!(s.nodes > once.nodes);
+            }
+        }
+    }
+
+    /// #2999: what the first search has proved is not lost where the second does not get there.
+    #[test]
+    fn the_first_answer_stands_without_a_second_proof() {
+        let model = beside_a_square(false);
+        let opts = SolveOptions::default();
+        let once = by_method(&model, &opts).unwrap();
+        let p = point_on_rows(&model, &once, &opts).unwrap();
+        for more in [0, 1] {
+            let few = SolveOptions {
+                max_nodes: once.nodes + more,
+                ..SolveOptions::default()
+            };
+            let s = again_from(p.clone(), &model, once.clone(), &few);
+            assert_eq!(
+                (s.status, s.objective, s.bound, &s.x),
+                (once.status, once.objective, once.bound, &once.x)
+            );
+            assert!(s.nodes >= once.nodes, "{s:?}");
+        }
+        let s = again_from(p, &model, once.clone(), &opts);
+        assert!(s.objective > once.objective && s.nodes > once.nodes);
+    }
 
     /// The multipliers of one local solve prove its point, in either sense.
     #[test]

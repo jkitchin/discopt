@@ -124,9 +124,12 @@ fn is_help(path: &[&str]) -> bool {
     path.iter().any(|p| crate::debug::HELPERS.contains(p))
 }
 
+/// Deterministic, as [`check`] compares two solves to the last bit: by default the convex
+/// search looks for points by the clock, and a machine that stalls finds another one.
 fn few_nodes() -> SolveOptions {
     SolveOptions {
         max_nodes: 120,
+        deterministic: true,
         ..SolveOptions::default()
     }
 }

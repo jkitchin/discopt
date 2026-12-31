@@ -2,9 +2,9 @@
 
 use crate::spec::{Head, Kind, Row, Spec, ALL, E, EASY, F, V};
 
-pub const FAMILIES: [&str; 14] = [
+pub const FAMILIES: [&str; 15] = [
     "lp", "milp", "scaled", "choices", "qp", "cones", "nlp", "minlp", "allops", "poly", "tight",
-    "edits", "wide", "bowls",
+    "edits", "wide", "bowls", "twins",
 ];
 
 /// xorshift64* with a mixed seed.
@@ -50,7 +50,11 @@ impl Dice {
             3 => whole / 2.0,
             _ => ((0.1 + 5.0 * self.unit()) * 100.0).round() / 100.0,
         };
-        if self.chance(0.45) { -v } else { v }
+        if self.chance(0.45) {
+            -v
+        } else {
+            v
+        }
     }
 }
 
@@ -79,6 +83,8 @@ struct Mix {
     wild: f64,
     /// Bodies are sums of squares and exponentials of linear parts, rows are convex.
     convex: bool,
+    /// Nonlinear parts are products of two functions of one inner part.
+    twins: bool,
 }
 
 fn mix(family: &str) -> Mix {
@@ -100,15 +106,60 @@ fn mix(family: &str) -> Mix {
         tight: 0.3,
         wild: 0.1,
         convex: false,
+        twins: false,
     };
     match family {
-        "lp" => Mix { vars: (1, 9), rows: (0, 10), open: 0.4, ..base },
-        "milp" => Mix { vars: (1, 9), rows: (1, 9), whole: 0.7, open: 0.05, ..base },
-        "scaled" => Mix { vars: (2, 8), rows: (1, 8), whole: 0.4, spread: 3.0, open: 0.1, ..base },
-        "choices" => Mix { vars: (2, 8), rows: (0, 4), whole: 0.4, semi: 0.3, choices: true, ..base },
-        "qp" => Mix { vars: (1, 5), rows: (0, 4), whole: 0.3, square: 0.5, ..base },
-        "cones" => Mix { vars: (2, 6), rows: (0, 3), whole: 0.2, cones: 1.0, square: 0.05, ..base },
-        "nlp" => Mix { vars: (1, 3), rows: (0, 3), functions: &EASY, nonlinear: 0.5, ..base },
+        "lp" => Mix {
+            vars: (1, 9),
+            rows: (0, 10),
+            open: 0.4,
+            ..base
+        },
+        "milp" => Mix {
+            vars: (1, 9),
+            rows: (1, 9),
+            whole: 0.7,
+            open: 0.05,
+            ..base
+        },
+        "scaled" => Mix {
+            vars: (2, 8),
+            rows: (1, 8),
+            whole: 0.4,
+            spread: 3.0,
+            open: 0.1,
+            ..base
+        },
+        "choices" => Mix {
+            vars: (2, 8),
+            rows: (0, 4),
+            whole: 0.4,
+            semi: 0.3,
+            choices: true,
+            ..base
+        },
+        "qp" => Mix {
+            vars: (1, 5),
+            rows: (0, 4),
+            whole: 0.3,
+            square: 0.5,
+            ..base
+        },
+        "cones" => Mix {
+            vars: (2, 6),
+            rows: (0, 3),
+            whole: 0.2,
+            cones: 1.0,
+            square: 0.05,
+            ..base
+        },
+        "nlp" => Mix {
+            vars: (1, 3),
+            rows: (0, 3),
+            functions: &EASY,
+            nonlinear: 0.5,
+            ..base
+        },
         "minlp" => Mix {
             vars: (2, 4),
             rows: (0, 4),
@@ -129,7 +180,13 @@ fn mix(family: &str) -> Mix {
             depth: 3,
             ..base
         },
-        "poly" => Mix { vars: (1, 4), rows: (0, 3), whole: 0.3, nonlinear: 0.6, ..base },
+        "poly" => Mix {
+            vars: (1, 4),
+            rows: (0, 3),
+            whole: 0.3,
+            nonlinear: 0.6,
+            ..base
+        },
         "tight" => Mix {
             vars: (2, 4),
             rows: (1, 5),
@@ -173,6 +230,15 @@ fn mix(family: &str) -> Mix {
             convex: true,
             ..base
         },
+        "twins" => Mix {
+            vars: (1, 2),
+            rows: (0, 1),
+            open: 0.2,
+            functions: &EASY,
+            nonlinear: 1.0,
+            twins: true,
+            ..base
+        },
         _ => panic!("no such family: {family}"),
     }
 }
@@ -195,7 +261,9 @@ impl Maker {
         }
         let v = self.dice.number();
         if self.mix.spread > 0.0 && self.dice.chance(0.5) {
-            v * 10.0_f64.powf((2.0 * self.dice.unit() - 1.0) * self.mix.spread).max(1e-9)
+            v * 10.0_f64
+                .powf((2.0 * self.dice.unit() - 1.0) * self.mix.spread)
+                .max(1e-9)
         } else {
             v
         }
@@ -226,7 +294,11 @@ impl Maker {
 
     /// A linear part and, unless `flat`, some convex terms of linear parts.
     fn bowl(&mut self, flat: bool) -> E {
-        let mut parts = if flat || self.dice.chance(0.7) { self.linear() } else { Vec::new() };
+        let mut parts = if flat || self.dice.chance(0.7) {
+            self.linear()
+        } else {
+            Vec::new()
+        };
         for _ in 0..if flat { 0 } else { 1 + self.dice.below(3) } {
             let mut inner = self.linear();
             if self.dice.chance(0.5) {
@@ -245,11 +317,19 @@ impl Maker {
     }
 
     fn body(&mut self) -> E {
-        let mut parts = if self.dice.chance(0.8) { self.linear() } else { Vec::new() };
+        let mut parts = if self.dice.chance(0.8) {
+            self.linear()
+        } else {
+            Vec::new()
+        };
         if self.dice.chance(self.mix.square) {
             for _ in 0..=self.dice.below(3) {
                 let (a, b) = (self.variable(), self.variable());
-                let product = if a == b { E::Pow(Box::new(a), 2.0) } else { E::Mul(vec![a, b]) };
+                let product = if a == b {
+                    E::Pow(Box::new(a), 2.0)
+                } else {
+                    E::Mul(vec![a, b])
+                };
                 let term = self.term(product);
                 parts.push(term);
             }
@@ -270,7 +350,51 @@ impl Maker {
         E::Add(parts)
     }
 
+    /// `t^p f(a t^m + b)`, where `t` is a multiple of a variable, or a line in one. What reads
+    /// such a product as a whole is in no other family: their factors have nothing in common.
+    fn twins(&mut self) -> E {
+        let scale = self.dice.pick(&[0.1, 0.3, 0.5, 1.0, 2.0, 3.0, -0.2, -1.0]);
+        let mut t = E::Mul(vec![E::N(scale), self.variable()]);
+        if self.dice.chance(0.25) {
+            t = E::Add(vec![t, E::N(self.dice.number())]);
+        }
+        let power = |p: f64| {
+            if p == 1.0 {
+                t.clone()
+            } else {
+                E::Pow(Box::new(t.clone()), p)
+            }
+        };
+        let first = power(self.dice.pick(&[1.0, 2.0, 2.0, 3.0, 4.0, 6.0]));
+        let f = if self.dice.chance(0.5) {
+            F::Exp
+        } else {
+            self.dice.pick(self.mix.functions)
+        };
+        let inner = match f {
+            F::Log | F::Sqrt => E::Add(vec![power(2.0), E::N(0.5)]),
+            // Rarely past the largest number.
+            _ => {
+                let m = self.dice.pick(&[1.0, 2.0, 2.0, 4.0]);
+                let a = self.dice.pick(if m == 1.0 {
+                    &[-1.0, 0.25, 1.0]
+                } else {
+                    &[-1.0, -0.5, -0.02]
+                });
+                let inner = E::Mul(vec![E::N(a), power(m)]);
+                match self.dice.chance(0.25) {
+                    true => E::Add(vec![inner, E::N(self.dice.number())]),
+                    false => inner,
+                }
+            }
+        };
+        E::Mul(vec![first, E::f(f, inner)])
+    }
+
     fn nonlinear(&mut self, depth: u32) -> E {
+        if self.mix.twins {
+            return self.twins();
+        }
         if depth == 0 {
             return match self.dice.below(3) {
                 0 => self.variable(),
@@ -358,7 +482,9 @@ impl Maker {
 }
 
 pub fn model(family: &str, seed: u64) -> Spec {
-    let name = family.bytes().fold(7u64, |h, b| h.wrapping_mul(131).wrapping_add(u64::from(b)));
+    let name = family
+        .bytes()
+        .fold(7u64, |h, b| h.wrapping_mul(131).wrapping_add(u64::from(b)));
     // Not every draw has a point in the domain of its functions.
     (0..1000)
         .find_map(|round| attempt(family, seed ^ (name << 20) ^ (round << 50)))
@@ -378,13 +504,29 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
         let lo = d.pick(&[0.0, 0.0, -1.0, -2.0, -5.0, 1.0]);
         let width = d.pick(&[1.0, 2.0, 3.0, 5.0, 10.0, 4.5]);
         let whole = d.chance(m.mix.whole);
-        let mut v = V { kind: if whole { Kind::Int } else { Kind::Real }, lo, hi: lo + width };
+        let mut v = V {
+            kind: if whole { Kind::Int } else { Kind::Real },
+            lo,
+            hi: lo + width,
+        };
         if whole && d.chance(0.5) {
-            v = V { kind: Kind::Bin, lo: 0.0, hi: 1.0 };
+            v = V {
+                kind: Kind::Bin,
+                lo: 0.0,
+                hi: 1.0,
+            };
         } else if d.chance(m.mix.semi) {
             let l = d.pick(&[0.5, 1.0, 2.0]);
-            let kind = if whole { Kind::SemiInt(l) } else { Kind::Semi(l) };
-            v = V { kind, lo: 0.0, hi: l + width.floor() };
+            let kind = if whole {
+                Kind::SemiInt(l)
+            } else {
+                Kind::Semi(l)
+            };
+            v = V {
+                kind,
+                lo: 0.0,
+                hi: l + width.floor(),
+            };
         } else if d.chance(m.mix.open) {
             match d.below(3) {
                 0 => v.lo = -inf,
@@ -408,7 +550,11 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
             _ if d.chance(0.2) => d.pick(&[a, b]),
             _ => a + (b - a) * d.unit(),
         };
-        let t = if v.kind.is_whole() { t.round().clamp(v.lo.ceil(), v.hi.floor()) } else { t };
+        let t = if v.kind.is_whole() {
+            t.round().clamp(v.lo.ceil(), v.hi.floor())
+        } else {
+            t
+        };
         point.push(t);
         vars.push(v);
     }
@@ -440,12 +586,22 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
     if m.dice.chance(m.mix.cones) {
         for _ in 0..=m.dice.below(2) {
             let terms: Vec<E> = (0..=m.dice.below(3)).map(|_| E::Add(m.linear())).collect();
-            let norm = terms.iter().map(|t| t.at(&point).powi(2)).sum::<f64>().sqrt();
+            let norm = terms
+                .iter()
+                .map(|t| t.at(&point).powi(2))
+                .sum::<f64>()
+                .sqrt();
             let head = |least: f64, m: &mut Maker| {
-                let mut parts = if m.dice.chance(0.6) { m.linear() } else { Vec::new() };
+                let mut parts = if m.dice.chance(0.6) {
+                    m.linear()
+                } else {
+                    Vec::new()
+                };
                 let short = least - E::Add(parts.clone()).at(&point);
                 if short > 0.0 || parts.is_empty() {
-                    parts.push(E::N((short.max(0.0) + m.dice.unit()).mul_add(100.0, 0.0).ceil() / 100.0));
+                    parts.push(E::N(
+                        (short.max(0.0) + m.dice.unit()).mul_add(100.0, 0.0).ceil() / 100.0,
+                    ));
                 }
                 E::Add(parts)
             };
@@ -486,7 +642,11 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
             spec.switches.push((b, when, Row { lo, body, hi }));
         }
     }
-    spec.objective = if m.mix.convex { m.bowl(false) } else { m.body() };
+    spec.objective = if m.mix.convex {
+        m.bowl(false)
+    } else {
+        m.body()
+    };
     if m.mix.convex && spec.maximize {
         spec.objective = E::Mul(vec![E::N(-1.0), spec.objective]);
     }
@@ -498,7 +658,9 @@ fn attempt(family: &str, seed: u64) -> Option<Spec> {
     } else if family != "choices" && family != "minlp" && family != "edits" && kept {
         return None;
     }
-    let v = spec.objective.at(spec.planted.as_deref().unwrap_or(&vec![0.5; n]));
+    let v = spec
+        .objective
+        .at(spec.planted.as_deref().unwrap_or(&vec![0.5; n]));
     (v.is_finite() && v.abs() < 1e7 || spec.planted.is_none()).then_some(spec)
 }
 
@@ -561,7 +723,10 @@ pub fn edited(spec: &Spec, dice: &mut Dice) -> Spec {
     body(&mut out.objective, dice);
     for v in &mut out.vars {
         if dice.chance(0.15) && matches!(v.kind, Kind::Real | Kind::Int) {
-            let (lo, hi) = (v.lo + dice.below(3) as f64 - 1.0, v.hi + dice.below(3) as f64 - 1.0);
+            let (lo, hi) = (
+                v.lo + dice.below(3) as f64 - 1.0,
+                v.hi + dice.below(3) as f64 - 1.0,
+            );
             if lo <= hi {
                 (v.lo, v.hi) = (lo, hi);
             }

@@ -322,7 +322,13 @@ from typing import Any, Callable, Optional, Sequence
 import numpy as np
 
 from discopt.modeling.core import Constant, Model, SolveResult
-from discopt.solvers._dfo_common import build_oracle, glce_merit, reported_objective
+from discopt.solvers._dfo_common import (
+    build_oracle,
+    glce_merit,
+    local_nlp_options,
+    no_bound_stats,
+    reported_objective,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -351,6 +357,9 @@ _U_LIMIT = 8.0
 #: feasible point, so this only protects the relaxation's evaluation of infeasible
 #: corners.
 _DOMAIN_EPS = 1e-12
+
+#: ``SolveResult.algorithm_route`` of every solve here.
+_ROUTE = "surrogate: model-based sampling search, no bound"
 
 #: Relative residual above which an RBF "solution" is rejected and refit by least
 #: squares. Applied as ``||A x - rhs|| <= tol * (1 + ||rhs||)`` on the standardized
@@ -1569,7 +1578,7 @@ def _refine_locally(
         result = _solve_continuous(
             model,
             time_limit,
-            None,
+            local_nlp_options(model),
             _time.perf_counter(),
             nlp_solver,
             initial_point=np.asarray(start, dtype=np.float64),
@@ -2017,7 +2026,8 @@ def solve_surrogate(
             wall_time=wall,
             node_count=stats.evals,
             gap_certified=False,
-            solver_stats=stats.as_dict(),
+            solver_stats={**stats.as_dict(), **no_bound_stats("surrogate")},
+            algorithm_route=_ROUTE,
         )
 
     best_value = search.best_feasible_value
@@ -2033,5 +2043,6 @@ def solve_surrogate(
         wall_time=wall,
         node_count=stats.evals,
         gap_certified=False,
-        solver_stats=stats.as_dict(),
+        solver_stats={**stats.as_dict(), **no_bound_stats("surrogate")},
+        algorithm_route=_ROUTE,
     )
