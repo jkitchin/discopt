@@ -10199,37 +10199,6 @@ def _convex_route_exact_milp_first_enabled() -> bool:
     return os.environ.get("DISCOPT_CONVEX_ROUTE_EXACT_MILP_FIRST", "1") != "0"
 
 
-def _warn_convex_route_declined_for_nlp_options(caller_set: list[str], model) -> None:
-    """Say so when NLP options keep a convex MINLP off the #1059 route (#2584).
-
-    The MIP-NLP family runs its NLP subproblems at its own options, so a caller's
-    ``ipopt_options`` / ``pounce_options`` keeps the model on NLP branch-and-bound,
-    which honours them. That is the right call, but nothing said it: the route
-    label read ``nlp-bb ... (convex MINLP, auto-selected)``. Measured on the
-    in-repo ``fac2`` with ``pounce_options={"tol": 1e-9, "constr_viol_tol": 1e-9}``
-    (the #2584 panel, 30 s): ``feasible``, uncertified, in 4.5 s, against
-    ``optimal`` and certified in 1.6 s on the convex route without the options. A
-    GAMS ``discopt.opt`` carrying ``tol`` triggers it. Silent when the model would
-    not have been routed anyway, and for the other options in the list, which
-    name an engine (``nlp_bb=True``, ``strategy``, a callback) and so already are
-    the caller's choice of route.
-    """
-    if "ipopt_options" not in caller_set:
-        return
-    if _convex_minlp_auto_route(model)[0] is None:
-        return
-    import warnings
-
-    warnings.warn(
-        "ipopt_options/pounce_options keep this convexity-certified MINLP off the "
-        "MIP-NLP route (#1059), whose NLP subproblems run at their own options; it is "
-        "solved by NLP branch-and-bound, which honours them but may not certify the "
-        "global optimum the MIP-NLP route would. Drop the NLP options to use that "
-        "route, or pass solver='mip-nlp' to use it with the options ignored.",
-        stacklevel=3,
-    )
-
-
 def _convex_minlp_auto_route(model: Model) -> tuple[Optional[str], str, dict[str, Any]]:
     """Decide whether ``model`` should be solved by the MIP-NLP family (#1059).
 
@@ -16063,8 +16032,9 @@ _GENERIC_PASSTHROUGH_KWARGS: frozenset[str] = frozenset(
 )
 
 
-#: Those of :data:`_GENERIC_PASSTHROUGH_KWARGS` that the default route acts on.
-_DEFAULT_ROUTE_KWARGS: frozenset[str] = frozenset({"obbt_at_root"})
+#: Those of :data:`_GENERIC_PASSTHROUGH_KWARGS` that the default route acts on, with the
+#: value that is the same as leaving them out.
+_DEFAULT_ROUTE_KWARGS: Mapping[str, Any] = {"obbt_at_root": True}
 
 
 def _withhold_local_optimality_certificate(result: SolveResult) -> SolveResult:
@@ -18456,7 +18426,6 @@ def solve_model(
                 + ", ".join(_caller_set)
                 + ")"
             )
-            _warn_convex_route_declined_for_nlp_options(_caller_set, model)
         else:
             _spent = _budget_spent_result("the convex-MINLP auto-route")
             if _spent is not None:
@@ -19233,7 +19202,8 @@ def solve_model(
             sorted(
                 name
                 for name, value in kwargs.items()
-                if name in _GENERIC_PASSTHROUGH_KWARGS - _DEFAULT_ROUTE_KWARGS
+                if name in _GENERIC_PASSTHROUGH_KWARGS
+                and name not in _DEFAULT_ROUTE_KWARGS
                 and value is not None
                 and value is not False
                 and not (isinstance(value, str) and value == "auto")
@@ -21972,7 +21942,7 @@ def solve_model(
         )
     _obbt_known_convex = _root_convexity_known and _root_is_convex
     if (
-        bool(kwargs.get("obbt_at_root", True))
+        bool(kwargs.get("obbt_at_root", _DEFAULT_ROUTE_KWARGS["obbt_at_root"]))
         and model._objective is not None
         and not _obbt_known_convex
         # Skip once the budget is blown (#654): OBBT only shrinks the box, so
@@ -40802,15 +40772,18 @@ _CRATE_GDP_METHODS = frozenset({"big-m", "hull", "mbigm", "auto"})
 _CRATE_TREES = frozenset({"linear", "convex", "logic", "spatial"})
 
 
-def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
-    """Why a call with ``options`` is not one for the crate, or ``None``.
+#: Options with which a caller names an engine, an algorithm or the form that a model's logic
+#: takes: the route is their choice, and no other option moved the solve to it.
+_NAMES_A_ROUTE = frozenset(
+    {"solver", "nlp_bb", "decomposition", "milp_backend", "gdp_method", "highs_options"}
+)
 
-    ``options`` holds what ``Model.solve`` or ``solve_model`` received, by name. One that
-    is not a parameter of ``solve_model`` belongs to another backend or to ``Model.solve``
-    itself; it counts as set unless it is ``None`` or ``False``. A call it declines runs
-    the Python routes that honour the option (the spatial branch and bound by default).
-    """
+
+def _options_not_of_the_crate(options: Mapping[str, Any]) -> list[str]:
+    """The names in ``options`` (as for :func:`_crate_declines`) that are set and that the
+    crate does not honour."""
     params = inspect.signature(solve_model).parameters
+    names = []
     for name, value in options.items():
         if name in _CRATE_HONOURS or value is None:
             continue
@@ -40818,15 +40791,105 @@ def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
             continue
         if name in ("node_callback", "incumbent_callback", "lazy_constraints", "cut_callback"):
             continue  # ``_solve_by_crate`` asks only the classes in ``_CRATE_TREES`` with them
-        default = params[name].default if name in params else False
+        if name in params:
+            default = params[name].default
+        else:
+            default = _DEFAULT_ROUTE_KWARGS.get(name, False)
+            if name in _GENERIC_PASSTHROUGH_KWARGS and isinstance(value, str) and value == "auto":
+                continue  # the default of another solver's option, written out
         if isinstance(value, dict) and not value:
             continue  # an empty dict asks for nothing (#2732)
         if value is default or (isinstance(value, (bool, int, float, str)) and value == default):
             continue
+        names.append(name)
+    return names
+
+
+def _crate_declines(options: Mapping[str, Any]) -> Optional[str]:
+    """Why a call with ``options`` is not one for the crate, or ``None``.
+
+    ``options`` holds what ``Model.solve`` or ``solve_model`` received, by name. One that
+    is not a parameter of ``solve_model`` belongs to another backend or to ``Model.solve``
+    itself; it counts as set unless it is ``None`` or ``False``, or the default that
+    :data:`_DEFAULT_ROUTE_KWARGS` has for it (#3015). A call it declines runs the Python
+    routes that honour the option (the spatial branch and bound by default), and
+    :func:`_warn_off_the_crate` says so.
+    """
+    for name in _options_not_of_the_crate(options):
         return f"option {name}"
     if _solver_tuning_is_set():
         return "a tuning in scope"
     return None
+
+
+#: Options that a caller inside the package sets for its user, who did not write them.
+_OPTIONS_OF_OURS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_OPTIONS_OF_OURS", default=frozenset()
+)
+
+
+@contextlib.contextmanager
+def _options_of_ours(names: Iterable[str]) -> Iterator[None]:
+    """A scope whose solves say nothing of the options ``names``: the package set them."""
+    token = _OPTIONS_OF_OURS.set(frozenset(names))
+    try:
+        yield
+    finally:
+        _OPTIONS_OF_OURS.reset(token)
+
+
+def _options_off_the_crate(model: Model, options: Mapping[str, Any]) -> list[str]:
+    """The options of the caller for which ``model`` is not solved by the crate, by name.
+
+    Empty where they change nothing: where one of them names a route
+    (:data:`_NAMES_A_ROUTE`), where the crate has no class for the model or cannot represent
+    it, and in a solve that another solve makes. To be asked before the solve, which may
+    rewrite the model.
+    """
+    from discopt._repr_cache import readonly_model_repr
+
+    if _CRATE_ASKED.get() is not None:
+        return []
+    names = _options_not_of_the_crate(options)
+    if any(name in _NAMES_A_ROUTE for name in names):
+        return []
+    if _solver_tuning_is_set() or "tuning" in names:
+        asks = [ask for ask in _ambient_tuning_asks() if ask not in names]
+        names += asks or ([] if "tuning" in names else ["tuning"])
+    names = [name for name in names if name not in _OPTIONS_OF_OURS.get()]
+    if not names:
+        return []
+    classes = [which for which in _crate_class_of(model) if not _highs_engine_named(which)]
+    if not classes:
+        return []
+    if classes != ["logic"]:  # whose rows are written first
+        try:
+            readonly_model_repr(model)
+        except _NO_RUST_FORM as exc:
+            logger.debug("the Rust solver cannot represent the model: %s", exc)
+            return []
+    return names
+
+
+def _warn_off_the_crate(names: Sequence[str], route: Optional[str]) -> None:
+    """Say that the options ``names`` moved a solve from the crate to ``route`` (#3019).
+
+    The Python routes honour them and are sound, but they are other algorithms: the number
+    of nodes, the bounds, the time and what an open result holds differ, and only
+    ``algorithm_route`` showed it. The same was said of the engine before the crate (#1678).
+    """
+    if not names or (route is not None and route.startswith("rust-")):
+        return
+    import warnings
+
+    where = "on another route" if route is None else f"on the route {route!r}"
+    warnings.warn(
+        f"The Rust solver, which a plain solve() asks first, does not have the option(s) "
+        f"{', '.join(names)}, so this solve ran {where} instead. The number of nodes, the "
+        "bounds and the time can be very different from those of a solve without them.",
+        UserWarning,
+        skip_file_prefixes=(os.path.dirname(__file__) + os.sep,),
+    )
 
 
 def _highs_engine_named(which: str) -> bool:

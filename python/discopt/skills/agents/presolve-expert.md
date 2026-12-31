@@ -22,7 +22,7 @@ In the default Rust solver (`rust-spatial`, `crates/discopt-core/src/bnb/spatial
 - **Root**: FBBT on the model, then `root_tighten.rs`: propagation and OBBT with the best objective value as a row, and cuts of open sides (variables without a finite bound).
 - **Each node**: `spatial_propagate.rs`, propagation of rows, nonlinear terms and the objective cutoff to a fixed point, without an LP.
 
-On the older routes, `solver.py::solve_model` runs the presolve passes and OBBT at the root and FBBT in the nodes. `m.solve(solver="bb", obbt_at_root=False)` takes such a route and turns its OBBT off; without `solver="bb"` the option has no effect on the default solver.
+On the older routes, `solver.py::solve_model` runs the presolve passes and OBBT at the root and FBBT in the nodes. `m.solve(obbt_at_root=False)` turns its first OBBT pass off. The Rust solver has no such option, so the call runs on the Python tree, with a warning that says so; `True` is the default and changes nothing.
 
 ### Key files (Rust)
 - `crates/discopt-core/src/presolve/mod.rs` - the list of passes; `orchestrator.rs` runs them to a fixed point under a budget.

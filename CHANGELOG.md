@@ -38,6 +38,13 @@ The release procedure that produces these entries is documented in
   whole numbers, and its own test of the gap has no allowance of 1e-9 beside what was asked for.
 - **`max_nodes` is a limit for the whole solve (#3017).** The Rust solver may search a model in more than one form, and each search
   had the full `max_nodes`: up to three times the nodes. They now share it.
+- **`obbt_at_root=True` is the default again (#3015).** Written out, it moved a solve from the Rust solver to the Python tree, and
+  `False` did nothing. Now `True` changes nothing, and `False` runs on the Python tree, which has the pass that it leaves out.
+  `"auto"` for an option of another solver (`milp_solver="auto"`) no longer moves a solve either.
+- **An option that moves a solve off the Rust solver says so (#3019).** `rlt=True`, `presolve=False`, `tuning=...`,
+  `pounce_options=...` and others need the Python routes, with other node counts, bounds and times, and only `algorithm_route`
+  showed it. A `UserWarning` now names the option and the route, once for a call. It replaces the warning about `pounce_options` on
+  a convex MINLP, which named two routes that did not run.
 - **A debugger that writes to a buffer writes no colour codes in a notebook (#3011).** `ReplFrontend.color` decides, and
   `CLICOLOR_FORCE`, which every notebook kernel sets, no longer overrides it. It also says no to `TERM=dumb`.
 

@@ -11957,6 +11957,10 @@ class Model:
             ``convhull_ebd_encoding``, ``use_start_as_incumbent``,
             ``obbt_at_root``, ``obbt_with_cutoff``, ``alphabb_cutoff_obbt``,
             and ``obbt_time_limit``.
+            ``obbt_at_root`` is read without ``solver="amp"`` too: ``False`` leaves out the
+            first OBBT pass of discopt's Python branch and bound. The Rust solver has no such
+            option, so the solve runs there then, with a warning, as for every option that
+            moves a solve off the Rust solver. ``True`` is the default and changes nothing.
             Use ``solver="gurobi"`` to select the optional Gurobi backend for
             LP, MILP, QP, MIQP, QCP, and MIQCP models. Quadratic objectives
             and quadratic constraints use the ``0.5 * x.T @ Q @ x + c.T @ x``
@@ -13364,7 +13368,13 @@ class Model:
         #: routes it does not replace yet go on, and its checked point and bound are merged
         #: into their result below.
         _crate_open: Optional[SolveResult] = None
-        from discopt.solver import _crate_declines, _crate_left_open, _solve_by_crate
+        from discopt.solver import (
+            _crate_declines,
+            _crate_left_open,
+            _options_off_the_crate,
+            _solve_by_crate,
+            _warn_off_the_crate,
+        )
 
         _crate_asked = {
             **kwargs,
@@ -13383,7 +13393,10 @@ class Model:
             "gauss_newton": gauss_newton,
             "sensitivity": sensitivity,
         }
-        if _relaxation_res is None and _crate_declines(_crate_asked) is None:
+        _off_crate: list[str] = []
+        if _relaxation_res is None and _crate_declines(_crate_asked) is not None:
+            _off_crate = _options_off_the_crate(self, _crate_asked)
+        elif _relaxation_res is None:
             _setup_clock.checkpoint("the look at the model for the Rust crate")
             _spent = _time.perf_counter() - _t_solve0
             _kept = min(_EPILOGUE_RESERVE_PASSES * _declared_pass_s, 0.05 * float(time_limit))
@@ -14093,6 +14106,8 @@ class Model:
                         **kwargs,
                     )
                 )
+            if isinstance(result, SolveResult):
+                _warn_off_the_crate(_off_crate, result.algorithm_route)
         finally:
             _HEUR_FIRST_SEED.reset(_hf_token)
             _CRATE_ASKED.reset(_crate_token)
