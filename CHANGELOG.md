@@ -47,6 +47,13 @@ The release procedure that produces these entries is documented in
   the value of that point, `solve()` then moved the point onto the row, and the certificate was withdrawn. The search now goes on
   from the moved point for at most 100 nodes and twice those it took. On 300 such models at the default gap, 11 of the 12 that
   need it are proved and all others are unchanged; no model of the test corpus needs it.
+- **A MILP at the edge of feasibility no longer runs to the time limit (#3021).** Where the rows of a model miss each other by
+  about the size of their tolerances, no node of the search could be closed, and a 300-variable model that HiGHS calls infeasible
+  at the root took all the time it was given. Such a model is now settled at the root: `infeasible`, or `optimal` with a point
+  within the tolerances. A start that is feasible only by the size of its row was dropped by the MILP engine and came back at the
+  time limit as `optimal`, below the bound of the search; its value now limits the search from the beginning.
+- **The `.nl` reader takes an `if` whose condition is a number (#3021).** It is the operand that the number names. Any other
+  condition is refused as before.
 - **`solver="direct"` and `solver="surrogate"` on a `dm.external` block without `hess` print no errors (#3000).** The local solve
   that refines their point asked for second derivatives and failed, up to 33 `ERROR` lines. It approximates them now, so the
   point is refined as well. The warning about the missing bound says that a sampling search has none, and `algorithm_route`

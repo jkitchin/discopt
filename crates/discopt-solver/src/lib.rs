@@ -986,7 +986,7 @@ fn with_point(mut found: Solution, point: &CheckedPoint, sense: ObjectiveSense) 
 
 /// `model` by the MILP `lowered`. `beside` is a point of the model that the search is not told
 /// of: the MILP engine leaves out its presolve and its restarts where it is given a start
-/// (performance plan, section 309). The answer has the better of the two points.
+/// (performance plan, section 310). The answer has the better of the two points.
 fn by_milp(
     model: &ModelRepr,
     lowered: &Lowered,

@@ -269,7 +269,7 @@ jobs:
       - run: cargo test --release -p discopt-solver
       - run: cargo test --release -p discopt-core --test libm_ulps
 
-  # What crates.io would get: both crates are packed and built from the packages alone.
+  # What crates.io would get: the three crates are packed and built from the packages alone.
   rust-package:
     name: Rust crates package
     runs-on: ubuntu-latest
@@ -281,7 +281,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - run: cargo package -p discopt-core -p discopt-solver
+      - run: cargo package -p discopt-core -p discopt-solver -p oximo-discopt
 
   # The Python-free solver as a wasm32-wasip1 module (#2610): one thread, 32-bit
   # `usize`, 1 MB of stack. Release, because the tests solve models; the overflow

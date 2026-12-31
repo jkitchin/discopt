@@ -33940,7 +33940,37 @@ Not covered: one row each of `hadamard_9` and `pedigree_sim2000` was too large t
 
 *Commands.* `DISCOPT_MILP_THREADS=1 discopt-solver -q <model>.nl time_limit=60`, with the experiment's `DISCOPT_DROP_IMPLIED_NL=0|1`. The patch, the count and the logs stay in the scratchpad.
 
-## 307. Open MINLPLib models: where the gaps are, and elimination at larger sizes (2026-12-31)
+## 307. A MILP at the edge of feasibility (2026-12-31, #3021)
+
+A lot-sizing model (300 columns, 60 binary, 165 rows) whose first right side is moved by 7e-5 to 6e-4 in 1634 ran to the time limit, where HiGHS says infeasible at the root. One of the files ended `optimal` there, below the bound of its own search.
+
+**Why.** The exact LP is empty over the whole box, but not past the tolerances of the rows (`1e-6 (1 + |b|)`). So no node was closed by it: each was solved again over its relaxed rows and branched until its integers were set. The heuristics work on the exact rows and find nothing. The start in the files is the optimum of the file next to it. `PointCheck` takes it, by the size of the row, and the engine does not (`1e-6` absolute), so the engine dropped it without a word, and its presolve with it; at the time limit the start came back as the answer.
+
+**Now**, where the ray of a node's exact LP holds on the rows without the cuts, over the whole box that the search was asked about (`node_lp`, `no_point_at_all`):
+1. The proof at `1e-6` absolute (`DISCOPT_MILP_TOL_ROBUST_ABS`) runs at that node, and not only once its integers are set. Section 225 found it harmful at every node; here there is no node that branching settles.
+2. Where it is refused, the search stops (`stop_without_exact_point`) and `discopt-solver` runs it over rows wider by 0.9 of what `PointCheck` lets a point miss them. If those have no point either, the model is infeasible. That is claimed by a proof of its own (`Milp::has_no_point`): the duals of an LP for the least total miss of the rows are a ray, and it is checked on the rows and the box that the caller gave. If it does not hold, or the check refuses the point, the old search runs.
+3. A start that only the check takes is an `objective_cutoff`, so presolve runs, the log shows the start, and "nothing below it" is the proof. So is a point that the first search held when it stopped.
+
+*The files of the issue* (15 s, one thread, three at a time, before and after): nodes 1 and 1; 13,604 (limit, "optimal") and 1; the other three 13,614 to 14,922 (limit) and 1 each, `infeasible`. *The same model with the right side moved from -1e-5 to 0.1*, 13 steps with the start and 13 without: all end, at 3 nodes or fewer but for two at `1e-6` (147 with the start; 4,671 and 2.5 s without, as before: the ray is within the rounding of the check, and a point is found early).
+
+*A class of models* (20 sources with two modes each, 3 demands, two shared resources; the demand passes the supply by `over`, about 1000 in all), nodes before and after on three seeds, at a limit of 5 s:
+
+| over | before | after |
+|---|---|---|
+| 0 | 1 | 1 |
+| 1e-4 | 18,759 to 31,375, no point at the limit | 3, a point within the tolerances |
+| 6e-4 | 1,938 to 6,606 | 4, infeasible |
+| 1.3e-3 | 124 to 2,483 | 1, infeasible |
+
+*Panel.* 191 `.nl` files of the repository, the command, 3 s, one thread, `deterministic=1`, before and after: 181 have the same status, value, bound and nodes, and 10 end at the limit in both. 800 random MILPs, 400 of them moved off a combination of their rows by 1e-7 to 1, with HiGHS beside them: all 400 that are not moved off are unchanged to the node. Of those that are, 7 have another verdict, all `infeasible` for HiGHS: 4 are `infeasible` now, and 3 are `optimal` with a point that the check takes. No model that HiGHS solves is called infeasible.
+
+*Falsified: the stop as a proof (review of #3023).* The first version tested the ray over what the search had left of its box, and called the model infeasible when the search over the wider rows stopped too. An incumbent takes points off that box that are no better, and the engine's incumbent may be one that the check refuses (a row of integers only, missed by 2^-20). So a model with a point was called infeasible. The box as it was before does not repair it alone: cuts may be separated over the smaller box, and a restart has it, and them, for its model. Hence the proof outside of the engine. On 4,000 variants of the reviewer's model (one equality row over 12 binaries), with the optimum by enumeration, the first version was wrong on 219. Now 8,000 have the right optimum. 6,000 random models with a planted point have no wrong verdict, value or bound either, but the stop is rare among them. A plain LP does not give the ray: it ends as `Numerical` where the rows are empty by about their tolerances.
+
+*The cutoff and the gap.* `gap_closed` has no allowance for rounding since #3016, and a cutoff one gap below the start is a bound whose gap may round to more than the gap. With the costs of the second file scaled by 60 factors, 36 had no proof from the MILP engine and went to the spatial search, which proved them in 54 nodes. `one_gap_below` takes the next numbers up until the test holds, and all 60 end at the root.
+
+*Still open*, all the same before and after. 3 of the 800 have no proof. In one, a row of integers only is missed by 1e-7: the engine takes the point, and the check, which allows such a row nothing, does not. In another the LP has points at 1e10 that the rounding of its rows lets in. The third, moved off by 1e-4, ends `unresolved` with a point that the check takes and no bound. And on one model moved off by 1e-6 the answer is 904.12 at the root, where HiGHS has 1031.90: each is a point within the tolerances of its solver, and which of them counts is a matter of 1e-6.
+
+## 308. Open MINLPLib models: where the gaps are, and elimination at larger sizes (2026-12-31)
 
 *Which models.* A model counts as open here if no solver listed on its minlplib.org page has a bound within 1e-4 of the best-known value. `minlplib.solu` does not tell: its `=bestdual=` is the third-best bound. 198 models of the GEKKO-bench set were open. At 30 s the default solve (0.1.0) proves none of them. On five it has a better bound than every solver listed: `ndcc14persp`, `ndcc16persp`, `chain50`, `chain100` and `chain200`.
 
@@ -33974,9 +34004,9 @@ One run each, on 4 cores of which another program used two. The optima are MINLP
 
 **Two files, one problem.** `ndcc14persp` and `ndcc16persp` are `ndcc14` and `ndcc16` with the delay row of each arc in its perspective form. All 252 and 318 linear rows and all bounds are equal, and on each arc both forms allow the same flows and delays, with the switch on and off. Gurobi has closed the plain files, at 110.3275823 and 112.0714830. Their points satisfy the perspective files to 4e-10 and are better than the best ones listed there (111.26974 and 113.5459483), so those two are closed as well, by Gurobi's bound and not by one of ours. They are not in the count below. `pooling_sppa0stp` looks like a third (`pooling_sppa0pq` is closed at the same value); its rows were not compared.
 
-That makes 9 open models with a proof, 6 of them from the solver itself. Section 308 has nine more.
+That makes 9 open models with a proof, 6 of them from the solver itself. Section 309 has nine more.
 
-## 308. Dense 0/1 polynomials: fixing signs (2026-12-31)
+## 309. Dense 0/1 polynomials: fixing signs (2026-12-31)
 
 *Hypothesis.* Where nearly all variables of a 0/1 polynomial meet, elimination takes 2^n and the linear relaxation of the products is worthless (`autocorr_bern50-50` after 10 s: bound -6177600 and a point worth 0, where the optimum is -168296). In variables of -1 and 1 the bound `constant - sum of |other coefficients|` costs a few additions per monomial and rises by itself as fixed variables merge monomials.
 
@@ -34009,13 +34039,13 @@ The gain is on the random models, so it is not one of a benchmark. All 13 values
 
 **`hadamard_6` to `hadamard_9`.** The objective is the determinant of a 0/1 matrix. A search over its rows, with the determinant of their Gram matrix as the bound, proves 9, 32, 56 and 144 in under 40 s. These are the long known maximal determinants (OEIS A003432). That method fits nothing else, so it stays out of the solver. Fixing signs proves `hadamard_6` too, in 5.5 s on two threads.
 
-**The speed was set too low** (corrected in section 309's change). `autocorr_bern50-50` was turned down at a limit of 1500 s and the general search ran to the limit. The estimate was right: six seeds with 400 dives are within 7 % of the mean with 40000. The speed was not: 3.3e9 to 5e9 coefficients per second and thread were measured, and 2e9 was assumed on top of the rule that half of the time has to do. It is 3.5e9 now. With four threads and enough time the solver itself proves `45-45` in 38 s, `50-38` in 244 s and `50-50` in 551 s (the last one beside a build).
+**The speed was set too low** (corrected in section 310's change). `autocorr_bern50-50` was turned down at a limit of 1500 s and the general search ran to the limit. The estimate was right: six seeds with 400 dives are within 7 % of the mean with 40000. The speed was not: 3.3e9 to 5e9 coefficients per second and thread were measured, and 2e9 was assumed on top of the rule that half of the time has to do. It is 3.5e9 now. With four threads and enough time the solver itself proves `45-45` in 38 s, `50-38` in 244 s and `50-50` in 551 s (the last one beside a build).
 
 Open models with a proof: 18, of which 12 come from the solver itself (six `sporttournament`, five `autocorr_bern`, `hadamard_6`), and 11 have no proof elsewhere that is known here.
 
-## 309. Points for 0/1 polynomials that stay open (2026-12-31)
+## 310. Points for 0/1 polynomials that stay open (2026-12-31)
 
-*Found*: of the 40 models of section 308's class that are open after 10 s, not one had the best known value, and the median was 20.9 % away. The tabu search in front of `spins.rs` had better points, but they were dropped with the method when that was turned down.
+*Found*: of the 40 models of section 309's class that are open after 10 s, not one had the best known value, and the median was 20.9 % away. The tabu search in front of `spins.rs` had better points, but they were dropped with the method when that was turned down.
 
 **Now** where both exact methods are turned down, a search for a point gets a twentieth of the time, at most 5 s (`flips.rs`, `thin.rs`). A pool of ten points is mixed (Lu, Glover and Hao 2010). What improves a point depends on the graph:
 
@@ -34039,7 +34069,7 @@ Four proofs take 0.3 to 0.8 s longer, which is the search's share. With its full
 
 **A deadline that was not kept**, found on the way: the path and tableau separators (`highs_cutgen/separators.rs`) had no look at the clock, and at one node of `hadamard_7` the first took 15 s past a limit of 10 s. They now stop between two rows, as the mod-k one does: 24.6 s became 10.2 s. `hadamard_9` (363,000 products of nine variables) still takes 17 s for a limit of 10 s, as before: its log says nothing between reading the model and the end. Why was not looked at.
 
-## 310. Phase equilibrium: functions without a scale, and the rows that link them (2026-12-31)
+## 311. Phase equilibrium: functions without a scale, and the rows that link them (2026-12-31)
 
 *Found*: `ex6_2_5`, `_7` and `_13` (3 or 2 phases, 3 components each, a Gibbs energy over linear balances) are open after 10 s with bounds of -167.5 for -70.75, -1.71 for -0.161 and -0.2165 for -0.2162, and no solver listed for them has closed them to 1e-4 (for `_13` the best listed bound misses that by a hair, at 1.01e-4). They were proved outside the solver by the tangent plane criterion (Michelsen 1982): price the balances at the multipliers of the best point, and show for each phase that its energy lies nowhere below the plane.
 

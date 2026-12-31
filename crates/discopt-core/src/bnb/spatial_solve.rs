@@ -694,7 +694,7 @@ pub struct Extra {
     pub relaxation_milp: bool,
     /// A nonconvex model whose objective and rows grow with a power of a factor on its
     /// variables is solved on the faces of its box (`docs/dev/performance-plan.md`, section
-    /// 310). Read by the solver crate.
+    /// 311). Read by the solver crate.
     pub faces: bool,
 }
 
