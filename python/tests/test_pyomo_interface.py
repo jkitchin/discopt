@@ -7,6 +7,7 @@ not installed (``pip install discopt[pyomo]``).
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 pyo = pytest.importorskip("pyomo.environ")
@@ -601,6 +602,70 @@ def test_constant_constraint_check_refuses_unevaluable_body(p0):
     m.c = pyo.Constraint(expr=pyo.log(m.p) <= 5 if p0 < 0 else m.p <= 5)
     with pytest.raises(ValueError):
         DiscoptSolver._violated_constant_constraints(m)
+
+
+# -- #3028: warmstart=True hands over the values of the Pyomo variables ----------
+
+
+def _warm_lp():
+    m = pyo.ConcreteModel()
+    m.x = pyo.Var(bounds=(0, 10), initialize=3)
+    m.y = pyo.Var(bounds=(0, 10), initialize=4)
+    m.c = pyo.Constraint(expr=m.x + m.y >= 5)
+    m.obj = pyo.Objective(expr=2 * m.x + 3 * m.y)
+    return m, 10.0
+
+
+def _warm_milp():
+    m = pyo.ConcreteModel()
+    m.x = pyo.Var(range(3), domain=pyo.Binary, initialize={0: 1, 1: 0, 2: 1})
+    m.y = pyo.Var(bounds=(0, 4), initialize=0.5)
+    m.c = pyo.Constraint(expr=3 * m.x[0] + 4 * m.x[1] + 2 * m.x[2] + m.y <= 7)
+    m.obj = pyo.Objective(expr=5 * m.x[0] + 6 * m.x[1] + 3 * m.x[2] + 0.5 * m.y, sense=pyo.maximize)
+    return m, 11.0
+
+
+def _warm_minlp():
+    m = _tiny_minlp()
+    m.x.value, m.y.value = 5.0, 1
+    return m, 1.0
+
+
+@pytest.mark.parametrize("build", [_warm_lp, _warm_milp, _warm_minlp])
+def test_warmstart_solves(opt, monkeypatch, build):
+    """The start had the names of the variables as its keys, which ``Model.solve`` refuses, so
+    every warm-started solve of a model with values ended as ``error``."""
+    captured = _spy_solve(monkeypatch)
+    m, optimum = build()
+    given = [v.value for v in m.component_data_objects(pyo.Var)]
+    res = opt.solve(m, warmstart=True)
+    assert res.solver.termination_condition == pyo.TerminationCondition.optimal
+    assert pyo.value(m.obj) == pytest.approx(optimum, abs=1e-5)
+    # The values reached the solver, by the variables that they belong to.
+    seed = captured["initial_solution"]
+    assert sorted(seed.values()) == sorted(map(float, given))
+
+
+def test_warmstart_with_some_values_only(opt, monkeypatch):
+    captured = _spy_solve(monkeypatch)
+    m, optimum = _warm_lp()
+    m.y.value = None
+    res = opt.solve(m, warmstart=True)
+    assert res.solver.termination_condition == pyo.TerminationCondition.optimal
+    assert pyo.value(m.obj) == pytest.approx(optimum, abs=1e-5)
+    assert list(captured["initial_solution"].values()) == [3.0]
+
+
+def test_warmstart_keeps_its_point_where_nothing_better_is_found(opt, monkeypatch):
+    """The seed is the point of the Pyomo model, column by column: with the search cut off at
+    once it is feasible in the model that is solved, and no worse point comes back."""
+    captured = _spy_solve(monkeypatch)
+    m, _ = _warm_milp()
+    opt.solve(m, warmstart=True, options={"max_nodes": 1})
+    seed = captured["initial_solution"]
+    by_bound = {tuple(np.ravel(v.ub)): value for v, value in seed.items()}
+    assert by_bound[(4.0,)] == 0.5  # `y`, the one variable with a bound of 4
+    assert pyo.value(m.obj) >= 5 + 3 + 0.25 - 1e-6
 
 
 if __name__ == "__main__":
