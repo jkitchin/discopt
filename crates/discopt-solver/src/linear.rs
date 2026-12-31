@@ -1586,8 +1586,18 @@ impl Milp {
             let _stop = without_bound(WithoutBound::StopAfter(nodes));
             self.run(run.clone(), opts)
         };
-        // A node limit is not that stop, though the engine may reach it a node early.
-        if first.stop != MilpStop::NoBound {
+        let undecided = match first.stop {
+            MilpStop::NoBound => true,
+            // It ended by itself, and may have left out nodes without a bound.
+            MilpStop::None => match first.status {
+                MilpStatus::Infeasible | MilpStatus::Unbounded => false,
+                MilpStatus::Optimal => !first.bound.is_finite(),
+                MilpStatus::Feasible | MilpStatus::NodeLimit => true,
+            },
+            // A node limit is not that stop, though the engine may reach it a node early.
+            _ => false,
+        };
+        if !undecided {
             return (first, false);
         }
         if self.endless(opts, deadline) {

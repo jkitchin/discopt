@@ -884,6 +884,114 @@ fn a_tie_beside_rows_without_an_exact_point_has_an_answer() {
     }
 }
 
+/// The first search ends by itself without a proof here: a node had no bound that it could prove,
+/// and its points got better for ever, by rounding, up to `x0 = 6.8e17`. That was taken for the end
+/// of the search, and what came after it ran until the time was over.
+#[test]
+fn a_tie_that_the_first_search_leaves_open_has_an_answer() {
+    let models = [
+        (
+            Dense {
+                vars: vec![
+                    FREE,
+                    open(-3.0, INF),
+                    FREE,
+                    (VarType::Binary, 0.0, 1.0),
+                    whole(-INF, 2.0),
+                    open(-INF, -0.5),
+                ],
+                rows: vec![
+                    (-0.1, vec![0.1, 0.0, 0.0, 0.1, 0.0, 0.1], -0.1),
+                    (
+                        0.8999999999999999,
+                        vec![0.1, 0.0, 0.0, 0.0, 1.0, 0.1],
+                        0.8999999999999999,
+                    ),
+                    (-INF, vec![0.0, 0.7, 0.0, -1.0, 0.0, 0.0], 0.7),
+                ],
+                costs: vec![
+                    0.13999999999999999,
+                    -2.0999999999999996,
+                    0.0,
+                    -1.4300000000000002,
+                    0.7,
+                    0.13999999999999999,
+                ],
+            },
+            -1.54,
+        ),
+        (
+            Dense {
+                vars: vec![
+                    FREE,
+                    (VarType::Binary, 0.0, 1.0),
+                    open(1.0, INF),
+                    open(-5.0, INF),
+                    open(-3.5, INF),
+                    FREE,
+                ],
+                rows: vec![
+                    (-INF, vec![0.0, 0.0, 0.1, 1.0, -2.0, 0.0], 2.2),
+                    (-0.55, vec![0.0, 0.0, 0.0, 0.2, 0.0, 0.7], INF),
+                    (-INF, vec![0.1, 4.0, 0.7, 0.0, 0.0, 0.0], 1.15),
+                ],
+                costs: vec![
+                    -0.1,
+                    -3.0,
+                    -0.7699999999999999,
+                    -0.6399999999999999,
+                    1.4,
+                    0.21,
+                ],
+            },
+            -2.855,
+        ),
+    ];
+    for (model, best) in models {
+        has_the_optimum(&model, best);
+    }
+}
+
+/// Solutions that repeat for ever along the integers, `(7, 10, -10)` further in the first model,
+/// with a gap below the best of them: every node has one again and the bound does not move. One
+/// cut closes the gap. It needs ten times the row, or it was thrown away because an integer has no
+/// lower bound.
+#[test]
+fn a_gap_that_no_branching_closes_is_cut() {
+    let periodic = Dense {
+        vars: vec![
+            whole(0.0, INF),
+            whole(-10.0, INF),
+            open(-INF, 3.0),
+            (VarType::Binary, 0.0, 1.0),
+        ],
+        rows: vec![
+            (0.8999999999999999, vec![0.0, -0.3, -0.3, 0.1], INF),
+            (-INF, vec![1.0, 0.0, 0.7, 0.7], 2.0999999999999996),
+        ],
+        costs: vec![-2.0, -0.6, -2.0, -5.7],
+    };
+    has_the_optimum(&periodic, -6.9 + 0.2 / 7.0);
+    let no_lower_bound = Dense {
+        vars: vec![open(-4.0, INF), whole(-INF, 6.0), whole(-INF, 6.0)],
+        rows: vec![(0.8, vec![-3.0, 7.0, -3.0], INF)],
+        costs: vec![-5.5, 14.0, -6.0],
+    };
+    has_the_optimum(&no_lower_bound, -11.0 / 30.0);
+}
+
+/// `best` is found and proven, in few nodes.
+fn has_the_optimum(model: &Dense, best: f64) {
+    let mut m = model.model();
+    m.set_option("max_nodes", INF).unwrap();
+    m.set_option("time_limit", 20.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal, "{best}: {s:?}");
+    assert!(near(s.objective.unwrap(), best, 1e-6), "{best}: {s:?}");
+    assert!(near(s.bound.unwrap(), best, 1e-4), "{best}: {s:?}");
+    assert!(s.nodes <= 1000, "{best}: {} nodes", s.nodes);
+}
+
 /// Three equations over 30 binaries that no tree this small settles. The engine stops a node or
 /// so before the limit, and that was taken for a limit of its own: a second search began, with as
 /// many nodes again.
