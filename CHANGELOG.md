@@ -61,6 +61,10 @@ The release procedure that produces these entries is documented in
   allowed for that with an extra variable, with which it could not prove the row convex, and searched the model as a nonconvex
   one. It now reads from the rows `F <= 100*z` that the quotient is at most 100. A process network of 10 units takes 5 nodes and
   1.3 s where it took 443 nodes and 8.6 s. A quotient without such a row is treated as before.
+- **More pooling models are closed at the root (#3013).** The first local solve of such a model can end at a poor local optimum,
+  and the box is tightened with its value. The search for a point by linear programs, until now only for a model without any
+  point, runs there as well. Of 450 random pooling models 17 take more than one node, where 36 did.
+  `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
 
 ## [0.19.0] - 2026-12-30
 
