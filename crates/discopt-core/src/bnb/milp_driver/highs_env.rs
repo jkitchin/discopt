@@ -180,6 +180,8 @@ pub(super) enum Stop {
     ImprovingSols,
     /// `MilpOptions::max_work` work units.
     Work,
+    /// [`super::stop_without_exact_point`].
+    NoExactPoint,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
@@ -3206,6 +3208,10 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         }
         if self.nodes as usize >= self.node_cap {
             self.stop = Some(Stop::Nodes);
+        } else if super::no_exact_point() {
+            // Before the next one, whose caller may search again: that search is not to find
+            // this answer, which can be one on presolved rows.
+            self.stop = Some(Stop::NoExactPoint);
         } else if self.boundless >= self.lim.boundless_nodes {
             // A worker's stop ends its round, and the coordinator looks at the whole tree.
             self.boundless = 0;

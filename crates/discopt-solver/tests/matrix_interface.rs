@@ -709,14 +709,17 @@ fn a_cost_of_rounding_on_an_integer_does_not_run_for_ever() {
     assert!(s.nodes <= 100, "{} nodes", s.nodes);
 }
 
-/// Models whose costs are their rows times a number, but for the last digit. The rounding of the
-/// decimals decides whether there is an optimum, as told here by exact arithmetic. Each ran until
-/// its time was over.
-#[test]
-fn a_mixed_model_that_ties_but_for_rounding_has_an_answer() {
-    let open = |lo, hi| (VarType::Continuous, lo, hi);
-    let whole = |lo, hi| (VarType::Integer, lo, hi);
-    let bounded = [
+const fn open(lo: f64, hi: f64) -> (VarType, f64, f64) {
+    (VarType::Continuous, lo, hi)
+}
+
+const fn whole(lo: f64, hi: f64) -> (VarType, f64, f64) {
+    (VarType::Integer, lo, hi)
+}
+
+/// Mixed models whose costs tie with their rows but for rounding, with their optima.
+fn ties_with_an_optimum() -> [(Dense, f64); 2] {
+    [
         (
             Dense {
                 vars: vec![whole(4.0, INF), open(-INF, 7.0)],
@@ -746,18 +749,12 @@ fn a_mixed_model_that_ties_but_for_rounding_has_an_answer() {
             },
             -6.65,
         ),
-    ];
-    for (model, best) in bounded {
-        let mut m = model.model();
-        m.set_option("max_nodes", INF).unwrap();
-        m.set_option("time_limit", 20.0).unwrap();
-        let s = m.solve().unwrap();
-        assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
-        assert!(near(s.objective.unwrap(), best, 1e-4), "{s:?}");
-        assert!(near(s.bound.unwrap(), best, 1e-4), "{s:?}");
-        assert!(s.nodes <= 5000, "{} nodes", s.nodes);
-    }
-    let without_end = [
+    ]
+}
+
+/// The same without an optimum: the last digit leaves a direction that goes down for ever.
+fn ties_without_an_end() -> [Dense; 2] {
+    [
         Dense {
             vars: vec![
                 FREE,
@@ -792,14 +789,98 @@ fn a_mixed_model_that_ties_but_for_rounding_has_an_answer() {
             ],
             costs: vec![-0.35, -0.48999999999999994, -0.21, 2.0999999999999996],
         },
-    ];
-    for model in without_end {
+    ]
+}
+
+/// Models whose costs are their rows times a number, but for the last digit. The rounding of the
+/// decimals decides whether there is an optimum, as told here by exact arithmetic. Each ran until
+/// its time was over.
+#[test]
+fn a_mixed_model_that_ties_but_for_rounding_has_an_answer() {
+    for (model, best) in ties_with_an_optimum() {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
+        assert!(near(s.objective.unwrap(), best, 1e-4), "{s:?}");
+        assert!(near(s.bound.unwrap(), best, 1e-4), "{s:?}");
+        assert!(s.nodes <= 5000, "{} nodes", s.nodes);
+    }
+    for model in ties_without_an_end() {
         let mut m = model.model();
         m.set_option("max_nodes", INF).unwrap();
         m.set_option("time_limit", 20.0).unwrap();
         let s = m.solve().unwrap();
         assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
         assert!(s.nodes <= 5000, "{} nodes", s.nodes);
+    }
+}
+
+/// The same beside rows that miss each other by less than their tolerances. The engine stops there,
+/// and the model is searched once more over wider rows, which was a search of its own that went
+/// on for ever: no node had a bound, and nothing asked whether there is an end.
+#[test]
+fn a_tie_beside_rows_without_an_exact_point_has_an_answer() {
+    let uses = [
+        31.0, 29.0, 27.0, 26.0, 23.0, 21.0, 19.0, 17.0, 14.0, 11.0, 7.0, 5.0,
+    ];
+    // `model`, with a flow of two sources to two demands that take `over` too much, and a knapsack.
+    let beside = |mut model: Dense, over: f64| {
+        let (n, all) = (model.vars.len(), model.vars.len() + 4 + uses.len());
+        (model.rows.iter_mut()).for_each(|(_, row, _)| row.resize(all, 0.0));
+        let ends = [
+            (-INF, [0, 1], 500.0),
+            (-INF, [2, 3], 500.0),
+            (500.0, [0, 2], 500.0),
+            (500.0 + over, [1, 3], 500.0 + over),
+        ];
+        for (lo, flows, hi) in ends {
+            let mut row = vec![0.0; all];
+            flows.iter().for_each(|j| row[n + j] = 1.0);
+            model.rows.push((lo, row, hi));
+        }
+        let mut row = vec![0.0; n + 4];
+        row.extend(uses);
+        model.rows.push((-INF, row, 101.5));
+        model.vars.extend([open(0.0, INF); 4]);
+        model.costs.extend([0.0; 4]);
+        for (j, w) in uses.iter().enumerate() {
+            model.vars.push((VarType::Binary, 0.0, 1.0));
+            model.costs.push(-(w + 0.1 * j as f64));
+        }
+        model
+    };
+    let solved = |model: &Dense| {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        let s = m.solve().unwrap();
+        assert!(s.nodes <= 10_000, "{} nodes", s.nodes);
+        s
+    };
+    let nothing = Dense {
+        vars: Vec::new(),
+        rows: Vec::new(),
+        costs: Vec::new(),
+    };
+    let alone = solved(&beside(nothing, 0.0));
+    assert_eq!(alone.status, SolveStatus::Optimal);
+    for over in [0.0, 2.4e-6] {
+        for (model, best) in ties_with_an_optimum() {
+            let s = solved(&beside(model, over));
+            assert_eq!(s.status, SolveStatus::Optimal, "{over}: {s:?}");
+            let best = best + alone.objective.unwrap();
+            assert!(
+                near(s.objective.unwrap(), best, 1e-4),
+                "{over}: {best} {s:?}"
+            );
+            assert!(near(s.bound.unwrap(), best, 1e-4), "{over}: {best} {s:?}");
+        }
+        for model in ties_without_an_end() {
+            let s = solved(&beside(model, over));
+            assert_eq!(s.status, SolveStatus::Unbounded, "{over}: {s:?}");
+        }
     }
 }
 

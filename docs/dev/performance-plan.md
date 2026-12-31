@@ -33939,3 +33939,33 @@ Not covered: one row each of `hadamard_9` and `pedigree_sim2000` was too large t
 **What would reopen it.** A test on the relaxation in place of the box, such as a row whose removal leaves the root bound and the lifted columns of other rows as they are, stated before the run and measured with repeats on these 39 models. The bounds of `powerflow0014r` and `transswitch0009r` are where to look first. The other kinds in the count were not tried: copies are safe to drop and sit in one family, and combinations of equalities need a proof for each row.
 
 *Commands.* `DISCOPT_MILP_THREADS=1 discopt-solver -q <model>.nl time_limit=60`, with the experiment's `DISCOPT_DROP_IMPLIED_NL=0|1`. The patch, the count and the logs stay in the scratchpad.
+
+## 307. A MILP at the edge of feasibility (2026-12-31, #3021)
+
+A lot-sizing model (300 columns, 60 binary, 165 rows) whose first right side is moved by 7e-5 to 6e-4 in 1634 ran to the time limit, where HiGHS says infeasible at the root. One of the files ended `optimal` there, below the bound of its own search.
+
+**Why.** The exact LP is empty over the whole box, but not past the tolerances of the rows (`1e-6 (1 + |b|)`). So no node was closed by it: each was solved again over its relaxed rows and branched until its integers were set. The heuristics work on the exact rows and find nothing. The start in the files is the optimum of the file next to it. `PointCheck` takes it, by the size of the row, and the engine does not (`1e-6` absolute), so the engine dropped it without a word, and its presolve with it; at the time limit the start came back as the answer.
+
+**Now**, where the ray of a node's exact LP holds on the rows without the cuts, over the whole box that the search was asked about (`node_lp`, `no_point_at_all`):
+1. The proof at `1e-6` absolute (`DISCOPT_MILP_TOL_ROBUST_ABS`) runs at that node, and not only once its integers are set. Section 225 found it harmful at every node; here there is no node that branching settles.
+2. Where it is refused, the search stops (`stop_without_exact_point`) and `discopt-solver` runs it over rows wider by 0.9 of what `PointCheck` lets a point miss them. If those have no point either, the model is infeasible. That is claimed by a proof of its own (`Milp::has_no_point`): the duals of an LP for the least total miss of the rows are a ray, and it is checked on the rows and the box that the caller gave. If it does not hold, or the check refuses the point, the old search runs.
+3. A start that only the check takes is an `objective_cutoff`, so presolve runs, the log shows the start, and "nothing below it" is the proof. So is a point that the first search held when it stopped.
+
+*The files of the issue* (15 s, one thread, three at a time, before and after): nodes 1 and 1; 13,604 (limit, "optimal") and 1; the other three 13,614 to 14,922 (limit) and 1 each, `infeasible`. *The same model with the right side moved from -1e-5 to 0.1*, 13 steps with the start and 13 without: all end, at 3 nodes or fewer but for two at `1e-6` (147 with the start; 4,671 and 2.5 s without, as before: the ray is within the rounding of the check, and a point is found early).
+
+*A class of models* (20 sources with two modes each, 3 demands, two shared resources; the demand passes the supply by `over`, about 1000 in all), nodes before and after on three seeds, at a limit of 5 s:
+
+| over | before | after |
+|---|---|---|
+| 0 | 1 | 1 |
+| 1e-4 | 18,759 to 31,375, no point at the limit | 3, a point within the tolerances |
+| 6e-4 | 1,938 to 6,606 | 4, infeasible |
+| 1.3e-3 | 124 to 2,483 | 1, infeasible |
+
+*Panel.* 191 `.nl` files of the repository, the command, 3 s, one thread, `deterministic=1`, before and after: 181 have the same status, value, bound and nodes, and 10 end at the limit in both. 800 random MILPs, 400 of them moved off a combination of their rows by 1e-7 to 1, with HiGHS beside them: all 400 that are not moved off are unchanged to the node. Of those that are, 7 have another verdict, all `infeasible` for HiGHS: 4 are `infeasible` now, and 3 are `optimal` with a point that the check takes. No model that HiGHS solves is called infeasible.
+
+*Falsified: the stop as a proof (review of #3023).* The first version tested the ray over what the search had left of its box, and called the model infeasible when the search over the wider rows stopped too. An incumbent takes points off that box that are no better, and the engine's incumbent may be one that the check refuses (a row of integers only, missed by 2^-20). So a model with a point was called infeasible. The box as it was before does not repair it alone: cuts may be separated over the smaller box, and a restart has it, and them, for its model. Hence the proof outside of the engine. On 4,000 variants of the reviewer's model (one equality row over 12 binaries), with the optimum by enumeration, the first version was wrong on 219. Now 8,000 have the right optimum. 6,000 random models with a planted point have no wrong verdict, value or bound either, but the stop is rare among them. A plain LP does not give the ray: it ends as `Numerical` where the rows are empty by about their tolerances.
+
+*The cutoff and the gap.* `gap_closed` has no allowance for rounding since #3016, and a cutoff one gap below the start is a bound whose gap may round to more than the gap. With the costs of the second file scaled by 60 factors, 36 had no proof from the MILP engine and went to the spatial search, which proved them in 54 nodes. `one_gap_below` takes the next numbers up until the test holds, and all 60 end at the root.
+
+*Still open*, all the same before and after. 3 of the 800 have no proof. In one, a row of integers only is missed by 1e-7: the engine takes the point, and the check, which allows such a row nothing, does not. In another the LP has points at 1e10 that the rounding of its rows lets in. The third, moved off by 1e-4, ends `unresolved` with a point that the check takes and no bound. And on one model moved off by 1e-6 the answer is 904.12 at the root, where HiGHS has 1031.90: each is a point within the tolerances of its solver, and which of them counts is a matter of 1e-6.

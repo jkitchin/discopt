@@ -439,6 +439,9 @@ enum Operator {
     /// tree of them that leans left.
     Fold(MathFunc),
     Sum,
+    /// Its condition, and then the value where it holds and the one where it does not. The IR
+    /// has no such node: the condition is a number, or the file is refused.
+    If,
 }
 
 impl Operator {
@@ -447,6 +450,7 @@ impl Operator {
         match self {
             Operator::Unary(_) | Operator::Square | Operator::Call(_) => Some(1),
             Operator::Binary(_) => Some(2),
+            Operator::If => Some(3),
             Operator::Fold(_) | Operator::Sum => None,
         }
     }
@@ -454,7 +458,7 @@ impl Operator {
     /// Opcodes from Gay, "Writing .nl Files", 2005, Table 4; o76 to o78 as in Couenne's
     /// nl2e.cpp (OP1POW, OP2POW, OPCPOW).
     fn of(opcode: i32) -> Result<Operator, NlParseError> {
-        use Operator::{Binary, Call, Fold, Square, Sum, Unary};
+        use Operator::{Binary, Call, Fold, If, Square, Sum, Unary};
         // No sound form in the IR: refused, and not replaced by another operator.
         Ok(match opcode {
             0 => Binary(BinOp::Add),
@@ -478,7 +482,7 @@ impl Operator {
             }
             15 => Call(MathFunc::Abs),
             16 => Unary(UnOp::Neg),
-            35 => return Err(NlParseError::UnsupportedOpcode { name: "if", opcode }),
+            35 => If,
             37 => Call(MathFunc::Tanh),
             38 => Call(MathFunc::Tan),
             39 => Call(MathFunc::Sqrt),
@@ -544,6 +548,10 @@ impl Operator {
             Operator::Call(func) => ExprNode::FunctionCall { func, args },
             Operator::Fold(_) => return args[0],
             Operator::Sum => ExprNode::SumOver { terms: args },
+            Operator::If => {
+                let holds = matches!(arena.get(args[0]), ExprNode::Constant(v) if *v != 0.0);
+                return args[if holds { 1 } else { 2 }];
+            }
         };
         arena.intern(node)
     }
@@ -559,6 +567,10 @@ fn parse_expr(
 ) -> Result<ExprId, NlParseError> {
     // Each with the number of operands to come and those read.
     let mut open: Vec<(Operator, usize, Vec<ExprId>)> = Vec::new();
+    let refused = || NlParseError::UnsupportedOpcode {
+        name: "if",
+        opcode: 35,
+    };
     loop {
         let line = reader.next_line()?.trim();
         let mut value = if let Some(rest) = line.strip_prefix('n') {
@@ -574,7 +586,17 @@ fn parse_expr(
             var_nodes[parse_index(rest, var_nodes.len(), "a variable of an expression")?]
         } else if let Some(rest) = line.strip_prefix('o') {
             let opcode = parse_i32(rest)?;
-            let operator = Operator::of(opcode)?;
+            let operator = Operator::of(opcode).map_err(|e| {
+                // Such as the `<` of a condition: it is the `if` that the message is about.
+                let condition = |(op, _, args): &(Operator, usize, Vec<ExprId>)| {
+                    matches!(op, Operator::If) && args.is_empty()
+                };
+                if open.iter().any(condition) {
+                    refused()
+                } else {
+                    e
+                }
+            })?;
             let count = match operator.operands() {
                 Some(count) => count,
                 None => {
@@ -608,6 +630,9 @@ fn parse_expr(
                         func,
                         args: vec![*acc, value],
                     });
+                }
+                (Operator::If, []) if !matches!(arena.get(value), ExprNode::Constant(_)) => {
+                    return Err(refused());
                 }
                 _ => args.push(value),
             }
@@ -3299,13 +3324,13 @@ mod tests {
     }
 
     // ─── C-8: common opcodes o76/o77/o78 (power forms), o11/o12 (min/max),
-    //          o48 (atan2 — refuse), o35 (if — refuse) ─────────────────────
+    //          o48 (atan2 — refuse), o35 (if — refuse, but for a number) ───
     //
     // Pre-fix, every one of these hit the `_ => UnknownOpcode` fallthrough and the
     // parse aborted with a bare "unknown opcode" error, rejecting a large slice of
     // AMPL/Pyomo-exported .nl (AMPL emits o77 for `x**2` routinely, o76 for `x**n`).
     // Fixed opcodes now parse to the correct IR; genuinely unrepresentable ones
-    // (atan2, if) refuse loudly via UnsupportedOpcode (never silent misparse).
+    // (atan2, an if on a variable) refuse loudly via UnsupportedOpcode (never silent misparse).
 
     /// Build a single-objective .nl whose objective is an n-ary op over v0..v{n-1}.
     /// `opcode` is e.g. "o11" (minlist) or "o12" (maxlist).
@@ -3430,8 +3455,66 @@ mod tests {
 
     #[test]
     fn test_o35_if_refused_not_misparsed() {
-        // o35 (OPIFnl): if-then-else; not representable. Refuse loudly.
-        // 3 operands (cond, then, else); the error aborts before they are consumed.
+        // o35 (OPIFnl): if-then-else; not representable. Refuse loudly, whatever the
+        // condition is made of (o29 is `>`), and name the `if`.
+        for condition in ["v0", "o0\nv0\nn1", "o29\nv0\nn0", "o0\no29\nv0\nn0\nn1"] {
+            assert_unsupported(&nl_with_if_obj(condition, "v1", "v2"), "if", 35);
+        }
+        // In an operand of an `if` that is read, it is the operator itself.
+        assert_unsupported(&nl_with_if_obj("n1", "v1", "o13\nv2"), "floor", 13);
+        let inner = "o35\nv0\nv1\nv2";
+        assert_unsupported(&nl_with_if_obj("n1", "v1", inner), "if", 35);
+    }
+
+    /// #3021: the condition is a number, so the `if` is one of its two operands.
+    #[test]
+    fn test_o35_if_with_a_number_is_its_branch() {
+        let mut read = 0;
+        for (condition, holds) in [
+            ("n1", true),
+            ("n-0.5", true),
+            ("s3", true),
+            ("l1", true),
+            ("n0", false),
+            ("n-0", false),
+            ("s0", false),
+        ] {
+            // Not linear where the other operand is read.
+            let model = parse_nl(&nl_with_if_obj(condition, "v0", "o2\nv1\nv1")).unwrap();
+            let value = model.evaluate_objective(&[5.0, 3.0, 0.0]);
+            assert_eq!(value, if holds { 5.0 } else { 9.0 }, "{condition}");
+            assert_eq!(model.arena.is_linear(model.objective), holds, "{condition}");
+            read += 1;
+        }
+        assert_eq!(read, 7);
+        // The operand that is not used is read to its end, and the operators around the `if`
+        // and in it get what is theirs: `v2 - (if 0 then .. else (if 1 then v0 else v1)) * 2`.
+        let inner = "o35\nn1\nv0\nv1";
+        let mut s = nl_with_if_obj("n0", "o54\n3\nv0\nv1\nv2", inner);
+        s = s.replacen("o35\n", "o1\nv2\no2\no35\n", 1);
+        s = s.replace("b\n3\n", "n2\nb\n3\n");
+        let model = parse_nl(&s).unwrap();
+        assert_eq!(model.evaluate_objective(&[5.0, 3.0, 100.0]), 90.0);
+    }
+
+    /// The same in the binary format.
+    #[test]
+    fn test_o35_if_transcodes_with_three_operands() {
+        let mut bytes: Vec<u8> = Vec::new();
+        let number = |v: f64| [&b"n"[..], &v.to_le_bytes()].concat();
+        let int = |c: u8, v: i32| [&[c][..], &v.to_le_bytes()].concat();
+        for part in [int(b'o', 35), number(1.0), int(b'v', 0), int(b'v', 1)] {
+            bytes.extend(part);
+        }
+        let mut out = String::new();
+        let mut cur = BinCursor::new(&bytes, 0);
+        transcode_expr(&mut cur, &mut out).unwrap();
+        assert!(!cur.has_more());
+        assert_eq!(out, "o35\nn1\nv0\nv1\n");
+    }
+
+    /// An objective `if condition then a else b` over `v0`, `v1` and `v2`.
+    fn nl_with_if_obj(condition: &str, a: &str, b: &str) -> String {
         let mut s = String::new();
         s.push_str("g3 1 1 0\n");
         s.push_str(" 3 0 1 0 0\n");
@@ -3444,15 +3527,12 @@ mod tests {
         s.push_str(" 0 0\n");
         s.push_str(" 0 0 0 0 0\n");
         s.push_str("O0 0\n");
-        s.push_str("o35\n");
-        s.push_str("v0\n");
-        s.push_str("v1\n");
-        s.push_str("v2\n");
+        s.push_str(&format!("o35\n{condition}\n{a}\n{b}\n"));
         s.push_str("b\n");
         s.push_str("3\n");
         s.push_str("3\n");
         s.push_str("3\n");
-        assert_unsupported(&s, "if", 35);
+        s
     }
 
     // ─── C-7: defined variables (V segments) are inlined, not discarded ─────
