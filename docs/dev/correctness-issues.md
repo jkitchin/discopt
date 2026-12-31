@@ -1026,6 +1026,8 @@ direct evaluation); named errors for any still-unsupported ones; standing gates.
 - **Gates:** same run as C-7 (shared PR): core 408+4+1 green, clippy clean, fmt
   clean on the file, smoke 478/1-skip, adversarial 10, `incorrect_count`=0.
   PR: (this PR).
+- 2026-12-31 (#3021): `o35` whose condition is a number is read as the operand it names.
+  Any other condition is still the named refusal.
 
 ---
 
