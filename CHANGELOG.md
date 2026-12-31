@@ -32,6 +32,10 @@ The release procedure that produces these entries is documented in
 - **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
   1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
   row's constant, on the side that loosens the row.
+- **A tight gap on a MILP no longer costs the certificate (#3016).** With `gap_tolerance=1e-9` the Rust MILP engine could end with
+  a point that misses its big-M rows by 5e-8, which is within the tolerances and worth more than the gap; `Model.solve` moves the
+  point onto its rows and then withdrew the proof. The engine now solves for the other variables once more with the integers at
+  whole numbers, and its own test of the gap has no allowance of 1e-9 beside what was asked for.
 
 ## [0.19.0] - 2026-12-30
 
