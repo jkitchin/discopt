@@ -33739,3 +33739,39 @@ The rows of the polynomials change the nodes of 11 models that both prove, each 
 Models that end at the time limit in both (20 to 23) are not in the last column. Through `Model.solve()` at the default gap 11 go from `feasible` to `optimal`, and the 254 proved by both have equal values, bounds and nodes. The 11 bounds were compared with optima computed by scipy on the equalities that the squares stand for, and none is above. On the 163 `.nl` files of the repository, 4 s, no second search starts, 133 are proved by both, and all their answers are equal.
 
 *Still open.* At a gap of 1e-6 the model of the issue has no proof, as in 0.18.0.
+
+## 302. Open MINLPLib models: where the gaps are, and elimination at larger sizes (2026-12-31)
+
+*Which models.* A model counts as open here if no solver listed on its minlplib.org page has a bound within 1e-4 of the best-known value. `minlplib.solu` does not tell: its `=bestdual=` is the third-best bound. 198 models of the GEKKO-bench set were open. At 30 s the default solve (0.1.0) proves none of them. On five it has a better bound than every solver listed: `ndcc14persp`, `ndcc16persp`, `chain50`, `chain100` and `chain200`.
+
+*Where the gaps are* (192 of them, 15 s each, from the root bound, the last bound, the nodes and the incumbent):
+
+- The bound does not move in thousands of nodes: `ex8_3_*` (products of flows and mole fractions), `transswitch*p`, `powerflow*p`, `kall_circles*`, `sfacloc*`, `wastepaper*`, `waterno2_*`, `heatexch_gen*`, `ex8_6_*`. More time does not help here; the relaxation lacks something.
+- No bound at all, from an LP that does not finish or variables without a range: `autocorr_bern45` and up, `catmix*`, `glider*`, `nuclear25*`, `eg_*_s`, `ringpack_30*`.
+- 0/1 products whose linear relaxation is weak: `chimera_*`, `faclay*`, `hadamard_*`, `sonet*`, `qapw`, `sporttournament*`.
+- A few nodes and no point: `pooling_spp*`, `crudeoil*`, `multiplants*`.
+
+**`sporttournament*` was no gap of a relaxation.** The model is a polynomial over 0/1 variables without constraints, and the graph of its products is about N/2 + 1 wide along its layers, so elimination solves it. `boolean.rs` had that method and refused N of 36 and more, because it kept the choices of all steps at once and counted the entries of a table once per variable. **Now** (1) the tables hold 16-, 32- or 64-bit integers, whichever the sum of the coefficients allows, (2) the order is split into parts, a first pass keeps only the table at the start of each part, and the choices are made part by part from the end, (3) several threads fill one table, in pieces that the next free thread takes, and (4) the entries and bytes are known before the start and are compared with the time left. No switch: the answer is exact in integers, and the value of the point is asserted to be that of the tables.
+
+| N | optimum | best bound listed | time, threads | memory |
+|---|---|---|---|---|
+| 40 | 746 | 756 | 2.1 s, 1 | |
+| 42 | 850 | 862 | 4.9 s, 1 | 0.44 GB |
+| 44 | 922 | 931.9997 | 7.7 s, 4 | 0.61 GB |
+| 46 | 1034 | 1048 | 18 s, 4 | 0.70 GB |
+| 48 | 1154 | 1170 | 59 s, 2 | 1.00 GB |
+| 50 | 1198 | 1218 | 107 s, 2 | 1.98 GB |
+
+One run each, on 4 cores of which another program used two. The optima are MINLPLib's best points, which are worth exactly these values in integers. A second program, in C and with the same method, has all six values, and a third with another order and another algorithm has 38 (682, known), 40 and 42. No proof in the literature was found for them, which does not say that there is none.
+
+*Panel*: the 112 MINLPLib models without constraints and with only 0/1 variables, the command, 10 s, one thread, one run: main (`776b1347`) proves 65 and the change 71 (`autocorr_bern30-30`, `autocorr_bern35-26`, `autocorr_bern50-25`, `sporttournament36`, `38` and `40`). None is lost and none of the 65 values differs. Main and an earlier build of the change ran in turns, with a time ratio of 0.93 where both prove (0.87 on the 44 that both eliminate; geometric means); the final build ran afterwards, two models at a time, and takes 0.96 of that build's time.
+
+*Falsified on the way: used tables kept for their memory.* Four threads were slower than two (3.9 s against 2.8 s at N = 42), and pages mapped under a lock seemed to be why. Reusing the tables changed nothing (3.9 s). The reason was one fixed share of the table per thread while another program held two cores; small pieces for whoever is free give 2.9 s.
+
+**`ex6_2_5`, `ex6_2_7`, `ex6_2_13`: a dual over the mass balances, not in the solver yet.** The objective is a sum of one function per phase, and only the mass balances, which are linear, tie the phases together. With multipliers on the balances each phase is minimised by itself, over 2 or 3 variables, and the function is homogeneous, so the outer faces of its box are enough. Interval bounds with outward rounding give -70.75349 against the best point -70.75208 (gap 2e-5), -0.1608557 against -0.1608476 (5e-5) and -0.2162202 against -0.2162094 (5e-5), in under a second each. The best bounds listed are off by 57%, 563% and 0.0101%. These are phase-equilibrium problems of a well-known collection, for which special codes have probably had proofs for long; that was not checked.
+
+*The structure is rare.* Of the 155 open models with a `.nl` file under 250 kB, these three are the only ones whose nonlinear blocks have at most 12 variables and are tied by linear rows alone. The dual is a method for that class, not for the others that are open. The nearest are `ndcc*persp` (nonlinear rows over 3 variables on a network).
+
+**Two files, one problem.** `ndcc14persp` and `ndcc16persp` are `ndcc14` and `ndcc16` with the delay row of each arc in its perspective form. All 252 and 318 linear rows and all bounds are equal, and on each arc both forms allow the same flows and delays, with the switch on and off. Gurobi has closed the plain files, at 110.3275823 and 112.0714830. Their points satisfy the perspective files to 4e-10 and are better than the best ones listed there (111.26974 and 113.5459483), so those two are closed as well, by Gurobi's bound and not by one of ours. They are not in the count below. `pooling_sppa0stp` looks like a third (`pooling_sppa0pq` is closed at the same value); its rows were not compared.
+
+That makes 9 open models with a proof, 6 of them from the solver itself.

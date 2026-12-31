@@ -9,6 +9,10 @@
 //!
 //! The coefficients are the exact values of the model's numbers scaled to integers, and
 //! nothing can overflow, so the optimum is one without tolerances.
+//!
+//! What it takes is known before the start: two to the power of the variables each one meets
+//! when it goes. The tables hold the smallest integers that the coefficients allow, several
+//! threads fill one, and the choices are kept for a part of the order at a time ([`Plan`]).
 
 use crate::poly::{exact, Poly};
 use discopt_core::bnb::point_check::PointCheck;
@@ -16,18 +20,28 @@ use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, Solv
 use discopt_core::clock;
 use discopt_core::clock::Instant;
 use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use discopt_core::parallel::threads_available;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::ops::{AddAssign, Range};
+use std::sync::{Arc, Mutex};
 
-/// Most variables a table is over (2^24 numbers are 128 MB).
-const MAX_WIDTH: usize = 24;
-/// Entries of all tables together; a run of it takes some seconds.
-const MAX_CELLS: u64 = 1 << 33;
-/// Entries handled per second, to see before the start that the time is enough.
-const CELLS_PER_SECOND: f64 = 1e9;
-/// Bits for the choices made, all tables together (512 MB).
+/// Most variables a table is over.
+const MAX_WIDTH: usize = 28;
+/// Entries of all tables together.
+const MAX_CELLS: u64 = 1 << 37;
+/// Entries filled per second by one thread, to see before the start that the time is enough:
+/// half of the 5e8 to 6.5e8 measured.
+const CELLS_PER_SECOND: f64 = 3e8;
+/// Bits for the choices of one part of the order (512 MB).
 const MAX_CHOICES: u64 = 1 << 32;
+/// Bytes of the tables and choices held at a time.
+const MAX_BYTES: u64 = 3 << 30;
+/// An entry's place in its table has this many low bits, looked up once for all blocks.
+const BLOCK: usize = 12;
+/// Tables from this size on are filled by several threads.
+const SHARED: usize = 1 << 16;
 /// The scaled coefficients may sum to this.
 const MAX_SUM: i64 = 1 << 62;
 /// The solver's infinity.
@@ -39,7 +53,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let case = Case::of(model)?;
     let (terms, scale) = integers(&case.objective)?;
-    let choice = least(&terms, deadline)?;
+    let choice = least(&terms, deadline, opts.tree_threads())?;
     let mut value = BigRational::zero();
     for (vars, &c) in &terms {
         if vars.iter().all(|v| choice.get(v) == Some(&true)) {
@@ -244,17 +258,29 @@ fn gcd<T: Clone + Zero + std::ops::Rem<Output = T>>(mut a: T, mut b: T) -> T {
     a
 }
 
-/// A function of the variables `of`, bit `k` of the index being the value of `of[k]`.
-struct Table {
+/// The whole numbers a table holds.
+trait Cell: Copy + Ord + Default + AddAssign + TryFrom<i64> + Into<i64> + Send + Sync {}
+impl Cell for i16 {}
+impl Cell for i32 {}
+impl Cell for i64 {}
+
+/// `c`, one of the coefficients whose sum chose the type.
+fn cell<T: Cell>(c: i64) -> T {
+    T::try_from(c).ok().expect("the sum of all fits")
+}
+
+/// A function of the variables at the places `of` in the order, increasing: bit `k` of the
+/// index is the value of `of[k]`. So the one to go next is bit 0 of every table it is in.
+struct Table<T> {
     of: Vec<usize>,
-    cells: Vec<i64>,
+    cells: Vec<T>,
 }
 
 /// The variables in the order they go, and with whom each met when it did.
 type Order = Vec<(usize, Vec<usize>)>;
 
 /// An optimal 0/1 value of each variable, or `None` when it would take too much.
-fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool>> {
+fn least(terms: &Terms, deadline: Option<Instant>, threads: usize) -> Option<HashMap<usize, bool>> {
     let mut meets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for vars in terms.keys() {
         for &v in vars {
@@ -275,96 +301,381 @@ fn least(terms: &Terms, deadline: Option<Instant>) -> Option<HashMap<usize, bool
             m.remove(&most);
         });
     }
-    let (order, cells) = best_order(&whole, &meets, deadline)?;
+    let (order, _) = best_order(&whole, &meets, deadline)?;
+    let steps = Steps::of(&terms, order);
+    let sum: i64 = steps.terms.iter().flatten().map(|t| t.1.abs()).sum();
+    let bytes = match sum {
+        _ if i16::try_from(sum).is_ok() => 2,
+        _ if i32::try_from(sum).is_ok() => 4,
+        _ => 8,
+    };
+    let plan = Plan::of(&steps.others, bytes)?;
     // Under `determine`, measured against the caller's whole limit, not the time left: what
     // is left depends on how fast the machine was until now.
     let left = match clock::is_deterministic() {
         true => clock::limit().map(|t| t.as_secs_f64()),
         false => deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs_f64()),
     };
-    if left.is_some_and(|t| cells as f64 / CELLS_PER_SECOND > 0.5 * t) {
+    let threads = match threads > 1 && threads_available() {
+        true => threads,
+        false => 1,
+    };
+    let rate = CELLS_PER_SECOND * threads as f64;
+    if left.is_some_and(|t| plan.cells as f64 / rate > 0.5 * t) {
         return None;
     }
-
-    let mut waiting: Vec<Option<(&Vec<usize>, i64)>> =
-        terms.iter().map(|(vars, &c)| Some((vars, c))).collect();
-    let mut with: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (k, vars) in terms.keys().enumerate() {
-        vars.iter()
-            .for_each(|&v| with.entry(v).or_default().push(k));
-    }
-    let mut tables: Vec<Table> = Vec::new();
-    let mut choices: Vec<(usize, Vec<usize>, Vec<u64>)> = Vec::with_capacity(order.len());
-    for (v, others) in order {
-        if clock::over(deadline) {
-            return None;
-        }
-        let size = 1usize << others.len();
-        let at = |w: usize| others.binary_search(&w).expect("it met this one");
-        // The monomials of `v`, as a function of the others where `v` is 1.
-        let mut one = vec![0i64; size];
-        for k in &with[&v] {
-            if let Some((vars, c)) = waiting[*k].take() {
-                let on = vars.iter().filter(|&&w| w != v).map(|&w| 1usize << at(w));
-                one[on.sum::<usize>()] += c;
-            }
-        }
-        for bit in 0..others.len() {
-            for block in one.chunks_mut(2 << bit) {
-                let (off, on) = block.split_at_mut(1 << bit);
-                on.iter_mut().zip(off).for_each(|(a, b)| *a += *b);
-            }
-        }
-        let mut zero = vec![0i64; size];
-        let (mine, rest): (Vec<Table>, Vec<Table>) =
-            tables.into_iter().partition(|t| t.of.contains(&v));
-        tables = rest;
-        for t in mine {
-            let place = |k: usize| others.binary_search(&t.of[k]).ok();
-            let bits: Vec<(usize, usize)> = (0..t.of.len())
-                .filter_map(|k| Some((place(k)?, 1 << k)))
-                .collect();
-            let own = 1usize << t.of.iter().position(|&w| w == v).expect("partitioned");
-            // The index into `t` from the two halves of the index here.
-            let half = others.len().div_ceil(2);
-            let part = |from: usize, count: usize| -> Vec<usize> {
-                (0..1usize << count)
-                    .map(|i| {
-                        let on = bits.iter().filter(|(p, _)| {
-                            *p >= from && *p < from + count && i >> (p - from) & 1 == 1
-                        });
-                        on.map(|b| b.1).sum()
-                    })
-                    .collect()
-            };
-            let (low, high) = (part(0, half), part(half, others.len() - half));
-            for (i, (z, o)) in zero.iter_mut().zip(&mut one).enumerate() {
-                let k = low[i & (low.len() - 1)] | high[i >> half];
-                *z += t.cells[k];
-                *o += t.cells[k | own];
-            }
-        }
-        let mut picked = vec![0u64; size.div_ceil(64)];
-        for (i, (z, o)) in zero.iter_mut().zip(&one).enumerate() {
-            if *o < *z {
-                *z = *o;
-                picked[i / 64] |= 1 << (i % 64);
-            }
-        }
-        if !others.is_empty() {
-            tables.push(Table {
-                of: others.clone(),
-                cells: zero,
-            });
-        }
-        choices.push((v, others, picked));
-    }
-    for (v, others, picked) in choices.into_iter().rev() {
-        let on = others.iter().enumerate().filter(|(_, w)| choice[*w]);
-        let i: usize = on.map(|(k, _)| 1usize << k).sum();
-        choice.insert(v, picked[i / 64] >> (i % 64) & 1 == 1);
-    }
+    let (best, x) = match bytes {
+        2 => steps.solve::<i16>(&plan, threads, deadline),
+        4 => steps.solve::<i32>(&plan, threads, deadline),
+        _ => steps.solve::<i64>(&plan, threads, deadline),
+    }?;
+    // The point has the value that the tables gave without it.
+    let own = |t: &(Vec<usize>, i64)| t.0.iter().all(|&w| x[w]).then_some(t.1);
+    let reached = (steps.terms.iter().enumerate())
+        .filter(|(k, _)| x[*k])
+        .flat_map(|(_, t)| t.iter().filter_map(own));
+    assert_eq!(best, reached.sum::<i64>(), "an optimum without its point");
+    choice.extend(steps.vars.iter().copied().zip(x));
     Some(choice)
+}
+
+/// The elimination, with the variables numbered by their places in the order.
+struct Steps {
+    vars: Vec<usize>,
+    /// With whom each meets when it goes, increasing; all go later.
+    others: Vec<Vec<usize>>,
+    /// The monomials that go with each, without itself.
+    terms: Vec<Vec<(Vec<usize>, i64)>>,
+}
+
+impl Steps {
+    fn of(terms: &Terms, order: Order) -> Steps {
+        let place: HashMap<usize, usize> =
+            order.iter().enumerate().map(|(k, s)| (s.0, k)).collect();
+        let sorted = |vars: &[usize]| {
+            let mut at: Vec<usize> = vars.iter().map(|v| place[v]).collect();
+            at.sort_unstable();
+            at
+        };
+        let mut own = vec![Vec::new(); order.len()];
+        for (vars, &c) in terms.iter().filter(|(vars, _)| !vars.is_empty()) {
+            let at = sorted(vars);
+            own[at[0]].push((at[1..].to_vec(), c));
+        }
+        Steps {
+            others: order.iter().map(|(_, o)| sorted(o)).collect(),
+            vars: order.into_iter().map(|(v, _)| v).collect(),
+            terms: own,
+        }
+    }
+
+    /// The least value, and where it is taken.
+    fn solve<T: Cell>(
+        &self,
+        plan: &Plan,
+        threads: usize,
+        deadline: Option<Instant>,
+    ) -> Option<(i64, Vec<bool>)> {
+        let mut known = vec![None; self.vars.len()];
+        let mut best = 0;
+        let mut kept = vec![Vec::new()];
+        let Some((last, first)) = plan.parts.split_last() else {
+            return Some((0, Vec::new()));
+        };
+        for part in first {
+            let tables = kept.last().cloned().expect("one per part");
+            let run = self.run::<T>(part, tables, &known, threads, deadline, false)?;
+            best += run.value;
+            kept.push(run.tables);
+        }
+        for part in plan.parts.iter().rev() {
+            let tables = kept.pop().expect("one per part");
+            let run = self.run::<T>(part, tables, &known, threads, deadline, true)?;
+            if part == last {
+                best += run.value;
+            }
+            for (k, others, picked) in run.choices.into_iter().rev() {
+                let on = others.iter().enumerate();
+                let i: usize = on
+                    .filter(|(_, &w)| known[w] == Some(true))
+                    .map(|(b, _)| 1usize << b)
+                    .sum();
+                known[k] = Some(picked[i / 64] >> (i % 64) & 1 == 1);
+            }
+        }
+        let x: Option<Vec<bool>> = known.into_iter().collect();
+        Some((best, x?))
+    }
+
+    /// Take out the variables of `part`, those that are `known` being numbers.
+    fn run<T: Cell>(
+        &self,
+        part: &Range<usize>,
+        mut tables: Vec<Arc<Table<T>>>,
+        known: &[Option<bool>],
+        threads: usize,
+        deadline: Option<Instant>,
+        choose: bool,
+    ) -> Option<Run<T>> {
+        let (mut value, mut choices) = (0i64, Vec::new());
+        for k in part.clone() {
+            if clock::over(deadline) {
+                return None;
+            }
+            let others: Vec<usize> = (self.others[k].iter().copied())
+                .filter(|&w| known[w].is_none())
+                .collect();
+            let (mine, rest): (Vec<_>, Vec<_>) = tables.into_iter().partition(|t| t.of[0] == k);
+            tables = rest;
+            let step = Step::of(&self.terms[k], &others, &mine, known);
+            let mut cells = vec![T::default(); 1 << others.len()];
+            let mut picked = vec![0u64; if choose { cells.len().div_ceil(64) } else { 0 }];
+            step.fill(&mut cells, &mut picked, threads);
+            if others.is_empty() {
+                value += cells[0].into();
+            } else {
+                let of = others.clone();
+                tables.push(Arc::new(Table { of, cells }));
+            }
+            if choose {
+                choices.push((k, others, picked));
+            }
+        }
+        Some(Run {
+            value,
+            tables,
+            choices,
+        })
+    }
+}
+
+/// What [`Steps::run`] leaves.
+struct Run<T> {
+    /// Of the variables that met no other one.
+    value: i64,
+    tables: Vec<Arc<Table<T>>>,
+    /// Each variable, those it met, and a bit for each of their values.
+    choices: Vec<(usize, Vec<usize>, Vec<u64>)>,
+}
+
+/// How to come to the point as well as the value. A bit for every entry of every table can be
+/// more than the tables themselves take. So the order is in parts: the first pass keeps the
+/// tables at the start of each, and the second takes the parts from the last to the first and
+/// keeps the bits of one. All later variables are known by then, which leaves less to do.
+struct Plan {
+    parts: Vec<Range<usize>>,
+    /// Entries of both passes.
+    cells: u64,
+}
+
+impl Plan {
+    /// `None` where it takes more than [`MAX_CELLS`] or [`MAX_BYTES`].
+    fn of(others: &[Vec<usize>], bytes: u64) -> Option<Plan> {
+        Plan::within(others, bytes, MAX_CHOICES)
+    }
+
+    fn within(others: &[Vec<usize>], bytes: u64, choices: u64) -> Option<Plan> {
+        let size = |k: usize| 1u64 << others[k].len();
+        let mut parts = Vec::new();
+        let (mut end, mut again, mut most) = (others.len(), 0u64, 0u64);
+        while end > 0 {
+            let (mut start, mut sum) = (end, 0u64);
+            while start > 0 {
+                let met = &others[start - 1];
+                let next = sum + (1u64 << met.partition_point(|&w| w < end));
+                if next > choices && start < end {
+                    break;
+                }
+                (start, sum) = (start - 1, next);
+            }
+            // The last part is gone through once.
+            again += if end == others.len() { 0 } else { sum };
+            most = most.max(sum);
+            parts.push(start..end);
+            end = start;
+        }
+        parts.reverse();
+        let cells = (0..others.len()).map(size).sum::<u64>() + again;
+        // A table lasts until its first variable goes, or, where a part starts before that,
+        // until the second pass is there.
+        let (mut held, mut change) = (0u64, vec![0i64; others.len() + 1]);
+        for (k, met) in others.iter().enumerate() {
+            let Some(&until) = met.first() else { continue };
+            let part = parts.partition_point(|p| p.start <= k);
+            if parts.get(part).is_some_and(|p| p.start <= until) {
+                held += size(k) * bytes;
+            } else {
+                change[k] += (size(k) * bytes) as i64;
+                change[until + 1] -= (size(k) * bytes) as i64;
+            }
+        }
+        let (mut now, mut peak) = (0i64, 0i64);
+        for c in change {
+            now += c;
+            peak = peak.max(now);
+        }
+        let bytes = held + peak as u64 + most / 8;
+        (cells <= MAX_CELLS && bytes <= MAX_BYTES).then_some(Plan { parts, cells })
+    }
+}
+
+/// One variable against those it meets. An entry's index has [`BLOCK`] low bits, whose part
+/// in everything here is the same in all blocks, and high bits, one value in a block.
+struct Step<'a, T> {
+    width: usize,
+    /// The monomials over the low bits only, as a function of them.
+    low: Vec<T>,
+    /// The other monomials: their high bits, their low bits and the coefficient.
+    mixed: Vec<(usize, usize, T)>,
+    tables: Vec<Look<'a, T>>,
+}
+
+/// Where a step finds its entries in a table: pairs, for the variable at 0 and at 1.
+struct Look<'a, T> {
+    pairs: &'a [[T; 2]],
+    /// The part of the index that the known variables give.
+    start: usize,
+    low: Vec<u32>,
+    /// A high bit, and what it adds to the index.
+    high: Vec<(usize, usize)>,
+}
+
+impl<'a, T: Cell> Step<'a, T> {
+    fn of(
+        terms: &[(Vec<usize>, i64)],
+        others: &[usize],
+        tables: &'a [Arc<Table<T>>],
+        known: &[Option<bool>],
+    ) -> Step<'a, T> {
+        let bits = others.len().min(BLOCK);
+        let mut low = vec![T::default(); 1 << bits];
+        let mut mixed = Vec::new();
+        let at = |w: usize| others.binary_search(&w).ok();
+        for (vars, c) in terms {
+            if vars.iter().any(|&w| known[w] == Some(false)) {
+                continue;
+            }
+            let on: usize = vars.iter().filter_map(|&w| at(w)).map(|b| 1 << b).sum();
+            match (on >> bits, on & ((1 << bits) - 1)) {
+                (0, l) => low[l] += cell(*c),
+                (h, l) => mixed.push((h, l, cell(*c))),
+            }
+        }
+        over_subsets(&mut low);
+        let look = |t: &'a Arc<Table<T>>| {
+            let mut look = Look {
+                pairs: t.cells.as_chunks().0,
+                start: 0,
+                low: vec![0],
+                high: Vec::new(),
+            };
+            let mut adds = vec![0u32; bits];
+            for (k, &w) in t.of.iter().enumerate().skip(1) {
+                let add = 1usize << (k - 1);
+                match at(w) {
+                    Some(b) if b < bits => adds[b] = add as u32,
+                    Some(b) => look.high.push((1 << (b - bits), add)),
+                    None if known[w] == Some(true) => look.start += add,
+                    None => debug_assert!(known[w].is_some()),
+                }
+            }
+            for add in adds {
+                look.low.extend_from_within(..);
+                let half = look.low.len() / 2;
+                look.low[half..].iter_mut().for_each(|i| *i += add);
+            }
+            look
+        };
+        Step {
+            width: bits,
+            low,
+            mixed,
+            tables: tables.iter().map(look).collect(),
+        }
+    }
+
+    /// The smaller value of each entry, and in `picked`, unless it is empty, whether the
+    /// variable is 1 there. `cells` is zero before.
+    fn fill(&self, cells: &mut [T], picked: &mut [u64], threads: usize) {
+        if threads < 2 || cells.len() < SHARED {
+            return self.blocks(0, cells, picked);
+        }
+        // Small pieces, each to the next thread that is free: another program may have a core.
+        let blocks = (cells.len() >> self.width).div_ceil(8 * threads);
+        let each = blocks << self.width;
+        let mut picked = picked.chunks_mut(each / 64);
+        let pieces = cells.chunks_mut(each).enumerate();
+        let pieces = pieces.map(|(k, part)| (k * blocks, part, picked.next().unwrap_or_default()));
+        let pieces = Mutex::new(pieces);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let next = pieces.lock().expect("no thread panics").next();
+                    let Some((first, part, picked)) = next else {
+                        return;
+                    };
+                    self.blocks(first, part, picked);
+                });
+            }
+        });
+    }
+
+    fn blocks(&self, first: usize, cells: &mut [T], picked: &mut [u64]) {
+        let size = 1 << self.width;
+        let mut one = vec![T::default(); size];
+        let mut more = vec![T::default(); size];
+        let mut picked = picked.chunks_mut(size.div_ceil(64));
+        for (b, zero) in cells.chunks_mut(size).enumerate() {
+            let high = first + b;
+            one.copy_from_slice(&self.low);
+            let (mut all, mut some) = (T::default(), false);
+            for &(_, l, c) in self.mixed.iter().filter(|m| m.0 & high == m.0) {
+                if l == 0 {
+                    all += c;
+                } else {
+                    more[l] += c;
+                    some = true;
+                }
+            }
+            if some {
+                over_subsets(&mut more);
+                one.iter_mut().zip(&more).for_each(|(o, &m)| *o += m);
+                more.fill(T::default());
+            }
+            one.iter_mut().for_each(|o| *o += all);
+            for t in &self.tables {
+                let on = t.high.iter().filter(|h| h.0 & high != 0);
+                let pairs = &t.pairs[t.start + on.map(|h| h.1).sum::<usize>()..];
+                for ((z, o), &i) in zero.iter_mut().zip(&mut one).zip(&t.low) {
+                    let [at_zero, at_one] = pairs[i as usize];
+                    *z += at_zero;
+                    *o += at_one;
+                }
+            }
+            if let Some(picked) = picked.next() {
+                let halves = zero.chunks(64).zip(one.chunks(64));
+                for (word, (z, o)) in picked.iter_mut().zip(halves) {
+                    let less = z.iter().zip(o).enumerate();
+                    *word = less.map(|(k, (z, o))| u64::from(o < z) << k).sum();
+                }
+            }
+            for (z, &o) in zero.iter_mut().zip(&one) {
+                *z = (*z).min(o);
+            }
+        }
+    }
+}
+
+/// The sum over the subsets of each index, from the coefficients of the monomials.
+fn over_subsets<T: Cell>(of: &mut [T]) {
+    let mut half = 1;
+    while half < of.len() {
+        for block in of.chunks_mut(2 * half) {
+            let (off, on) = block.split_at_mut(half);
+            on.iter_mut().zip(off).for_each(|(a, b)| *a += *b);
+        }
+        half *= 2;
+    }
 }
 
 /// Whom each variable meets in a monomial.
@@ -396,9 +707,7 @@ fn best_order(whole: &Graph, meets: &Graph, deadline: Option<Instant>) -> Option
     ];
     let mut best: Option<(Order, u64)> = None;
     for (ranks, by_fill) in tries {
-        let most = best
-            .as_ref()
-            .map_or(MAX_CELLS.min(MAX_CHOICES), |b| b.1 - 1);
+        let most = best.as_ref().map_or(MAX_CELLS, |b| b.1 - 1);
         best = order(meets, ranks, by_fill, most, deadline).or(best);
     }
     best
@@ -527,7 +836,7 @@ fn order(
         if near.len() > MAX_WIDTH || clock::over(deadline) {
             return None;
         }
-        cells += (1u64 << near.len()) * (near.len() as u64 + 2);
+        cells += 1u64 << near.len();
         if cells > most {
             return None;
         }
@@ -693,6 +1002,105 @@ mod tests {
         assert!(all.into_iter().eq(less.into_keys()));
     }
 
+    /// Layers of variables with random products in each two that follow each other: the
+    /// tables give what a walk over the states of the layers does, whatever holds their
+    /// numbers, on one thread and on several, and with the choices of a few variables at a
+    /// time.
+    #[test]
+    fn parts_threads_and_types_agree_with_a_walk_over_layers() {
+        let (wide, long) = (9, 4);
+        let mut state = 0x1234_5678_9abcu64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut terms = Terms::new();
+        let mut walk = vec![0i64; 1 << wide];
+        for k in 1..long {
+            let mut value = vec![0i64; 1 << (2 * wide)];
+            for _ in 0..200 {
+                let on = (0..1 + below(4)).map(|_| 1 << below(2 * wide as u64));
+                let on: usize = on.fold(0, |a, b| a | b);
+                let c = below(41) as i64 - 20;
+                value[on] += c;
+                let vars = (0..2 * wide).filter(|b| on >> b & 1 == 1);
+                let vars = vars.map(|b| (k - 1) * wide + b).collect();
+                *terms.entry(vars).or_default() += c;
+            }
+            for bit in 0..2 * wide {
+                for x in (0..value.len()).filter(|x| x >> bit & 1 == 1) {
+                    value[x] += value[x ^ 1 << bit];
+                }
+            }
+            let least = |b: usize| {
+                let from = walk.iter().enumerate();
+                from.map(|(a, w)| w + value[a | b << wide]).min().unwrap()
+            };
+            walk = (0..1 << wide).map(least).collect();
+        }
+        let best = *walk.iter().min().unwrap();
+        let mut meets = Graph::new();
+        for vars in terms.keys() {
+            for &v in vars {
+                let others = vars.iter().copied().filter(|&w| w != v);
+                meets.entry(v).or_default().extend(others);
+            }
+        }
+        let (order, _) = best_order(&meets, &meets, None).unwrap();
+        let steps = Steps::of(&terms, order);
+        let widest = steps.others.iter().map(Vec::len).max().unwrap();
+        assert!(
+            1 << widest >= SHARED,
+            "{widest}: one thread, whatever is asked"
+        );
+        let whole = Plan::of(&steps.others, 8).unwrap();
+        let split = Plan::within(&steps.others, 8, 1 << (widest - 3)).unwrap();
+        assert!(whole.parts.len() == 1 && split.parts.len() > 2);
+        assert!(split.cells > whole.cells);
+        let mut looked = 0;
+        for plan in [&whole, &split] {
+            for threads in [1, 3] {
+                for (value, x) in [
+                    steps.solve::<i16>(plan, threads, None).unwrap(),
+                    steps.solve::<i32>(plan, threads, None).unwrap(),
+                    steps.solve::<i64>(plan, threads, None).unwrap(),
+                ] {
+                    let at: HashMap<usize, bool> = steps.vars.iter().copied().zip(x).collect();
+                    let on = terms.iter().filter(|(vars, _)| vars.iter().all(|v| at[v]));
+                    assert_eq!(on.map(|t| t.1).sum::<i64>(), best);
+                    assert_eq!(value, best);
+                    looked += 1;
+                }
+            }
+        }
+        assert_eq!(looked, 12);
+    }
+
+    /// What is taken and what is not: 1e9 entries of tables over at most 23 variables, whose
+    /// choices fit, and a table over 29 variables, which does not.
+    #[test]
+    fn what_a_wide_graph_takes_is_known_before() {
+        let layered = |wide: usize, long: usize| -> Vec<Vec<usize>> {
+            let last = wide * long;
+            (0..last)
+                .map(|k| (k + 1..last.min((k / wide + 2) * wide)).collect())
+                .collect()
+        };
+        let plan = Plan::of(&layered(12, 60), 2).unwrap();
+        assert!(plan.parts.len() == 1 && (1 << 29..1 << 31).contains(&plan.cells));
+        // Too many choices for one part; the second pass over a part costs less than the first.
+        let others = layered(13, 200);
+        let plan = Plan::of(&others, 2).unwrap();
+        let once: u64 = others.iter().map(|o| 1 << o.len()).sum();
+        assert!(plan.parts.len() > 1 && plan.cells < 2 * once);
+        let ends = plan.parts.windows(2).all(|p| p[0].end == p[1].start);
+        assert!(ends && plan.parts[0].start == 0);
+        assert!(Plan::of(&layered(15, 60), 8).is_none());
+        assert!(Plan::of(&[], 2).unwrap().parts.is_empty());
+    }
+
     /// Sums that flipping does not change lose nothing by the variable that is fixed.
     #[test]
     fn a_flip_that_changes_nothing() {
@@ -706,7 +1114,7 @@ mod tests {
             *terms.entry(vec![i.min(j), i.max(j)]).or_default() += 2;
         }
         assert!(unchanged_by_flipping(&terms));
-        let x = least(&terms, None).unwrap();
+        let x = least(&terms, None, 1).unwrap();
         let cut = (0..n).filter(|&i| x[&i] != x[&((i + 1) % n)]).count();
         assert_eq!((x.len(), cut), (n, n - 1));
         *terms.get_mut(&vec![0]).unwrap() += 1;

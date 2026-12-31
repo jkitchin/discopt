@@ -10,6 +10,14 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Changed
+
+- **Polynomials over 0/1 variables are solved exactly at larger sizes.** Where no constraint holds the variables, the Rust solver
+  eliminates one variable after the other. Its tables now hold the smallest integers that fit, several threads fill one, and the
+  choices are kept for a part of the order at a time, so it takes models with up to 30 times the work it refused before. MINLPLib's
+  `sporttournament40` to `50`, which no solver listed there has closed, are proved in 2 s to 2 minutes. Of the 112 MINLPLib
+  models of this kind 71 are proved in 10 s on one thread, 65 before, and none is lost.
+
 ### Fixed
 
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
