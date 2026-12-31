@@ -175,9 +175,9 @@ impl Model {
         let mut count = vec![0; m];
         a.matrix.index.iter().for_each(|&i| count[i] += 1);
         let mut rows: Vec<Vec<(usize, f64)>> = count.into_iter().map(Vec::with_capacity).collect();
-        for j in 0..n {
+        for (j, x) in vars.iter().enumerate() {
             for (i, v) in a.matrix.list(j).filter(|e| e.1 != 0.0) {
-                rows[i].push((vars[j].slot, v));
+                rows[i].push((x.slot, v));
             }
         }
         let mut constraints = Vec::with_capacity(m);

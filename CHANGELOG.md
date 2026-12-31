@@ -10,8 +10,24 @@ The release procedure that produces these entries is documented in
 
 ## [Unreleased]
 
+### Added
+
+- **The Rust library speaks matrices (#3020).** `Model::from_arrays` takes a whole LP, MILP or QP as sparse arrays, nine times
+  as fast as an expression per row on 200,000 rows with 2 million entries (49 against 453 ms), and `Model::add_rows` a block of
+  rows. `Model::presolve` gives the model that presolve leaves in the same form, with the names of what is left and the way back
+  for a point. `Model::solve_lp` gives, beside the solution of a linear program, its basis (`Model::set_basis` starts from one),
+  the rays that prove it unbounded or infeasible, the rows and columns of its tableau, and the range over which the basis stays
+  optimal for every cost, bound and side. `Model::solve_objectives` takes several objectives by priority and weight. The page
+  of `discopt-solver` lists the HiGHS call that each one stands for.
+
 ### Fixed
 
+- **An LP without a finite bound no longer runs until the time limit.** When the cost of a model without integers nearly cancels
+  along an open direction, neither an optimum nor "unbounded" could be proved, and the same relaxation was solved node after
+  node: 381,805 of them in 3 s on two variables. The search of a model without integers now ends after 100 nodes with what it has.
+- **A free variable of an LP is not put at 1e20.** Presolve can take a free column without a cost for the slack of its equation,
+  and gave it the upper bound that it does not have when the solution was mapped back.
+- **A start basis for an LP without rows no longer panics.**
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
   flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
   the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.

@@ -32,11 +32,15 @@ impl Dice {
     }
 }
 
+/// A constraint: its terms, the constant of its body, and its sides.
+type Row = (Constr, Vec<(Var, f64)>, f64, f64, f64);
+type Statuses = (Vec<(Var, BasisStatus)>, Vec<(Constr, BasisStatus)>);
+
 /// A linear program in the numbers it was made of.
 struct Lp {
     m: Model,
     vars: Vec<(Var, f64, f64)>,
-    rows: Vec<(Constr, Vec<(Var, f64)>, f64, f64, f64)>,
+    rows: Vec<Row>,
     costs: Vec<f64>,
     constant: f64,
     sense: ObjectiveSense,
@@ -129,7 +133,7 @@ impl Lp {
     }
 
     /// The statuses of `basis`, as `set_basis` takes them.
-    fn given(&self, basis: &Basis) -> (Vec<(Var, BasisStatus)>, Vec<(Constr, BasisStatus)>) {
+    fn given(&self, basis: &Basis) -> Statuses {
         let vars = self
             .vars
             .iter()
@@ -709,7 +713,7 @@ fn arrays_make_the_model_that_expressions_make() {
             Lists::of((0..n).map(column)),
             Lists::of((first..m).map(by_row)),
         );
-        let side = |pick: fn(&(Constr, Vec<(Var, f64)>, f64, f64, f64)) -> f64| {
+        let side = |pick: fn(&Row) -> f64| {
             let all = lp.rows.iter().map(|r| pick(r) - r.2);
             all.collect::<Vec<f64>>()
         };

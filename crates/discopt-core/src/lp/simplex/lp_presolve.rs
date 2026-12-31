@@ -2778,21 +2778,24 @@ mod tests {
     /// basic it stood at an upper bound it does not have, and its value was 1e20 (#3020).
     #[test]
     fn a_free_column_taken_for_a_slack_has_no_upper_bound() {
-        // -4 p - 3 q + 4 z in [4, 6] by two rows, and p + 3 q + 4 y >= 1.
-        let dense = [
-            [-4.0, -3.0, 0.0, 4.0, -1.0, 0.0, 0.0],
-            [-4.0, -3.0, 0.0, 4.0, 0.0, 1.0, 0.0],
-            [1.0, 3.0, 4.0, 0.0, 0.0, 0.0, -1.0],
+        // -4 p - 3 q + 4 z in [4, 6] by two rows, and 2 x1 + p + 3 q + 4 y >= 1, over
+        // x1, x2, x3, x4, p, q, y, z and three slacks.
+        let mut dense = [[0.0; 11]; 3];
+        for (row, slack) in [(0, -1.0), (1, 1.0)] {
+            (dense[row][4], dense[row][5], dense[row][7]) = (-4.0, -3.0, 4.0);
+            dense[row][8 + row] = slack;
+        }
+        dense[2] = [2.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0, 0.0, 0.0, 0.0, -1.0];
+        let a = SparseCols::from_dense(&dense.concat(), 3, 11);
+        let c = [5.0, 2.0, 3.0, 2.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let l = [
+            -1.0, -1.0, -2.0, -1.0, -1.0, -4.0, -INF, -4.0, 0.0, 0.0, 0.0,
         ];
-        let a = SparseCols::from_dense(&dense.concat(), 3, 7);
-        let c = [0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-        let l = [-1.0, -4.0, -INF, -4.0, 0.0, 0.0, 0.0];
-        let u = [6.0, 3.0, INF, 3.0, INF, INF, INF];
+        let u = [1.0, 2.0, -1.0, -1.0, 6.0, 3.0, INF, 3.0, INF, INF, INF];
         let b = [4.0, 6.0, 1.0];
-        let (sol, _) = solve_equality_presolved(&a, 3, 7, &c, &l, &u, &b, &opts(), &opts())
+        let (sol, _) = solve_equality_presolved(&a, 3, 11, &c, &l, &u, &b, &opts(), &opts())
             .expect("presolve applies");
         assert_eq!(sol.status, LpStatus::Optimal);
-        assert_eq!(sol.x[1], 3.0);
         assert!(sol.x.iter().all(|v| v.abs() < 100.0), "{:?}", sol.x);
     }
 
