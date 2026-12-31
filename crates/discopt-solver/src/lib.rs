@@ -49,6 +49,7 @@ mod linear;
 mod logic;
 mod logic_oa;
 mod lots;
+mod lp_answer;
 mod model;
 mod moments;
 mod nl;
@@ -64,6 +65,8 @@ mod poly;
 mod pounce_local;
 mod pricing;
 mod products;
+mod program;
+mod ranging;
 mod relaxation;
 mod rewrite;
 mod routes;
@@ -73,6 +76,7 @@ mod shrink;
 mod structure;
 mod surrogate;
 mod symmetry;
+mod tableau;
 mod tables;
 mod tasks;
 mod through;
@@ -105,6 +109,7 @@ pub use files::ModelFile;
 pub use formula::Formula;
 pub use geometric::solve_geometric;
 pub use linear::{solve_lp, Vertex};
+pub use lp_answer::{Basis, BasisStatus, DualRay, LpAnswer, PrimalRay};
 pub use model::{Case, Constr, Expr, Function, Model, ModelError, OptionValue, Outcome, Var};
 pub use nl::solve_nl;
 pub use nodes::{watch_nodes, NodeDone, Watching};
@@ -119,11 +124,13 @@ pub use pricing::{
     BlockPricer, BlockRow, DantzigWolfeOptions, PricingAnswer, PricingBlock, PricingOracle,
     PricingProblem, Restriction, Stabilization,
 };
+pub use ranging::{Range, RangeEnd, Ranging};
 pub use relaxation::{solve_relaxation, RelaxationOptions};
 pub use routes::RouteOracle;
 pub use separate::{Point, Rows, Separator};
 pub use structure::Structure;
 pub use surrogate::{Surrogate, SurrogateOptions};
+pub use tableau::{Member, Tableau};
 pub use tasks::{InfeasibleSubsystem, Moved, Multipliers, Sensitivity};
 pub use verdict::{solve_judged, Caller, Judge, JudgedAnswer, OnNode, Row, SoFar, Verdict};
 

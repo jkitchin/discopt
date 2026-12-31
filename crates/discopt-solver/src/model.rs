@@ -105,6 +105,11 @@ pub enum ModelError {
     NotCombined(String),
     /// The solve found no point.
     NoPoint,
+    /// The call is for a linear model, or for one with integers beside; this is the part of
+    /// the model that it does not take.
+    NotLinear(String),
+    /// There is no optimal basis, or it has no such part.
+    NoBasis(String),
 }
 
 impl fmt::Display for ModelError {
@@ -139,6 +144,8 @@ impl fmt::Display for ModelError {
             ModelError::NoPart(why) => write!(f, "not split: {why}"),
             ModelError::NotCombined(why) => write!(f, "disjunctions not combined: {why}"),
             ModelError::NoPoint => f.write_str("the solve found no point"),
+            ModelError::NotLinear(what) => write!(f, "not a linear program: {what}"),
+            ModelError::NoBasis(why) => write!(f, "no basis: {why}"),
         }
     }
 }
@@ -167,6 +174,8 @@ impl ModelError {
             ModelError::Refused(why) => why.kind.name(),
             ModelError::NotCombined(_) => "not_combined",
             ModelError::NoPoint => "no_point",
+            ModelError::NotLinear(_) => "not_linear",
+            ModelError::NoBasis(_) => "no_basis",
         }
     }
 }
@@ -1201,7 +1210,7 @@ pub struct Model {
     /// What the last search left. A solve takes it out, so that another at the same time
     /// begins without.
     pub(crate) memory: Mutex<Option<SearchMemory>>,
-    keep_search: bool,
+    pub(crate) keep_search: bool,
     /// Edits so far.
     pub(crate) edits: u64,
 }
@@ -1849,14 +1858,18 @@ impl Model {
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
         let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
-        if !self.keep_search {
+        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = held().take();
+        // Without `keep_search` there is only a basis that was given.
+        if !self.keep_search && memory.is_none() {
             return self.solve_by(search);
         }
-        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        let memory = held().take().unwrap_or_default();
+        let memory = memory.unwrap_or_default();
         memory.turn();
         let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, search));
-        *held() = Some(memory);
+        if self.keep_search {
+            *held() = Some(memory);
+        }
         out
     }
 
@@ -2000,6 +2013,18 @@ impl Model {
         self.row_names.insert(slot, name.into());
         self.forget_copy();
         Ok(())
+    }
+
+    /// What the variable of a slot is called in the solver.
+    pub(crate) fn column_name(&self, slot: usize) -> String {
+        let name = self.names.get(&slot).cloned();
+        name.unwrap_or_else(|| format!("x{slot}"))
+    }
+
+    /// As [`Self::column_name`], for a constraint.
+    pub(crate) fn row_name(&self, slot: usize) -> String {
+        let name = self.row_names.get(&slot).cloned();
+        name.unwrap_or_else(|| format!("c{slot}"))
     }
 
     /// The next solve writes its working copy anew.

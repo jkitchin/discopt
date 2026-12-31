@@ -30,7 +30,9 @@ use discopt_core::lp::basis::{AT_LOWER, AT_UPPER, BASIC};
 use discopt_core::lp::gomory::GomoryCut;
 use discopt_core::lp::simplex::dual::solve_lp_warm_csc;
 use discopt_core::lp::simplex::one_lp::{lp_options, solve_cold};
-use discopt_core::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
+use discopt_core::lp::simplex::{
+    start_from_statuses, LpSolve, LpStatus, SimplexOptions, SparseCols,
+};
 use discopt_core::presolve::extract_linear_rows;
 use discopt_core::presolve::obbt::extract_linear_coeffs;
 use num_rational::BigRational;
@@ -44,9 +46,11 @@ use std::time::Duration;
 /// The tolerance and the most pivots of an LP solved to a vertex.
 const VERTEX_TOL: f64 = 1e-9;
 const VERTEX_PIVOTS: usize = 100_000;
+/// Most nodes for a model without integers.
+const LP_NODES: usize = 100;
 /// The bound of a variable that was given none (`DEFAULT_VARIABLE_BOUND` in Python). One below
 /// it was written, and the LP that ignores it can be unbounded where the model is not.
-const OPEN_SIDE: f64 = 9.999e19;
+pub(crate) const OPEN_SIDE: f64 = 9.999e19;
 /// Seconds the root cuts may take: half of the time limit and at most this, and half of
 /// that while there is no feasible point. An hour's limit is for the search.
 const ROOT_CUT_TIME_MAX: f64 = 10.0;
@@ -269,12 +273,39 @@ pub struct Vertex {
     pub pivots: usize,
 }
 
+/// What the simplex method ended on beside its [`Vertex`], by variable and by constraint of the
+/// model.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    /// Where each variable stands in the optimal basis, a code of
+    /// [`Basis`](discopt_core::lp::basis::Basis). Empty without an optimum.
+    pub(crate) columns: Vec<i8>,
+    /// Where the slack of each constraint stands.
+    pub(crate) rows: Vec<i8>,
+    /// The direction that was proved to improve the objective without end.
+    pub(crate) ray: Option<Vec<f64>>,
+    /// Multipliers of the constraints that prove that there is no solution, up to their
+    /// common sign.
+    pub(crate) farkas: Option<Vec<f64>>,
+    /// The basis by name, for the next solve.
+    pub(crate) by_name: Option<RootBasis>,
+}
+
 /// Solve a linear program by the simplex method, to a vertex and its duals.
 ///
 /// `Ok(None)` for a model that is not one, and where a check fails: of the point against the
 /// model, of the bound of the duals against the gaps of `opts`, or of the ray of an unbounded
 /// one. [`crate::solve`] has other ways to go on. A start in `opts` is not used.
 pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>, BuildRefusal> {
+    Ok(solve_lp_from(model, opts, None)?.map(|(vertex, _)| vertex))
+}
+
+/// [`solve_lp`] from the basis `start`, with what else it ended on.
+pub(crate) fn solve_lp_from(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    start: Option<&RootBasis>,
+) -> Result<Option<(Vertex, Ending)>, BuildRefusal> {
     let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
@@ -291,9 +322,24 @@ pub fn solve_lp(model: &ModelRepr, opts: &SolveOptions) -> Result<Option<Vertex>
     };
     let _watching = clock::watch(opts.interrupt.clone());
     let mut check = PointCheck::new(model).map_err(refusal(RefusalKind::Function))?;
-    let found = lp.vertex(&mut check, opts, deadline);
-    if let Some(found) = &found {
-        debug::at_once("linear", model, &found.solution);
+    let start = start.map(|b| lp.started(model, b));
+    let mut found = lp.vertex(&mut check, opts, deadline, start.as_deref());
+    if let Some((vertex, ending)) = &mut found {
+        debug::at_once("linear", model, &vertex.solution);
+        if let (Some(x), false) = (&vertex.solution.x, ending.columns.is_empty()) {
+            let statuses: Vec<i8> = (ending.columns.iter())
+                .chain(
+                    ending
+                        .rows
+                        .iter()
+                        .zip(&lp.kept)
+                        .filter(|r| *r.1)
+                        .map(|r| r.0),
+                )
+                .copied()
+                .collect();
+            ending.by_name = Some(lp.named(model, &statuses, x));
+        }
     }
     Ok(found)
 }
@@ -433,6 +479,13 @@ pub(crate) fn balance(
 /// A finite number as a fraction.
 fn exact(v: f64) -> BigRational {
     BigRational::from_float(v).expect("a finite number")
+}
+
+/// The floating-point numbers nearest to `v`, if it has such.
+fn rounded(v: &[BigRational]) -> Option<Vec<f64>> {
+    (v.iter())
+        .map(|v| v.to_f64().filter(|v| v.is_finite()))
+        .collect()
 }
 
 /// Whether `objective` is within the gap `opts` asks for of `bound`.
@@ -677,19 +730,28 @@ impl Milp {
             let priced: f64 = rows.iter().zip(vals).map(|(&i, a)| y[i] * a).sum();
             self.c[j] - priced
         });
-        let mut y = y.iter();
-        let mut next = || *y.next().expect("one per row");
-        let rows = (self.kept.iter()).map(|&kept| if kept { next() } else { 0.0 });
-        (rows.collect(), reduced.collect())
+        (self.by_constraint(y, 0.0), reduced.collect())
     }
 
-    /// The LP that this is without integers, solved to a vertex; `None` where a check fails.
+    /// `rows`, one per row here, by the constraints of the model; `other` for one that reads no
+    /// variable.
+    fn by_constraint<T: Copy>(&self, rows: &[T], other: T) -> Vec<T> {
+        let mut rows = rows.iter();
+        let mut next = || *rows.next().expect("one per row");
+        (self.kept.iter())
+            .map(|&kept| if kept { next() } else { other })
+            .collect()
+    }
+
+    /// The LP that this is without integers, solved to a vertex from the statuses `start`;
+    /// `None` where a check fails.
     fn vertex(
         &self,
         check: &mut PointCheck,
         opts: &SolveOptions,
         deadline: Option<Instant>,
-    ) -> Option<Vertex> {
+        start: Option<&[i8]>,
+    ) -> Option<(Vertex, Ending)> {
         if self.empty {
             return None;
         }
@@ -698,8 +760,33 @@ impl Milp {
         let l: Vec<f64> = self.l.iter().map(|v| far(v, -INF)).collect();
         let u: Vec<f64> = self.u.iter().map(|v| far(v, INF)).collect();
         let options = lp_options(VERTEX_TOL, VERTEX_PIVOTS, deadline, false);
-        let a = self.a.clone();
-        let r = solve_cold(a, self.m, self.n, &self.c, &l, &u, &self.b, &options);
+        let (a, m, n, c, b) = (&self.a, self.m, self.n, &self.c, &self.b);
+        let mut pivots = 0;
+        let start = start.and_then(|s| start_from_statuses(a, m, n, &l, &u, s));
+        if let Some(start) = start {
+            let r = solve_lp_warm_csc(a.clone(), m, n, c, &l, &u, b, Some(&start), &options);
+            pivots = r.iters;
+            let found = self.judged(r, check, opts, deadline, (&l, &u));
+            if found.is_some() {
+                return found;
+            }
+        }
+        let r = solve_cold(a.clone(), m, n, c, &l, &u, b, &options);
+        let mut found = self.judged(r, check, opts, deadline, (&l, &u))?;
+        found.0.pivots += pivots;
+        Some(found)
+    }
+
+    /// `r`, an answer of the simplex method in the box `l`, `u`, if it stands.
+    fn judged(
+        &self,
+        r: LpSolve,
+        check: &mut PointCheck,
+        opts: &SolveOptions,
+        deadline: Option<Instant>,
+        (l, u): (&[f64], &[f64]),
+    ) -> Option<(Vertex, Ending)> {
+        let mut ending = Ending::default();
         let mut found = Vertex {
             solution: self.nothing_yet(),
             rows: Vec::new(),
@@ -710,11 +797,11 @@ impl Milp {
         match r.status {
             LpStatus::Optimal if r.dual.len() == self.m => {
                 let (a, m, n) = (&self.a, self.m, self.n);
-                let bound = lp_safe_bound(&r, a, m, n, &self.c, &l, &u, &self.b)?;
+                let bound = lp_safe_bound(&r, a, m, n, &self.c, l, u, &self.b)?;
                 let bound = bound + self.constant;
                 // The vertex may stand a rounding outside its box, which the declared model does
                 // not forgive where a row holds only for that (#2927).
-                let sides = l.iter().zip(&u);
+                let sides = l.iter().zip(u);
                 let x: Vec<f64> = (r.x.iter().zip(sides))
                     .map(|(x, (l, u))| x.max(*l).min(*u))
                     .collect();
@@ -731,31 +818,37 @@ impl Milp {
                 answer.x = Some(point.x);
                 answer.solutions = 1;
                 (found.rows, found.reduced) = self.of_the_model(&r.dual);
+                // A basis with a column missing is none.
+                if r.basis.basic_vars.len() == m && r.basis.col_status.len() == n {
+                    let (columns, rows) = r.basis.col_status.split_at(self.n_struct);
+                    ending.columns = columns.to_vec();
+                    ending.rows = self.by_constraint(rows, BASIC);
+                }
             }
             LpStatus::Infeasible => {
                 // What the simplex gives is a candidate.
-                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, &l, &u, &self.b) {
+                if !lp_proven_infeasible(&r.dual, &self.a, self.m, self.n, l, u, &self.b) {
                     return None;
                 }
                 answer.status = SolveStatus::Infeasible;
                 answer.infeasible_how = Some("farkas-simplex");
+                ending.farkas = Some(self.by_constraint(&r.dual, 0.0));
             }
             LpStatus::Unbounded if r.ray.len() >= self.n_struct => {
-                let side = |v: f64| if v.abs() >= INF { v.signum() } else { 0.0 };
-                let l: Vec<f64> = l.into_iter().map(side).collect();
-                let u: Vec<f64> = u.into_iter().map(side).collect();
-                if !self.is_ray(&r.ray, &l, &u, deadline) {
-                    return None;
-                }
+                let side = |v: &f64| if v.abs() >= INF { v.signum() } else { 0.0 };
+                let l: Vec<f64> = l.iter().map(side).collect();
+                let u: Vec<f64> = u.iter().map(side).collect();
+                let ray = self.ray_near(&r.ray, &l, &u, deadline)?;
                 let point = self.any_point(check, opts, deadline)?;
                 answer.status = SolveStatus::Unbounded;
                 answer.objective = Some(point.objective);
                 answer.x = Some(point.x);
                 answer.solutions = 1;
+                ending.ray = rounded(&ray);
             }
             _ => return None,
         }
-        Some(found)
+        Some((found, ending))
     }
 
     fn nothing_yet(&self) -> Solution {
@@ -800,7 +893,7 @@ impl Milp {
         }
         // A kept basis starts the engine's root, and rows written on demand need its search.
         if self.integer.is_empty() && hooks.points.is_none() && opts.memory.is_none() {
-            if let Some(found) = self.vertex(&mut check, opts, deadline) {
+            if let Some((found, _)) = self.vertex(&mut check, opts, deadline, None) {
                 if let (Some(_), Some(first)) = (&found.solution.x, &opts.first_point) {
                     first.note();
                 }
@@ -844,7 +937,7 @@ impl Milp {
             let run = Run {
                 seed,
                 hooks,
-                ..self.whole(opts.max_nodes, left(deadline))
+                ..self.whole(self.most_nodes(opts, hooks), left(deadline))
             };
             let r = match &opts.memory {
                 None => self.run(run, opts),
@@ -911,6 +1004,7 @@ impl Milp {
         } else {
             match stop {
                 MilpStop::Time => SolveStatus::TimeLimit,
+                MilpStop::Nodes if answer.nodes < opts.max_nodes => SolveStatus::Unresolved,
                 MilpStop::Nodes | MilpStop::OpenNodes => SolveStatus::NodeLimit,
                 MilpStop::Interrupted => SolveStatus::Interrupted,
                 _ => SolveStatus::Unresolved,
@@ -939,6 +1033,16 @@ impl Milp {
             answer.bound = Some(self.sign * value.map_or(bound, |v| v.min(bound)));
         }
         Ok(answer)
+    }
+
+    /// The nodes that the engine may take. Without an integer there is nothing to split, and it
+    /// would solve the root for ever where the LP has no bound that rounding leaves standing: a
+    /// cost that nearly cancels along a direction without an end.
+    fn most_nodes(&self, opts: &SolveOptions, hooks: Asked) -> usize {
+        match self.integer.is_empty() && hooks.points.is_none() {
+            true => opts.max_nodes.min(LP_NODES),
+            false => opts.max_nodes,
+        }
     }
 
     fn better(&self, a: Option<CheckedPoint>, b: Option<CheckedPoint>) -> Option<CheckedPoint> {
@@ -1040,31 +1144,44 @@ impl Milp {
         check.check(&r.x).ok()
     }
 
-    /// Whether a direction near `d` has negative cost and keeps every row and bound,
-    /// exactly. The LP's rounding is removed by trying small denominators, and then by
-    /// [`Self::on_its_rows`].
+    /// Whether [`Self::ray_near`] finds a direction.
     fn is_ray(&self, d: &[f64], l: &[f64], u: &[f64], deadline: Option<Instant>) -> bool {
+        self.ray_near(d, l, u, deadline).is_some()
+    }
+
+    /// A direction near `d` that has negative cost and keeps every row and bound, exactly.
+    /// The LP's rounding is removed by trying small denominators, and then by
+    /// [`Self::on_its_rows`].
+    fn ray_near(
+        &self,
+        d: &[f64],
+        l: &[f64],
+        u: &[f64],
+        deadline: Option<Instant>,
+    ) -> Option<Vec<BigRational>> {
         let d = &d[..self.n_struct];
         if d.iter().any(|v| !v.is_finite()) {
-            return false;
+            return None;
         }
         let kept = |v: &&f64| **v > RAY_NOISE;
         let sizes: Vec<f64> = d.iter().map(|v| v.abs()).collect();
-        let Some(least) = sizes.iter().filter(kept).copied().reduce(f64::min) else {
-            return false;
-        };
+        let least = sizes.iter().filter(kept).copied().reduce(f64::min)?;
         let most = sizes.iter().copied().fold(0.0, f64::max);
-        let whole = [least, most].iter().any(|&unit| {
-            (1..=12).any(|q| {
+        let whole = [least, most].iter().find_map(|&unit| {
+            (1..=12).find_map(|q| {
                 let q = f64::from(q);
                 let near: Vec<f64> = d.iter().map(|v| (v / unit * q).round()).collect();
-                near.iter().all(|v| v.is_finite())
-                    && self.keeps_everything(&near.into_iter().map(exact).collect::<Vec<_>>(), l, u)
+                if near.iter().any(|v| !v.is_finite()) {
+                    return None;
+                }
+                let near: Vec<_> = near.into_iter().map(exact).collect();
+                self.keeps_everything(&near, l, u).then_some(near)
             })
         });
-        whole
-            || (self.on_its_rows(d, deadline))
-                .is_some_and(|near| self.keeps_everything(&near, l, u))
+        whole.or_else(|| {
+            let near = self.on_its_rows(d, deadline)?;
+            self.keeps_everything(&near, l, u).then_some(near)
+        })
     }
 
     /// The direction near `d` that keeps exactly, as equations, the rows that `d` keeps so but
