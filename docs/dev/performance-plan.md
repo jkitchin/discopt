@@ -33781,3 +33781,22 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well.
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
+
+## 304. A scheduling MILP that took more nodes than before: the order of the rows, not the engine (2026-12-31, #3018)
+
+The issue: a big-M scheduling MILP proved in 15,437 nodes by c7cf9a8d has no proof after 40,000 in 0.19.0, and with symmetry rows and M = 1e8 it takes 4,069 for 1,202. Its bound equals the optimum from the start, so all nodes look for a schedule.
+
+*Experiment, before a bisection.* c7cf9a8d has no `random_seed`, so the variables and rows of the `.nl` files are shuffled, and both versions get the same files. `nl_spatial`, 40,000 nodes, 200 or 300 s. A run at the limit counts with the nodes it had.
+
+| model | files | nodes, geometric mean, c7cf9a8d and now | ratio, with two standard errors | proved |
+|---|---|---|---|---|
+| tight M, makespan row | 9 orders | 16,717, 10,813 | 0.65 (0.36 to 1.16) | 7, 8 |
+| symmetry rows, M = 1e8 | 8 orders | 4,585, 4,464 | 0.97 (0.27 to 3.47) | 7, 7 |
+| 8 other batch mixes | 3 orders each | 9,671, 11,686 | 1.21 (0.83 to 1.75) | 17, 15 |
+| all | 41 | 9,428, 9,522 | 1.01 (0.71 to 1.43) | 31, 30 |
+
+- The order as written is the one of the nine on which the new version has no proof, and on the other eight it takes fewer nodes. Now 21 files take fewer and 19 more.
+- Within one version the order alone changes the nodes by up to 26 times (c7cf9a8d) and 41 times (now). The 3.4 of the issue is well within that.
+- The values are equal on the 27 files that both prove.
+
+**Nothing was changed, and nothing bisected**: there is no difference on average to look for. What is not excluded is one below 1.4 times, for which 41 files are too few. A change to the search of this class needs several orders of each model, or it measures the order.
