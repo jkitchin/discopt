@@ -28,6 +28,12 @@ The release procedure that produces these entries is documented in
   first searches for a point for a twentieth of the time, at most 5 s: by flips on dense ones, and on sparse ones by optimizing most
   variables at once by elimination while a few are fixed. On the 40 such models of MINLPLib that are open after 10 s, the median
   distance to the best known value goes from 20.9 % to 0.21 %, 11 reach it and 0 did, and no proof is lost.
+- **Phase equilibrium by the tangent plane criterion.** The Rust solver recognizes functions that grow with a power of a factor on
+  all their variables, as the Gibbs energy of a phase does. It searches only the far faces of their box, and where linear balances
+  hold several of them together it takes these into the objective at the multipliers of the best point. Of 150
+  random mixtures 135 are proved in 10 s on one thread, 101 before, and none is lost.
+  MINLPLib's `ex6_2_5`, `ex6_2_7` and `ex6_2_13`, which no solver listed there has closed, are proved in under 1 s each. The option
+  `faces = 0` of the Rust solver switches it off.
 
 ### Fixed
 

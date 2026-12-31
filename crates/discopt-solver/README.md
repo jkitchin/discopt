@@ -54,6 +54,9 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   degrees) solved exactly and in whole numbers where their structure allows it: by eliminating
   the variables where few of them meet at a time, and by fixing signs where nearly all meet
   and there are at most 64. Where it does not, they start from a good point.
+- Phase equilibrium, and other models made of functions without a scale of their own, by the
+  tangent plane criterion: the balances are priced at the multipliers of the best point, and
+  each phase is searched on the faces of its box only.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

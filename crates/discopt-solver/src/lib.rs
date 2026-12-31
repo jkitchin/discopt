@@ -47,6 +47,7 @@ mod kinks;
 mod knapsack;
 mod lifted;
 mod linear;
+mod linked;
 mod logic;
 mod logic_oa;
 mod lots;
@@ -68,6 +69,7 @@ mod products;
 mod relaxation;
 mod rewrite;
 mod routes;
+mod scale;
 mod separate;
 mod shares;
 mod shrink;
@@ -1454,19 +1456,22 @@ fn search_as_is(
                 );
             }
         }
-        let Some(other) = Rewritten::of(model, deadline) else {
-            return spatial(model, &remaining(opts, started), &mut local);
-        };
-        // A number of the rewritten model may be too large for the search.
-        let rest = other.with_points(remaining(opts, started));
-        let part = (within("rewritten"), other.stands_for(model));
-        let found = search_as_is(other.model(), &rest, false);
-        drop(part);
-        if let Ok(found) = found {
-            return Ok(other.judge(found, opts, deadline));
-        }
+        // Without a scale, by the faces of its box or of those of its blocks.
         let rest = remaining(opts, started);
-        return spatial(model, &rest, &mut local);
+        let look = |m: &ModelRepr, o: &SolveOptions, l: &mut PounceLocal| spatial(m, o, l).ok();
+        let first = scale::by_faces(model, &rest, solve)
+            .or_else(|| linked::solve(model, &rest, &mut local, look));
+        let Some(first) = first else {
+            return by_the_tree(model, &remaining(opts, started), &mut local);
+        };
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let mut rest = remaining(opts, started);
+        rest.start = first.x.clone().or(rest.start);
+        rest.max_nodes = rest.max_nodes.saturating_sub(first.nodes).max(1);
+        let second = by_the_tree(model, &rest, &mut local);
+        return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
     };
     if convex.status != SolveStatus::Unresolved {
         return Ok(convex);
@@ -1590,6 +1595,28 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
         .solutions
         .saturating_sub(usize::from(first.x.is_some()));
     second
+}
+
+/// `model` by the spatial search, rewritten where that helps.
+fn by_the_tree(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: &mut PounceLocal,
+) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    let Some(other) = Rewritten::of(model, deadline) else {
+        return spatial(model, &remaining(opts, started), local);
+    };
+    // A number of the rewritten model may be too large for the search.
+    let rest = other.with_points(remaining(opts, started));
+    let part = (within("rewritten"), other.stands_for(model));
+    let found = search_as_is(other.model(), &rest, false);
+    drop(part);
+    match found {
+        Ok(found) => Ok(other.judge(found, opts, deadline)),
+        Err(_) => spatial(model, &remaining(opts, started), local),
+    }
 }
 
 fn remaining(opts: &SolveOptions, started: Instant) -> SolveOptions {

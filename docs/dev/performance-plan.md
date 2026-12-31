@@ -33838,3 +33838,35 @@ Four proofs take 0.3 to 0.8 s longer, which is the search's share. With its full
 *Falsified: the point as the start of the MILP.* `chimera_mis-01` and `-02` were lost that way, 7.8 s against 28.3 s, although the start was the optimum. A seeded solve skips the engine's presolve and its restarts (`solve_milp_node_hooked_at`, `search_with_restarts`), because a seed is in the columns before presolve. So the MILP search is not told of the point, and the answer has the better of the two. **Open**: the same holds for a start that a caller gives. `solve_presolved` can map a seed already, but opening the two gates needs a panel on MILPs, and `DISCOPT_HIGHS_RESTART_INCUMBENT` shows that a seed can hurt. The population that `DISCOPT_MILP_SYM_SEEDED` waits for is this one.
 
 **A deadline that was not kept**, found on the way: the path and tableau separators (`highs_cutgen/separators.rs`) had no look at the clock, and at one node of `hadamard_7` the first took 15 s past a limit of 10 s. They now stop between two rows, as the mod-k one does: 24.6 s became 10.2 s. `hadamard_9` (363,000 products of nine variables) still takes 17 s for a limit of 10 s, as before: its log says nothing between reading the model and the end. Why was not looked at.
+
+## 305. Phase equilibrium: functions without a scale, and the rows that link them (2026-12-31)
+
+*Found*: `ex6_2_5`, `_7` and `_13` (3 or 2 phases, 3 components each, a Gibbs energy over linear balances) are open after 10 s with bounds of -167.5 for -70.75, -1.71 for -0.161 and -0.2165 for -0.2162, and no solver listed for them has closed them to 1e-4 (for `_13` the best listed bound misses that by a hair, at 1.01e-4). They were proved outside the solver by the tangent plane criterion (Michelsen 1982): price the balances at the multipliers of the best point, and show for each phase that its energy lies nowhere below the plane.
+
+*Hypothesis 1*: the existing pricing (`Model::solve_lagrangian`) does that by itself. **False.** With the three balances priced its bounds after 30 s are -209.5, -3.14 and -0.434, all worse than the tree's. Two reasons, and both had to go:
+
+- *A priced phase does not close.* The energy of a phase grows with its amount, `f(t x) = t f(x)`, so where its least value 0 is taken, it is taken on a whole ray. The tree splits that ray to the end: 56,000 to 76,000 nodes in 30 s and a gap left. But by the same property the least value over a box is 0 or lies on the far ends of the variables. The 24 faces of the priced phases of the three models close in 1 to 1,365 nodes, 0.006 to 0.57 s.
+- *Column generation from 0 is slow to find the multipliers.* With the phases closed it was still at -193, -2.81 and -0.43 after 60 s. The multipliers of the best point, which is there after the first node, decide in one round.
+
+**Now** `scale.rs` finds such functions. It gives every expression the power by which it grows and what is left with a logarithm: `x ln x + y ln y - (x + y) ln (x + y)` has degree 1 although none of its terms has. What rounding leaves of these logarithms goes into the bound. Rows count where they go on holding further out. The faces are searched for up to 8 continuous variables. `linked.rs` handles several such functions that linear rows hold together: one node for a point, multipliers by weighted least squares there, one solve per phase, a third of the time at most. What does not close goes to the search with the bound and the point.
+
+*Panel*, 10 s, one thread, commit `92266eef` against this change; the random models have 2 or 3 components, `NRTL` and so on 2 or 3 phases, and `priced` stands for a single phase with a linear part:
+
+| models | applies to | proved before | now | lost | total time before | now |
+|---|---|---|---|---|---|---|
+| 25 `NRTL` | 25 | 11 | 24 | 0 | 147.9 s | 18.9 s |
+| 25 `UNIQUAC` | 25 | 15 | 20 | 0 | 119.1 s | 63.8 s |
+| 25 Redlich-Kister | 25 | 5 | 19 | 0 | 213.3 s | 84.6 s |
+| 75 priced, 25 of each | 75 | 70 | 72 | 0 | 83.6 s | 47.7 s |
+| 25 quadratic forms over a box, 3 to 8 variables | 15 | 25 | 25 | 0 | 0.5 s | 0.9 s |
+| 10 `ex6_2` | 9 | 7 | 10 | 0 | 33.2 s | 5.8 s |
+
+No value differs and no bound lies above a point of the other arm. Of the 140 that both prove, 27 are faster by at least 0.3 s and 7 slower, by 3.3 s at most (4.2 to 7.5 s); `ex6_2_6` takes 2.0 s for 1.3 s, as a gap of 1e-6 is as large as its value and the one round just misses it. The gain is on random models of the kind, so it is not one of a benchmark. The method comes after the rewriting that shows a model to be convex, which is the better way where both apply. It is a narrow kind, though: of 867 models of MINLPLib with at most 200 variables 16 have this form, nine of the ten `ex6_2` and seven that take under 0.1 s in any case. `ex6_2_5`, `_7` and `_13` take 0.8, 0.8 and 0.5 s, and their values are those of the first proof, which bounded each phase with outward rounding.
+
+*Falsified: the same for blocks of any kind.* 522 nonconvex models of the library have at least two nonlinear blocks and linear rows between them. On 72 that were open after 30 s, with blocks of 2 to 30 variables, all linking rows were priced by column generation for 20 s. The bound was better than the tree's on one (`sonetgr17`: -10070.6 for -28756.5, optimum -9594, which others have closed). The threshold set beforehand was five, so there is no such route. It agrees with section 204.
+
+*Two mistakes on the way, each with a test now.* The part of the way that a point has gone at least, needed where the least value is positive, was the wrong way round for variables that are negative throughout, and the bound too high. And the multiplier of an inequality was taken with any sign, which makes no bound.
+
+*Not solved*: 15 of the random models are open after 10 s. More than 8 variables in a phase, and models with a phase that has a scale, take the old way.
+
+Open models with a proof: 18, of which 15 come from the solver itself now, and 11 have no proof elsewhere that is known here.

@@ -541,6 +541,7 @@ const CURVATURE: Extra = Extra {
     shrink: true,
     lp_dive: true,
     relaxation_milp: true,
+    faces: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

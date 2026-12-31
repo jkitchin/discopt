@@ -49,6 +49,8 @@ pub(crate) struct Run<'a> {
     pub(crate) opts: &'a SolveOptions,
     pub(crate) deadline: Option<Instant>,
     pub(crate) nodes: usize,
+    /// The absolute gap of a part, where it is not [`FINER`] than that of the whole.
+    pub(crate) part_gap: Option<f64>,
 }
 
 impl<'a> Run<'a> {
@@ -57,6 +59,7 @@ impl<'a> Run<'a> {
             opts,
             deadline: opts.time_limit.and_then(|t| Instant::now().checked_add(t)),
             nodes: 0,
+            part_gap: None,
         }
     }
 
@@ -78,7 +81,7 @@ impl<'a> Run<'a> {
             time_limit: (self.deadline).map(|d| d.saturating_duration_since(Instant::now())),
             max_nodes: self.opts.max_nodes - self.nodes.min(self.opts.max_nodes),
             rel_gap: FINER * self.opts.rel_gap,
-            abs_gap: FINER * self.opts.abs_gap,
+            abs_gap: (self.part_gap).unwrap_or(FINER * self.opts.abs_gap),
             start: None,
             log: None,
             first_point: None, // a part's is none of the model
