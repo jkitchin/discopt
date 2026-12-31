@@ -33871,8 +33871,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there.
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well.
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 308 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 308 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -33969,3 +33969,43 @@ A lot-sizing model (300 columns, 60 binary, 165 rows) whose first right side is 
 *The cutoff and the gap.* `gap_closed` has no allowance for rounding since #3016, and a cutoff one gap below the start is a bound whose gap may round to more than the gap. With the costs of the second file scaled by 60 factors, 36 had no proof from the MILP engine and went to the spatial search, which proved them in 54 nodes. `one_gap_below` takes the next numbers up until the test holds, and all 60 end at the root.
 
 *Still open*, all the same before and after. 3 of the 800 have no proof. In one, a row of integers only is missed by 1e-7: the engine takes the point, and the check, which allows such a row nothing, does not. In another the LP has points at 1e10 that the rounding of its rows lets in. The third, moved off by 1e-4, ends `unresolved` with a point that the check takes and no bound. And on one model moved off by 1e-6 the answer is 904.12 at the root, where HiGHS has 1031.90: each is a point within the tolerances of its solver, and which of them counts is a matter of 1e-6.
+
+## 308. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+
+What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
+
+*Entry experiments.*
+
+- **Is it the point?** On 50 random models of all forms that stay open at the root, the best known point as the start closes 4 more there, and both arms prove 24. So on most a better point is not what is missing.
+- **Is it the form?** 300 new random models, each in the three forms, 2,000 nodes and 10 s. More than one node: `p` 53, `q` 5, `pq` 6. No proof: 31, 0, 0. Nodes: 65,204, 2,400, 2,199. The values of the forms agree.
+- **What does the `q` form have?** The flow from each source to each product, as its products. Written into the 53 open `p` models as columns `v_ij` with linear rows only, they leave 6 open, none without a proof, and 3,823 nodes for 64,957. That is as good as the `q` form (5). The products `q_i y_j = v_ij` on top of them bring little (5 open) and take 40 s for 9.
+
+**Now, 1: the relaxation has these flows** (`crates/discopt-core/src/bnb/flows.rs`). Let columns `y_j >= 0` be multiplied by the same `p_k`. A row without a right-hand side that reads the `y_j` and the products `p_k y_j` only by their sums holds for each part of it when it is multiplied by the share `s_j = y_j / sum y`. With new columns `v_ij = x_i s_j` for its other columns `x_i` that is a linear row for each `j`. The rows decide, not the names or the shape of a model, so it also finds pools that feed each other, and rows that presolve has rewritten. `DISCOPT_POOL_FLOWS=0` opts out.
+
+**Now, 2: the search of section 304 has a second start** where there is a point (`sides.rs` `better_end`). The steps begin in the middle of what the relaxation allows and end at the nearest local optimum. When they end, the least and the greatest value of each held column, over the part of the relaxation that is better than the point, is a start too. In the issue's model the quality is 1 at the optimum of 400 and 3 at the one of 600. It is part of `DISCOPT_SIDES_BESIDE_POINT`, and its time is that of the search.
+
+**The model of the issue** takes 1 node with a root bound of 600 in all three forms. The second start does that; the flows alone leave it at 3 nodes.
+
+**The panel**, `discopt-solver`, `deterministic=1`, one thread, 300 nodes, 10 s, before and after:
+
+| models | proved | more than one node | nodes where both have a proof | time, s |
+|---|---|---|---|---|
+| 300 random, `p` form | 258 → 295 | 53 → 7 | 1,266 → 258 | 102 → 32 |
+| the same in the `q` and `pq` forms (600) | 596 → 596 | 11 → 10 | 1,515 → 1,512 | 51 → 51 |
+| 300 of the shape of Haverly's, three forms (900) | 898 → 898 | 44 → 36 | 2,141 → 1,911 | 28 → 28 |
+| 750 of the older random ones | 714 → 738 | 52 → 14 | 1,381 → 716 | 75 → 57 |
+| 60 larger | 41 → 57 | 22 → 6 | 54 → 54 | 70 → 35 |
+
+- All optimal values agree. Of the first three rows two models take more nodes than before, and 23 fewer.
+- *Bounds.* The root bound of 870 models in the `p` form, with the flows and without: 117 are tighter and none is looser (the most by 2.4e-8). None is past a point of its model.
+- *The new start alone*: of 900 models of Haverly's shape 40 for 44 have more than one node, and none takes more. Haverly's second problem in the `q` and `pq` forms in 40 orders of its variables: not closed at the root in 21, and now in none.
+- *The `.nl` files of the repository* (185, 200 nodes, 5 s): 136 and 136 proved, with equal values, and equal nodes but for `haverly`, 41 → 1. Three that the clock ended differ in nodes. 156 s each.
+- *MINLPLib.* 25 of the 1,549 models read (all below 3 MB) get flows, as written. At 12 s, off and on: 7 and 11 proved. `pooling_digabel16`, `18` and `19` are proved at the root in about 3 s and `genpooling_lee2` in 845 nodes; all four were open. Where both are open the bound is tighter on 3 and looser on none. No bound is past the reference (50 checks).
+
+*Falsified on the way.*
+
+- *Any set of columns with a common factor is a pool.* It gave `pedigree_ex1058` 98 million columns after two minutes. What is wrong there: without a row that reads a product, splitting the point of the relaxation itself keeps all the new rows, so they cut nothing. A set now comes from such a row, and finding all of them takes at most 0.4 s on these and the files of the repository. The new columns are at most four for each that is there.
+- *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
+- *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
+
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. Rows with a right-hand side are not used: they would need the shares as columns.

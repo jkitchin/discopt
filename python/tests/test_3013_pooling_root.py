@@ -3,7 +3,11 @@
 The model here has local optima at 400 and 600 and a relaxation worth 1000. The root is
 closed by tightening the box with the value of a point, and with 400 it is not. The products of
 such a model have two sides, and linear programs over them find the 600 from the proportions of
-the sources. From the quality of the pool they do not, and that form still branches."""
+the sources. From the quality of the pool they do if they begin at an end of its range too.
+
+A larger model by the quality has a weak relaxation with any point: nothing in it says that all
+the pool sends out is one mixture of what came in. The flows from the sources to the products do
+(`crates/discopt-core/src/bnb/flows.rs`)."""
 
 import discopt.modeling as dm
 import pytest
@@ -63,7 +67,7 @@ def _solve(form):
     return r
 
 
-@pytest.mark.parametrize("form", ["q", "pq"])
+@pytest.mark.parametrize("form", FORMS)
 def test_the_root_is_closed_with_the_better_point(form):
     r = _solve(form)
     assert r.node_count == 1
@@ -77,3 +81,51 @@ def test_the_opt_out_is_the_search_before(form, monkeypatch):
     old = _solve(form)
     assert old.node_count > 1 and old.root_bound > 900
     assert new.node_count <= old.node_count
+
+
+def _two_pools(whole):
+    """Two sources, two pools and three products, with two qualities. The balance of a quality
+    reads each product of it, or with ``whole`` the one with all that the pool sends out."""
+    quality = {"a": (1.8, 3.3), "b": (2.7, 0.8)}
+    cost = {"a": 9.2, "b": 12.0}
+    limit = [(2.7, 2.3), (2.4, 1.3), (1.2, 2.5)]
+    price, demand = [11.0, 12.5, 12.9], [100.0, 200.0, 600.0]
+    m = dm.Model("two_pools")
+    y = {
+        (pool, j): m.continuous(f"y{pool}{j}", lb=0, ub=d)
+        for pool in "PQ"
+        for j, d in enumerate(demand)
+    }
+    x = {(s, pool): m.continuous(f"x{s}{pool}", lb=0, ub=900) for pool in "PQ" for s in cost}
+    p = {}
+    for pool in "PQ":
+        out = [y[pool, j] for j in range(3)]
+        m.subject_to(sum(x[s, pool] for s in cost) == sum(out))
+        for k in range(2):
+            ends = [q[k] for q in quality.values()]
+            p[pool, k] = q = m.continuous(f"p{pool}{k}", lb=min(ends), ub=max(ends))
+            mixed = q * sum(out) if whole else sum(q * part for part in out)
+            m.subject_to(mixed == sum(quality[s][k] * x[s, pool] for s in cost))
+    for j, d in enumerate(demand):
+        total = y["P", j] + y["Q", j]
+        m.subject_to(total <= d)
+        for k in range(2):
+            m.subject_to(p["P", k] * y["P", j] + p["Q", k] * y["Q", j] <= limit[j][k] * total)
+    m.maximize(
+        sum(price[j] * v for (_, j), v in y.items()) - sum(cost[s] * v for (s, _), v in x.items())
+    )
+    return m
+
+
+@pytest.mark.parametrize("whole", [False, True])
+def test_the_flows_through_a_pool_close_the_root(whole, monkeypatch):
+    def solve():
+        return _two_pools(whole).solve(time_limit=60, max_nodes=50, deterministic=True)
+
+    r = solve()
+    assert r.status == "optimal" and r.objective == pytest.approx(68, abs=1e-3)
+    assert r.node_count == 1
+    assert 68 - 1e-6 <= r.root_bound <= 68.01
+    monkeypatch.setenv("DISCOPT_POOL_FLOWS", "0")
+    old = solve()
+    assert old.status == "node_limit" and old.root_bound > 200

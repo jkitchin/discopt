@@ -38,7 +38,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{poly_cuts, relaxation_milp, sides, slp};
+use crate::bnb::{flows, poly_cuts, relaxation_milp, sides, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -126,8 +126,6 @@ const SIDES_SHARE: f64 = 0.2;
 const SIDES_FIRST: f64 = 0.4;
 /// Where the first local solve has a point, it has as long as that one took, at least this.
 const SIDES_LEAST: Duration = Duration::from_millis(50);
-/// And what makes its point another one than that, as a share of the value or of 1.
-const BETTER: f64 = 1e-4;
 /// How long it goes on during the search, against the time since the last look for a point. Of
 /// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
 /// were up to 0.4% looser than without any of it, and up to 0.2% with this.
@@ -1720,7 +1718,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// have two sides ([`sides::search`]), for at most `most`.
     ///
     /// With `best`, the value of the point there is, this is for another local optimum. A point
-    /// that is better by less than [`BETTER`] is the same one, less accurate: it ends where a
+    /// that is not [`sides::better_than`] it is the same one, less accurate: it ends where a
     /// linear program does, on rows with a tolerance. So it is not kept.
     fn by_sides(
         &mut self,
@@ -1736,7 +1734,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let ends = [share(SIDES_FIRST), time].map(|t| stage_end(mark.0 + t));
         let over = || crate::clock::past(ends[1]) || self.since(mark) >= time;
         let n = self.lo.len();
-        let below = best.map_or(f64::INFINITY, |b| b - BETTER * b.abs().max(1.0));
+        let below = best.map_or(f64::INFINITY, sides::better_than);
         let mut judge = |x: &[f64]| {
             let value = points.value_of(&x[..n])?;
             match value < below {
@@ -1744,7 +1742,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 false => Some(value),
             }
         };
-        let found = sides::search(spec, &lp_options(), ends, &over, &mut judge);
+        let found = sides::search(spec, &lp_options(), ends, best, &over, &mut judge);
         let found = found.filter(|&v| v < below);
         self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
@@ -3133,6 +3131,7 @@ fn search_spatial(
     let meet = |spec: &mut SpatialKernelSpec| {
         let best = points.borrow().best.as_ref().map(|p| p.x.clone());
         poly_cuts::add(spec, &best.unwrap_or_else(|| box_centre(&lo, &hi)));
+        flows::add(spec);
     };
     meet(&mut build.spec);
     let limit = Instant::now() + tightening_time(deadline);
