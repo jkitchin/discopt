@@ -330,6 +330,13 @@ branch and bound. More time or `threads` can therefore change which method you g
 `solved by elimination` or `solved by fixing signs`; `algorithm_route` begins with
 `rust-spatial` for both. A single constraint is enough to rule both out.
 
+Where neither fits, a search for a good point comes first, for a twentieth of the time and at
+most 5 s, and the log gives its value as `a point to start from`. On dense polynomials it flips
+one variable at a time {cite:p}`LuGloverHao2010`; on sparse ones it fixes a few variables and
+finds the best values of all others together, again and again
+{cite:p}`HamzeDeFreitas2004,Selby2014`. The point proves nothing by itself: the gap that is
+reported is still that of the search after it.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

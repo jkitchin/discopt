@@ -24,9 +24,15 @@ The release procedure that produces these entries is documented in
   work first and takes the cheaper of the two methods, or neither. Of 24 random dense models of degree 2 to 4 with 25 to 60
   variables, 17 are proved in 10 s on one thread, 6 before. Of MINLPLib's `autocorr_bern*`, `35-35fix` and `40-40`, which no solver
   listed there has closed, take 1.4 s on one thread and 4 s on four.
+- **Much better points for 0/1 polynomials without constraints that stay open** (QUBO, max-cut, spin glasses). The Rust solver
+  first searches for a point for a twentieth of the time, at most 5 s: by flips on dense ones, and on sparse ones by optimizing most
+  variables at once by elimination while a few are fixed. On the 40 such models of MINLPLib that are open after 10 s, the median
+  distance to the best known value goes from 20.9 % to 0.21 %, 11 reach it and 0 did, and no proof is lost.
 
 ### Fixed
 
+- **The MILP engine's path and tableau cuts keep the time limit.** They did not look at the clock, and a single node
+  of MINLPLib's `hadamard_7` ran 15 s past a limit of 10 s.
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
   flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
   the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.

@@ -16,6 +16,7 @@
 //! tolerance.
 
 use crate::boolean::Terms;
+use crate::flips::Random;
 use discopt_core::clock::{self, Instant};
 use discopt_core::parallel::threads_available;
 use std::collections::{BTreeMap, HashMap};
@@ -31,14 +32,12 @@ const MAX_ITEMS: usize = 1 << 18;
 /// The search is shared out by the values of so many variables.
 const PART: usize = 12;
 /// Coefficients read per second by one thread, to see before the start that the time is
-/// enough: about half of what was measured.
-const ITEMS_PER_SECOND: f64 = 2e9;
+/// enough. Measured were 3.3e9 to 5e9.
+const ITEMS_PER_SECOND: f64 = 3.5e9;
 /// What it may take where the caller sets no limit, in seconds.
 const LONGEST: f64 = 3600.0;
 /// Random dives for the estimate.
 const DIVES: usize = 400;
-/// Coefficients read in the search for a good point before the start.
-const POINT_WORK: u64 = 100_000_000;
 
 pub(crate) struct Found {
     pub choice: HashMap<usize, bool>,
@@ -46,15 +45,17 @@ pub(crate) struct Found {
 }
 
 /// An optimal 0/1 value of each variable, or `None` when it would take too much, or longer
-/// than the seconds of `other`, which another method needs.
+/// than the seconds of `other`, which another method needs. It looks below the point where
+/// the variables of `ones` are 1.
 pub(crate) fn least(
     terms: &Terms,
     deadline: Option<Instant>,
     threads: usize,
     other: Option<f64>,
+    ones: &[usize],
 ) -> Option<Found> {
     let spins = Spins::of(terms)?;
-    let (value, at) = spins.good_point(deadline)?;
+    let (value, at) = spins.point(ones);
     // As in the elimination: under `determine` the caller's whole limit counts.
     let left = match clock::is_deterministic() {
         true => clock::limit().map(|t| t.as_secs_f64()),
@@ -202,67 +203,11 @@ impl Spins {
         vec![self.coefficients.clone(); self.vars.len() + 1]
     }
 
-    /// The best point of a tabu search with several starts, which is what the bounds are
-    /// compared with from the beginning.
-    fn good_point(&self, deadline: Option<Instant>) -> Option<(i32, u64)> {
-        let n = self.vars.len();
-        let mut with = vec![Vec::new(); n];
-        for (k, m) in self.monomials.iter().enumerate() {
-            places(m.0).for_each(|v| with[v].push(k as u32));
-        }
-        let mut random = Random(0x9e37_79b9_7f4a_7c15);
-        let mut best = (i32::MAX, 0);
-        let mut work = 0;
-        // Not much more than a search of a small polynomial would read.
-        let most = POINT_WORK.min((self.coefficients.len() as u64) << (n / 2));
-        while work < most {
-            if clock::over(deadline) {
-                return None;
-            }
-            let mut ones = random.next() & (u64::MAX >> (MAX_VARS - n));
-            let mut value = self.value(ones);
-            let mut now: Vec<i32> = (self.monomials.iter())
-                .map(|&(set, c)| {
-                    if (set & !ones).count_ones().is_multiple_of(2) {
-                        c
-                    } else {
-                        -c
-                    }
-                })
-                .collect();
-            // What the monomials with each variable are worth together: a flip takes it twice.
-            let mut own: Vec<i64> = (with.iter())
-                .map(|of| of.iter().map(|&k| i64::from(now[k as usize])).sum())
-                .collect();
-            best = best.min((value, ones));
-            let mut until = vec![0; n];
-            let mut since = 0;
-            for step in 1.. {
-                let better = |v: usize| i64::from(value) - 2 * own[v] < i64::from(best.0);
-                let open = (0..n).filter(|&v| until[v] < step || better(v));
-                let Some(v) = open.max_by_key(|&v| own[v]) else {
-                    break;
-                };
-                value = (i64::from(value) - 2 * own[v]) as i32;
-                ones ^= 1 << v;
-                for &k in &with[v] {
-                    let k = k as usize;
-                    now[k] = -now[k];
-                    places(self.monomials[k].0).for_each(|w| own[w] += 2 * i64::from(now[k]));
-                }
-                work += (4 * with[v].len() + n) as u64;
-                until[v] = step + 3 + (random.next() % 8) as usize;
-                since += 1;
-                if value < best.0 {
-                    best = (value, ones);
-                    since = 0;
-                }
-                if since > 20 * n {
-                    break;
-                }
-            }
-        }
-        Some(best)
+    /// The point where the variables of `ones` are 1, or one with the same value.
+    fn point(&self, ones: &[usize]) -> (i32, u64) {
+        let of = self.vars.iter().enumerate();
+        let at = of.fold(0, |set, (k, v)| set | u64::from(ones.contains(v)) << k);
+        (self.value(at), at)
     }
 
     /// How many coefficients a search below `value` reads, by the mean of random dives.
@@ -480,21 +425,14 @@ fn free_signs(monomials: &[(u64, i32)], n: usize) -> Vec<bool> {
     fixed
 }
 
-/// Marsaglia's xorshift, so that a run can be repeated.
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flips::Flips;
+
+    fn good_point(terms: &Terms) -> Vec<usize> {
+        Flips::of(terms).good_point(20_000_000, None).1
+    }
 
     /// A polynomial with small coefficients in monomials of the given degrees.
     fn polynomial(n: usize, count: usize, degrees: &[usize], seed: u64) -> Terms {
@@ -547,7 +485,8 @@ mod tests {
                     .map(|p| at(&terms, &|v| p >> v & 1 == 1))
                     .min();
                 for threads in [1, 3] {
-                    let found = least(&terms, None, threads, None).expect("small");
+                    let found =
+                        least(&terms, None, threads, None, &good_point(&terms)).expect("small");
                     let value = at(&terms, &|v| found.choice.get(&v) == Some(&true));
                     assert_eq!(Some(value), least_of_all, "seed {seed}");
                 }
@@ -567,7 +506,7 @@ mod tests {
         let terms = polynomial(16, 300, &[2, 3, 4], 5);
         let spins = Spins::of(&terms).unwrap();
         let (value, _, few) = spins.search(i32::MAX, 0, 1, None).unwrap();
-        let (good, point) = spins.good_point(None).unwrap();
+        let (good, point) = spins.point(&good_point(&terms));
         let (same, kept, fewer) = spins.search(good, point, 1, None).unwrap();
         assert_eq!((value, kept), (same, point), "the point was the best one");
         assert!(fewer <= few);
@@ -591,7 +530,7 @@ mod tests {
     fn what_it_takes_is_known_before() {
         let terms = of_signs(&polynomial(26, 1500, &[4], 11));
         let spins = Spins::of(&terms).unwrap();
-        let (value, point) = spins.good_point(None).unwrap();
+        let (value, point) = spins.point(&good_point(&terms));
         let (_, _, nodes) = spins.search(value, point, 1, None).unwrap();
         // The estimate counts coefficients; a node reads at most all of them.
         let per_node = spins.estimate(value) / nodes as f64;
@@ -601,7 +540,7 @@ mod tests {
         );
         // A dense polynomial that would take years is left alone at once.
         let large = of_signs(&polynomial(64, 20_000, &[4], 3));
-        assert!(least(&large, None, 1, None).is_none());
+        assert!(least(&large, None, 1, None, &good_point(&large)).is_none());
     }
 
     #[test]

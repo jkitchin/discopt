@@ -33807,6 +33807,34 @@ The gain is on the random models, so it is not one of a benchmark. All 13 values
 
 *Not solved*: 55 variables would take about an hour and 60 most of a day. That needs a bound that cuts before two thirds of the variables are fixed.
 
-**`hadamard_6` to `hadamard_9`: proved, and not for the solver.** The objective is the determinant of a 0/1 matrix. A search over its rows, with the determinant of their Gram matrix as the bound, proves 9, 32, 56 and 144 in under 40 s. These are the long known maximal determinants (OEIS A003432). The method fits nothing else, so it stays out.
+**`hadamard_6` to `hadamard_9`.** The objective is the determinant of a 0/1 matrix. A search over its rows, with the determinant of their Gram matrix as the bound, proves 9, 32, 56 and 144 in under 40 s. These are the long known maximal determinants (OEIS A003432). That method fits nothing else, so it stays out of the solver. Fixing signs proves `hadamard_6` too, in 5.5 s on two threads.
 
-Open models with a proof: 18, of which 8 come from the solver itself, and 11 have no proof elsewhere that is known here.
+**The speed was set too low** (corrected in section 304's change). `autocorr_bern50-50` was turned down at a limit of 1500 s and the general search ran to the limit. The estimate was right: six seeds with 400 dives are within 7 % of the mean with 40000. The speed was not: 3.3e9 to 5e9 coefficients per second and thread were measured, and 2e9 was assumed on top of the rule that half of the time has to do. It is 3.5e9 now. With four threads and enough time the solver itself proves `45-45` in 38 s, `50-38` in 244 s and `50-50` in 551 s (the last one beside a build).
+
+Open models with a proof: 18, of which 12 come from the solver itself (six `sporttournament`, five `autocorr_bern`, `hadamard_6`), and 11 have no proof elsewhere that is known here.
+
+## 304. Points for 0/1 polynomials that stay open (2026-12-31)
+
+*Found*: of the 40 models of section 303's class that are open after 10 s, not one had the best known value, and the median was 20.9 % away. The tabu search in front of `spins.rs` had better points, but they were dropped with the method when that was turned down.
+
+**Now** where both exact methods are turned down, a search for a point gets a twentieth of the time, at most 5 s (`flips.rs`, `thin.rs`). A pool of ten points is mixed (Lu, Glover and Hao 2010). What improves a point depends on the graph:
+
+- *Dense*: flips of one variable at a time with a tabu list, any degree.
+- *Sparse*: a few variables are fixed so that the others are narrow, and the best values of all others follow at once by elimination, in tables of up to 2^18 numbers. Sixteen such sets take turns, and one that was often free is rather fixed the next time (Hamze and de Freitas 2004, Selby 2014). It is used where at least a third of the variables is free.
+
+Decimal data whose exact fractions have no common scale are rounded to 50 bits for this search only. The point is checked and valued on the model.
+
+*Panel*, the 112 models, 10 s, one thread, before against after:
+
+| | before | after |
+|---|---|---|
+| proved | 72 | 72, none lost, no value differs |
+| points of the 40 open ones at the best known value | 0 | 11 |
+| median distance to it | 20.9 % | 0.21 % |
+| points better / worse | | 37 / 0 |
+
+Four proofs take 0.3 to 0.8 s longer, which is the search's share. With its full 5 s it is within 1.6 % on all 30 models it was tried on alone, and flips alone are not enough on sparse graphs: with them three `chimera` models got worse than before.
+
+*Falsified: the point as the start of the MILP.* `chimera_mis-01` and `-02` were lost that way, 7.8 s against 28.3 s, although the start was the optimum. A seeded solve skips the engine's presolve and its restarts (`solve_milp_node_hooked_at`, `search_with_restarts`), because a seed is in the columns before presolve. So the MILP search is not told of the point, and the answer has the better of the two. **Open**: the same holds for a start that a caller gives. `solve_presolved` can map a seed already, but opening the two gates needs a panel on MILPs, and `DISCOPT_HIGHS_RESTART_INCUMBENT` shows that a seed can hurt. The population that `DISCOPT_MILP_SYM_SEEDED` waits for is this one.
+
+**A deadline that was not kept**, found on the way: the path and tableau separators (`highs_cutgen/separators.rs`) had no look at the clock, and at one node of `hadamard_7` the first took 15 s past a limit of 10 s. They now stop between two rows, as the mod-k one does: 24.6 s became 10.2 s. `hadamard_9` (363,000 products of nine variables) still takes 17 s for a limit of 10 s, as before: its log says nothing between reading the model and the end. Why was not looked at.

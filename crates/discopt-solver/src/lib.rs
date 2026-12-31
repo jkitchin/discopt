@@ -38,6 +38,7 @@ mod exact_sums;
 mod extra_tests;
 mod files;
 mod first_order;
+mod flips;
 mod formula;
 mod geometric;
 mod interchange;
@@ -76,6 +77,7 @@ mod surrogate;
 mod symmetry;
 mod tables;
 mod tasks;
+mod thin;
 mod through;
 mod valid;
 mod verdict;
@@ -857,9 +859,23 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
 
 fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let first = match linear::solve_linear(model, opts) {
+    let linear = linear::solve_linear(model, opts);
+    let mut found = None;
+    if linear.is_none() && check_nesting(model).is_ok() {
+        match boolean::solve_boolean(model, opts) {
+            Some(boolean::Answer::Solved(answer)) => return Ok(answer),
+            Some(boolean::Answer::Start(point)) => found = Some(point),
+            None => {}
+        }
+    }
+    let with_start = found.as_ref().map(|point| SolveOptions {
+        start: Some(better_start(model, opts, point)),
+        ..opts.clone()
+    });
+    let (given, opts) = (opts, with_start.as_ref().unwrap_or(opts));
+    let first = match linear {
         Some(answer) => answer?,
-        None => match special(model, opts, started) {
+        None => match special(model, given, opts, found.as_ref(), started) {
             Some(answer) => answer,
             // Not before: the methods above know their models by variables without bounds.
             None if opts.extra.pattern_bounds => {
@@ -891,19 +907,24 @@ fn as_milp(model: &ModelRepr, deadline: Option<Instant>) -> Option<Lowered> {
 
 /// The nonlinear models with a method of their own: polynomials over 0/1 variables, and
 /// products with such variables.
-fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<Solution> {
+///
+/// `found` is a point that [`boolean`] found. `opts` has it as the start, `given` has not.
+fn special(
+    model: &ModelRepr,
+    given: &SolveOptions,
+    opts: &SolveOptions,
+    found: Option<&CheckedPoint>,
+    started: Instant,
+) -> Option<Solution> {
     if check_nesting(model).is_err() {
         return None; // refused by name in the search
-    }
-    if let Some(answer) = boolean::solve_boolean(model, opts) {
-        return Some(answer);
     }
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
     let Some((lowered, products)) = products::linearized_products(model, deadline) else {
         if is_convex_with(model, opts.extra, deadline) {
             // The convex method needs no other help.
             let lowered = products::tabulated(model, deadline)?;
-            return by_milp(model, &lowered, opts, started);
+            return by_milp(model, &lowered, given, found, started);
         }
         let lowered = products::expanded(model, deadline)?;
         return raced(model, &lowered, opts, started);
@@ -919,14 +940,54 @@ fn special(model: &ModelRepr, opts: &SolveOptions, started: Instant) -> Option<S
         ),
         false => lowered,
     };
-    by_milp(model, &lowered, opts, started)
+    by_milp(model, &lowered, given, found, started)
 }
 
-/// `model` by the MILP `lowered`.
+/// The better of `point` and the caller's start.
+fn better_start(model: &ModelRepr, opts: &SolveOptions, point: &CheckedPoint) -> Vec<f64> {
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let given = unstarted(model, opts);
+    match (given.objective, given.x) {
+        (Some(v), Some(x)) if sign * v < sign * point.objective => x,
+        _ => point.x.clone(),
+    }
+}
+
+/// `found` with `point`, a checked point of the model, if that is better.
+fn with_point(mut found: Solution, point: &CheckedPoint, sense: ObjectiveSense) -> Solution {
+    let sign = match sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let value = sign * point.objective;
+    if found.objective.is_some_and(|v| sign * v <= value) {
+        return found;
+    }
+    (found.x, found.objective) = (Some(point.x.clone()), Some(point.objective));
+    found.solutions += 1;
+    let bound = found.bound.map_or(f64::NEG_INFINITY, |b| sign * b);
+    if found.status == SolveStatus::Infeasible || bound > value + 1e-6 * value.abs().max(1.0) {
+        // The point says otherwise.
+        found.status = SolveStatus::Unresolved;
+        (found.bound, found.root_bound) = (None, None);
+        found.bound_contradicted = true;
+    } else if bound > value {
+        found.bound = Some(point.objective);
+    }
+    found
+}
+
+/// `model` by the MILP `lowered`. `beside` is a point of the model that the search is not told
+/// of: the MILP engine leaves out its presolve and its restarts where it is given a start
+/// (performance plan, section 304). The answer has the better of the two points.
 fn by_milp(
     model: &ModelRepr,
     lowered: &Lowered,
     opts: &SolveOptions,
+    beside: Option<&CheckedPoint>,
     started: Instant,
 ) -> Option<Solution> {
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
@@ -936,6 +997,9 @@ fn by_milp(
     let found = linear::solve_linear(lowered.model(), &inner)?.ok()?;
     drop(part);
     let mut found = lowered.judge(found, opts, deadline);
+    if let Some(point) = beside {
+        found = with_point(found, point, model.objective_sense);
+    }
     if found.x.is_none() && found.status != SolveStatus::Infeasible {
         // A MILP far larger than the model may find nothing where the point 0 will do.
         if let Some(p) = corner(model) {
@@ -1566,6 +1630,64 @@ mod tests {
 
     /// #2999: a point that misses `x^2 <= 0` by 3e-8 is worth 3.9993, and the search closed on
     /// that value. On its row it is worth 4, which is 1.8 gaps from the bound.
+    #[test]
+    fn a_point_beside_the_search_is_kept() {
+        let model = beside_a_square(false);
+        let point = |objective| CheckedPoint {
+            x: vec![1.0],
+            objective,
+            excess: 0.0,
+        };
+        let of = |status, objective: Option<f64>, bound| Solution {
+            status,
+            objective,
+            x: objective.map(|_| vec![0.0]),
+            bound,
+            ..unstarted(&model, &SolveOptions::default())
+        };
+        let least = ObjectiveSense::Minimize;
+        let open = with_point(
+            of(SolveStatus::TimeLimit, Some(5.0), Some(1.0)),
+            &point(3.0),
+            least,
+        );
+        assert_eq!((open.objective, open.bound), (Some(3.0), Some(1.0)));
+        assert_eq!(
+            (open.status, open.x),
+            (SolveStatus::TimeLimit, Some(vec![1.0]))
+        );
+        // It is no better, or better by less than the gap at which the search stopped.
+        let same = with_point(
+            of(SolveStatus::Optimal, Some(3.0), Some(3.0)),
+            &point(3.0),
+            least,
+        );
+        assert_eq!(
+            (same.status, same.x),
+            (SolveStatus::Optimal, Some(vec![0.0]))
+        );
+        let most = ObjectiveSense::Maximize;
+        let near = of(SolveStatus::Optimal, Some(3.0), Some(3.0002));
+        let near = with_point(near, &point(3.0001), most);
+        assert_eq!(
+            (near.status, near.objective),
+            (SolveStatus::Optimal, Some(3.0001))
+        );
+        assert_eq!(near.bound, Some(3.0002));
+        // It shows that a claim was wrong.
+        for wrong in [
+            of(SolveStatus::Infeasible, None, None),
+            of(SolveStatus::Optimal, Some(3.0), Some(3.0)),
+        ] {
+            let s = with_point(wrong, &point(4.0), most);
+            assert_eq!(
+                (s.status, s.objective),
+                (SolveStatus::Unresolved, Some(4.0))
+            );
+            assert!(s.bound.is_none() && s.bound_contradicted);
+        }
+    }
+
     #[test]
     fn a_proof_holds_for_the_point_on_its_rows() {
         for maximize in [false, true] {

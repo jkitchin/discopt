@@ -14,9 +14,10 @@
 //! when it goes. The tables hold the smallest integers that the coefficients allow, several
 //! threads fill one, and the choices are kept for a part of the order at a time ([`Plan`]).
 
+use crate::flips::Flips;
 use crate::poly::{exact, Poly};
 use crate::spins;
-use discopt_core::bnb::point_check::PointCheck;
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock;
 use discopt_core::clock::Instant;
@@ -24,9 +25,10 @@ use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use discopt_core::parallel::threads_available;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::{AddAssign, Range};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Most variables a table is over.
 const MAX_WIDTH: usize = 28;
@@ -45,34 +47,52 @@ const BLOCK: usize = 12;
 const SHARED: usize = 1 << 16;
 /// The scaled coefficients may sum to this.
 const MAX_SUM: i64 = 1 << 62;
+/// Numbers read to find a point for [`spins`] to look below, and a start for other methods.
+const POINT_WORK: u64 = 100_000_000;
+const START_WORK: u64 = 10_000_000_000;
+/// The longest search for a start.
+const START_MAX: Duration = Duration::from_secs(5);
 /// The solver's infinity.
 const INF: f64 = 1e20;
 
-/// Solve `model` if it is such a polynomial and its variables meet in few enough at a
-/// time; `None` leaves it to the other methods.
-pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+/// What is known of such a polynomial.
+pub(crate) enum Answer {
+    Solved(Solution),
+    /// The exact methods would take too long. The other methods start from this point.
+    Start(CheckedPoint),
+}
+
+/// Solve `model` if it is such a polynomial; `None` leaves it to the other methods.
+pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<Answer> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let case = Case::of(model)?;
-    let (terms, scale) = integers(&case.objective)?;
-    let Least { choice, nodes, how } = least(&terms, deadline, opts.tree_threads())?;
-    let mut value = BigRational::zero();
-    for (vars, &c) in &terms {
-        if vars.iter().all(|v| choice.get(v) == Some(&true)) {
-            value += BigRational::from_integer(c.into());
+    let whole = integers(&case.objective);
+    // The model's point and its exact value.
+    let point = |one: &dyn Fn(usize) -> bool| {
+        let there = (case.objective.0.iter()).filter(|(of, _)| of.iter().all(|t| one(t.0)));
+        let value: BigRational = there.map(|(_, c)| c).sum();
+        let own = if case.maximize { -value } else { value };
+        let mut x: Vec<f64> = (case.ends.iter().enumerate())
+            .map(|(j, ends)| if one(j) { ends.1 } else { ends.0 })
+            .collect();
+        if let Some((tau, factor)) = &case.carrier {
+            x[*tau] = (&own / factor).to_f64()?;
         }
-    }
-    value /= &scale;
-    let mut x: Vec<f64> = (0..model.n_vars)
-        .map(|j| match choice.get(&j) {
-            Some(true) => case.ends[j].1,
-            _ => case.ends[j].0,
-        })
-        .collect();
-    let own = if case.maximize { -&value } else { value };
-    if let Some((tau, factor)) = &case.carrier {
-        x[*tau] = (&own / factor).to_f64()?;
-    }
-    let point = PointCheck::new(model).ok()?.check(&x).ok()?;
+        Some((PointCheck::new(model).ok()?.check(&x).ok()?, own))
+    };
+    let found = (whole.as_ref()).and_then(|terms| least(terms, deadline, opts.tree_threads()));
+    let Some(Least { choice, nodes, how }) = found else {
+        // Decimal data may have no common scale. A point is as good for data nearby.
+        let terms = whole.or_else(|| nearby(&case.objective))?;
+        let (_, ones) = Flips::of(&terms).good_point(START_WORK, start_deadline(opts));
+        let ones: HashSet<usize> = ones.into_iter().collect();
+        let (start, _) = point(&|j| ones.contains(&j))?;
+        if let Some(log) = &opts.log {
+            log.line(&format!("a point to start from: {:.9e}", start.objective));
+        }
+        return Some(Answer::Start(start));
+    };
+    let (point, own) = point(&|j| choice.get(&j) == Some(&true))?;
     let sign = if case.maximize { -1.0 } else { 1.0 };
     // Rounded to the side where it stays a bound, and shown on its own side of the point.
     let bound = (sign * own.to_f64()?).next_down();
@@ -83,7 +103,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
             point.objective
         ));
     }
-    Some(Solution {
+    Some(Answer::Solved(Solution {
         method: SolveMethod::Boolean,
         status: SolveStatus::Optimal,
         objective: Some(point.objective),
@@ -100,7 +120,13 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<So
         refuted: None,
         bound_contradicted: false,
         solutions: 1,
-    })
+    }))
+}
+
+/// When the search for a start ends: a twentieth of the time.
+fn start_deadline(opts: &SolveOptions) -> Option<Instant> {
+    let time = opts.time_limit.map_or(START_MAX, |t| START_MAX.min(t / 20));
+    Instant::now().checked_add(clock::budget(time))
 }
 
 struct Case {
@@ -226,8 +252,8 @@ pub(crate) fn flattened(p: Poly, binary: &dyn Fn(usize) -> bool) -> Poly {
 /// Coefficients by set of variables, in increasing order.
 pub(crate) type Terms = BTreeMap<Vec<usize>, i64>;
 
-/// `p` times a whole number that makes its coefficients whole, and that number.
-fn integers(p: &Poly) -> Option<(Terms, BigRational)> {
+/// `p` times a whole number that makes its coefficients whole.
+fn integers(p: &Poly) -> Option<Terms> {
     let mut scale = BigRational::one().to_integer();
     for c in p.0.values() {
         // The denominators are powers of two unless the model divides.
@@ -249,7 +275,21 @@ fn integers(p: &Poly) -> Option<(Terms, BigRational)> {
         out.insert(m.iter().map(|t| t.0).collect(), c);
     }
     // The constant takes part in no sum of a table.
-    (sum < MAX_SUM).then_some((out, scale))
+    (sum < MAX_SUM).then_some(out)
+}
+
+/// `p` times a number, rounded to whole coefficients of up to 50 bits.
+fn nearby(p: &Poly) -> Option<Terms> {
+    let of: Vec<(Vec<usize>, f64)> = (p.0.iter())
+        .filter(|(m, _)| !m.is_empty())
+        .map(|(m, c)| Some((m.iter().map(|t| t.0).collect(), c.to_f64()?)))
+        .collect::<Option<_>>()?;
+    let sum: f64 = of.iter().map(|(_, c)| c.abs()).sum();
+    let scale = (1i64 << 50) as f64 / sum;
+    scale.is_normal().then(|| {
+        let round = |(m, c): (Vec<usize>, f64)| (m, (c * scale).round() as i64);
+        of.into_iter().map(round).collect()
+    })
 }
 
 fn gcd<T: Clone + Zero + std::ops::Rem<Output = T>>(mut a: T, mut b: T) -> T {
@@ -291,7 +331,12 @@ struct Least {
 /// both would take too much.
 fn least(terms: &Terms, deadline: Option<Instant>, threads: usize) -> Option<Least> {
     let by_signs = |other: Option<f64>| {
-        let found = spins::least(terms, deadline, threads, other)?;
+        let flips = Flips::of(terms);
+        // Not much more than a search of a small polynomial would read.
+        let half = (terms.keys().flatten().collect::<HashSet<_>>().len() / 2).min(32);
+        let work = POINT_WORK.min((flips.size() as u64) << half);
+        let (_, ones) = flips.good_point(work, deadline);
+        let found = spins::least(terms, deadline, threads, other, &ones)?;
         Some(Least {
             choice: found.choice,
             nodes: found.nodes,
@@ -937,6 +982,13 @@ fn unchanged_by_flipping(terms: &Terms) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn solved(model: &ModelRepr) -> Option<Solution> {
+        match solve_boolean(model, &SolveOptions::default())? {
+            Answer::Solved(s) => Some(s),
+            Answer::Start(_) => panic!("not solved"),
+        }
+    }
     use crate::{Expr, Model, Var};
 
     /// Random polynomials over all their points, by both the elimination and the model.
@@ -1015,7 +1067,7 @@ mod tests {
                 best = best.min(if maximize { -v } else { v });
             }
             let (repr, _) = crate::kept::Kept::of(&m, None).split();
-            let s = solve_boolean(&repr, &SolveOptions::default()).expect("small");
+            let s = solved(&repr).expect("small");
             let v = s.objective.unwrap() * if maximize { -1.0 } else { 1.0 };
             assert!((v - best).abs() < 1e-9, "{case}: {v} {best}");
             assert!((s.bound.unwrap() - s.objective.unwrap()).abs() < 1e-9);
@@ -1180,14 +1232,14 @@ mod tests {
         let mut refused = |e: Expr| {
             m.set_objective(ObjectiveSense::Minimize, e).unwrap();
             let (repr, _) = crate::kept::Kept::of(&m, None).split();
-            assert!(solve_boolean(&repr, &SolveOptions::default()).is_none());
+            assert!(solved(&repr).is_none());
         };
         refused(x * z);
         m.set_bounds(y, 0.0, 1.0).unwrap();
         let mut refused = |e: Expr| {
             m.set_objective(ObjectiveSense::Minimize, e).unwrap();
             let (repr, _) = crate::kept::Kept::of(&m, None).split();
-            solve_boolean(&repr, &SolveOptions::default()).is_none()
+            solved(&repr).is_none()
         };
         assert!(refused(x.pow(2.0) - x));
         assert!(refused(z.exp()));
