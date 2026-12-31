@@ -33739,3 +33739,203 @@ The rows of the polynomials change the nodes of 11 models that both prove, each 
 Models that end at the time limit in both (20 to 23) are not in the last column. Through `Model.solve()` at the default gap 11 go from `feasible` to `optimal`, and the 254 proved by both have equal values, bounds and nodes. The 11 bounds were compared with optima computed by scipy on the equalities that the squares stand for, and none is above. On the 163 `.nl` files of the repository, 4 s, no second search starts, 133 are proved by both, and all their answers are equal.
 
 *Still open.* At a gap of 1e-6 the model of the issue has no proof, as in 0.18.0.
+
+## 302. What the smaller model loses, and the bound a row states (2026-12-31, #3006)
+
+`oil2`, `routingdelay_bigm` and `blend531` were proved in 2, 10 and 38 s on 27 December, and in 0.19.0 `oil2` took 56 s and the others did not end in 60. With `shrink=0` all three were
+proved. Each step of `shrink_model` was switched off alone (30 nodes, no MILP of the relaxation, no dive), and different things came out.
+
+**`routingdelay_bigm`: a pole.** The delay of a link is `1 / (c - x)` and the capacity `x <= c` a row. The reduction took the row out and stored its bound as it stores a propagated one, `1e-9`
+of its size looser: `x <= 1443.0000014`. The box then reaches past the pole, and a term with a pole inside its box has no envelope. This held for all 331 such columns. The root LP had 1,139
+rows where it has 2,836 with the rows kept, was at 142.314 instead of 143.139, and no rounding cut was found on it. Two guesses were tested first and are wrong: that the root's
+probes end too early (asking all 662 changes nothing), and that the rows themselves feed the cut separators (they are bounds of one column).
+
+**Now** a row in one continuous column gives that column the bound it states, exactly, before the box is propagated (`state_bound_rows`). It is rounded outward by one number where the division
+has a remainder. Propagated bounds keep their margin (section 236.4).
+
+**`oil2`, first: the same bound, and one LP that breaks down.** With the bounds as stated it still took 9 s. The 240th probe of the root's tightening is an LP with entries up to 6.5e15, for which
+HiGHS ends at -1.18 or at -2.19 by the method. The solve from the last basis broke down in 0.02 s, and the solve afresh ran at 1.5 ms a pivot, where the first LP of the sweep takes 908 pivots in
+0.03 s, until the time of all the tightening was gone. A probe is no longer solved afresh now, and one that breaks down ends the tightening (`PersistentLp::solve_from_kept`).
+
+**`oil2`, second: the end of the objective.** With these two the model as it is written took 5 nodes and 3.7 s, and this section said that it was repaired. That was one order of its columns. Of six orders
+(`random_seed` 0 to 5, 30 s) four were proved, and `Model.solve()`, which hands the reduced model over in another form, did not prove it in 60 s. With the root's tightening off, the bound of the root
+is -0.7492 in every order, and -0.7337 with `shrink=0`. The columns were then put back a range at a time, down to two pairs. `x = 1000 (y - z) + w` with `x` and `w` in `[0, 1000]` and costs on
+both has `x` in no other row, so the reduction took `x` out. Its range is a row afterwards, which loses nothing in an LP. But the search also propagates `objective <= best` over the box, and there the cost
+of `x` began at 0, and that of `1000 (y - z)` begins at -1000. The box at the first node was `[0.993, 1.234]` for a column that has `[0.997, 1.013]` with `x` kept.
+
+**Now** a column that occurs in one row only stays if the least that the columns of the row can add to the objective over their box is less without it (`SubstOptions::objective_range`), and
+the reduced model is neither linear nor proven convex. Kept columns of `oil2`: 430 and not 428.
+
+*What the rule does by itself.* 80 random nonconvex models of 16 to 26 columns with such rows and one main cost, one node, the root's tightening off: the bound is tighter on 45 and looser on none.
+With the tightening on, which finds the end again on most of them, 3 and 2. *Falsified: the rule for every model.* A convex relaxation does not depend on the box, and the column that is kept
+only costs there: 11 of the process models `rsyn*` and `syn*` in 5 orders each, all proved, took 16.4 nodes (geometric mean) with it and 13.2 without. With the exemption the nodes of all 55 runs are
+what they were (1,037).
+
+| `oil2`, 60 s, six orders | proved | nodes | time |
+|---|---|---|---|
+| 0.19.0 (30 s) | 1 of 6 | | |
+| with the first two repairs (30 s) | 4 of 6 | | |
+| with all three | 6 of 6 | 5 | 2.9 to 7.3 s, on a busy machine |
+
+`Model.solve()` proves it in 5 nodes and 6.8 s. `routingdelay_bigm` is proved in six orders of six too, 80 to 158 nodes and 5 to 6 s.
+
+*What fresh solves were worth*: on 44 random nonconvex models (18 of them taken because they have slow probes), 10 s, one node, 37 probes broke down. 27 were repaired from the last basis, 6
+ran out of time, and the 4 that were solved afresh moved no bound.
+
+*Falsified: going on after a breakdown.* The sweeps then made a smaller box, on which the LPs of the first node took 6 s and not 1: 15.7 s, same 5 nodes. *Falsified: a limit on a probe's time*
+(0.1 s, or all of its sweep so far). It took 4.1 s on a quiet machine, but the third probe rightly takes 0.09 s, so on a busy one the tightening ended there and the model was not proved in 30 s.
+*Falsified: a limit in pivots*, for the 1.5 ms a pivot. *Still open*: the entries. They are lifted columns with a range of 5e12, and rows of polynomials with coefficients down to 8e-14.
+
+**`blend531`: not repaired, and not a fault of the reduction.** Probing fixes 4 more binaries, all validly, and leaves 198 of 272 columns and 370 of 736 rows (226 and 447 without it). The root bound is
+tighter for it (20.948 against 21.24). The tree then stops at 20.7829: at its open nodes the point of the LP is integral and only products are off, so 150 of 506 branchings are on continuous
+columns (18 of 477 with `shrink=0`), and in 120 of 138 of those one child has the bound of its parent. Over orders of the model (`random_seed`, 600 nodes, no MILP of the relaxation, no dive):
+
+| | bound after 600 nodes (maximize, lower is better) |
+|---|---|
+| reduced | stops near 20.78 in 5 of 6 orders, 20.366 in one |
+| `shrink=0` | 20.33 to 20.44 in 6 of 6 |
+| reduced without probing | 20.28 to 20.42 in 7 of 7 |
+
+*Falsified: no probing for this class.* On the other models of the family, 30 s, all of them open but `blend029`, which every arm proves in 2.0 to 2.4 s:
+
+| | `shrink=0` | reduced | reduced without probing |
+|---|---|---|---|
+| `blend146` | 46.651 | 46.915 | 46.937 |
+| `blend480` | 10.270 | 9.971 | 10.427 |
+| `blend718` | 17.973 | 17.663 | 17.690 |
+| `blend721` | 13.754 | 13.672 | 13.724 |
+| `blend852` | 54.353 | 54.497 | 54.346 |
+
+With probing the reduced model has the best bound on three of the five, and `shrink=0` or no probing on one each. What `blend531` lacks is a branching rule for nodes whose point is integral.
+
+**The panel of the issue: reduced against `shrink=0`.** 470 of the 1,496 models of MINLPLib with an `.nl` file below 4 MB lose at least a tenth of their columns and are solved reduced. 17 of
+those are in this repository, and 110 were drawn at random from the others: `discopt-solver`, `deterministic=1`, 60 nodes, 20 s.
+
+| 127 models | reduced | `shrink=0` |
+|---|---|---|
+| proved | 56 | 54 |
+| with a point | 95 | 95 |
+| nodes and time where both prove | 401, 27 s | 429, 36 s |
+| bound tighter where both are open | 19 | 14 |
+
+No bound is past the best known value (236 checks). `gastrans582`, 20 models, 30 s: 11 proved reduced and none with `shrink=0`. The two proofs that only `shrink=0` had and the three bounds that were
+furthest apart were run again in 4 orders. `arki0003` is proved in 4 of 4 reduced, and in 1 with `shrink=0` and in 1 before this section. `watertreatnd_conc` ends in 6 of 6 orders either way, 488 and
+466 nodes together. The bounds of `multiplants_mtg1a` and `mpbp_35` are tighter reduced in 4 of 4, and `mpbp_06` goes both ways.
+
+**The panel against the merged main (`776b13478`).** The reduced model differs for 238 of the 470 models. No verdict of the reduction differs (1,482 models compared). 213 of the 238 were solved by both,
+`deterministic=1`, 60 nodes, 20 or 45 s on a busy machine. The models that the third rule does not change have their result from the build before it.
+
+| 213 models | now | before |
+|---|---|---|
+| proved | 54 | 45 |
+| with a point | 136 | 131 |
+| nodes and time where both prove | 731, 140 s | 771, 150 s |
+| bound tighter where both are open | 36 | 21 |
+
+No bound is past the best known value (400 checks). The bound that lost most, of `crudeoil_lee4_08`, is the same in 3 of 4 orders; in the fourth the time was over before the first LP.
+
+## 303. The hull of a convex disjunct was searched as a nonconvex model (2026-12-31, #3014)
+
+`gdp_method="hull"` writes a nonlinear row `g(x) <= 0` of a disjunct as `s g(x / s) <= 0` with `s = (1 - 1e-8) z + 1e-8`. The issue says that the convexity proof has no rule for a perspective. It has one (`Rules::curv` with `s`), and the lowered model as it stands is proven convex. The proof failed one step later. Without its fixed columns the model goes through `exact_sums`, which looks at what the rounding of a factor is worth. In `log(1 + F/10)` that is 5.6e-18 for the 0.1, times the largest `F / s`: 100 / 1e-8 by the ranges of the two, so 5.6e-8. More than 1e-9 gets a column of its own within the function (`rounding 11`), and `s log(1 + F / (10 s) + r)` is not convex in `r` with `s`, for `s r` is a product.
+
+*Entry experiment.* The same models with factors that are floating-point numbers (`F/8`, `F/16`): the hull is proven convex, 9 nodes.
+
+**Now** the size of a quotient of lines in one column each is also read from the rows over the two (`Reader::quotient`). With `F <= 100 z` it is 100 at most, and the rounding is 6e-16. The quotient of two lines in `z` is monotone, so the ends of `z` decide. The arithmetic is exact, and a row counts with a tolerance of 1e-6. Without such a row nothing changes.
+
+| process network of 10 units | nodes | time |
+|---|---|---|
+| big-M, before and now | 9 | 0.3 s |
+| hull before | 443 | 8.6 s |
+| hull now | 5 | 1.3 s |
+
+*Neutral elsewhere.* The 185 `.nl` files of the repository, the command, 4 s, `deterministic=1`: where both builds end by themselves, status, value, bound and nodes are equal to the last digit. The 20 that differ ended at the limit in one or both; the two of them with a proof in one build only have the same nodes with 40 s.
+
+*Tests.* The size of 300 random quotients is compared with points that keep the rows. Eight look-alikes of a perspective (another shift, another scale, a column beside the ratio, the wrong side) are refused, and for each a pair of points shows that it is not convex.
+
+## 304. A better first point of a pooling model, where a local solve has one (2026-12-31, #3013)
+
+A bilinear pooling model often has a weak relaxation, and its root is closed by tightening the box with the value of a point. On the model of the issue the local solve from the middle of the box ends at the local optimum 400. With that value the root bound stays at 1,000, and with the 600 it is 600. The search by linear programs of section 297 (`LocalSearch::by_sides`) ran only where no local solve has a point, and that section leaves a panel for the other case. This is it.
+
+*Entry experiment.* What a better point can give at most: 120 random pooling models (2 to 5 sources, 1 to 3 pools, 2 to 4 products; `p`, `q` and `pq` form), by default and with the best known point as the start. 104 end at the root anyway. The start closes 8 of the other 16. Those took 2 to 46 nodes, and the hard ones are no faster. Then three ways to such a point in one build, on 303 models with 29 not closed at the root: `by_sides` leaves 16, three more local solves 21, ten more 16 at five times the time.
+
+**Now** `by_sides` also runs where the first local solve has a point, for as long as that one took and at least 50 ms. Its point is kept if it is better by 1e-4, relative or absolute below 1. `DISCOPT_SIDES_BESIDE_POINT=0` opts out. No bound comes from it, and every point is judged on the model.
+
+**The panel**, `discopt-solver`, `deterministic=1`, off and on in one build:
+
+| models | limit | proved, off and on | more than one node | nodes, geometric mean over these | fewer, more |
+|---|---|---|---|---|---|
+| 450 random, new seeds | 3,000 nodes | 431, 431 | 36 → 17 | 48.6 → 10.7 | 20, 1 |
+| 60 larger (5 to 9 sources, 2 to 5 pools, 4 to 9 products) | 1,500 nodes | 44, 44 | 10 → 6 | 20.9 → 11.7 | 5, 2 |
+| 185 `.nl` files of the repository | 400 nodes, 10 s | 140, 140 | 54 → 54 | 20.4 → 20.4 | 0, 0 |
+
+- The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
+- On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
+- The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there.
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well.
+- *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
+- *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
+- *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
+- *Open:* with `deterministic=1` the time of the local solve is counted from its work, and that count can be too high: on `pooling_foulds4tp` in one order the search then took 8 s beside a local solve of less than 2 s. By default it took 0.1 s there.
+
+## 305. A scheduling MILP that took more nodes than before: the order of the rows, not the engine (2026-12-31, #3018)
+
+The issue: a big-M scheduling MILP proved in 15,437 nodes by c7cf9a8d has no proof after 40,000 in 0.19.0, and with symmetry rows and M = 1e8 it takes 4,069 for 1,202. Its bound equals the optimum from the start, so all nodes look for a schedule.
+
+*Experiment, before a bisection.* c7cf9a8d has no `random_seed`, so the variables and rows of the `.nl` files are shuffled, and both versions get the same files. `nl_spatial`, 40,000 nodes, 200 or 300 s. A run at the limit counts with the nodes it had.
+
+| model | files | nodes, geometric mean, c7cf9a8d and now | ratio, with two standard errors | proved |
+|---|---|---|---|---|
+| tight M, makespan row | 9 orders | 16,717, 10,813 | 0.65 (0.36 to 1.16) | 7, 8 |
+| symmetry rows, M = 1e8 | 8 orders | 4,585, 4,464 | 0.97 (0.27 to 3.47) | 7, 7 |
+| 8 other batch mixes | 3 orders each | 9,671, 11,686 | 1.21 (0.83 to 1.75) | 17, 15 |
+| all | 41 | 9,428, 9,522 | 1.01 (0.71 to 1.43) | 31, 30 |
+
+- The order as written is the one of the nine on which the new version has no proof, and on the other eight it takes fewer nodes. Now 21 files take fewer and 19 more.
+- Within one version the order alone changes the nodes by up to 26 times (c7cf9a8d) and 41 times (now). The 3.4 of the issue is well within that.
+- The values are equal on the 27 files that both prove.
+
+**Nothing was changed, and nothing bisected**: there is no difference on average to look for. What is not excluded is one below 1.4 times, for which 41 files are too few. A change to the search of this class needs several orders of each model, or it measures the order.
+
+## 306. Dropping the nonlinear rows that the root box implies: measured, not built (2026-12-31)
+
+**Status: falsified as a general step. Nothing of it is in the code.** `presolve/shrink.rs` drops a *linear* row that the stored box implies (`drop_implied_rows`) and leaves nonlinear ones in place. The question was whether nonlinear ones should go too.
+
+**Hypothesis.** A nonlinear row that every point of the root box satisfies cuts off nothing, and still costs columns, rows and envelopes in each node's relaxation. Without it the search is as strong and cheaper. Kill criterion, set before the run: stop if neither nodes nor time improve over the models that have such rows.
+
+**How many there are.** A count over the 1,610 `.nl` files of MINLPLib, of which 1,291 have nonlinear rows. The kinds overlap; 209 models have a duplicate, an implied row after propagation, or an exact combination.
+
+- *Duplicate or scaled copy of another row*: 13 models, 16,837 rows, nearly all in seven `ringpack` models and `kissing2`.
+- *Implied by the declared bounds*: 47 models, 1,859 rows.
+- *Implied by the box after FBBT*: 176 models, 52,770 rows; at least a tenth of the nonlinear rows in 103 of them. This is the kind that was tested.
+- *Exact combination of other equalities*: 3 models, 4,542 rows; with products of a variable and a linear equality as well, 52 models, 9,108 rows, mostly `crudeoil` and `wastewater`.
+- *The pooling `stp` models have none of these.* Their equalities are dependent only in the rank of the Jacobian, and that does not prove that a row can go.
+
+Not covered: one row each of `hadamard_9` and `pedigree_sim2000` was too large to expand, and the products reached their size limit on four `torsion` models.
+
+**What was tried.** On `776b13478`, in `search_spatial`, just before `build_spatial_spec`: evaluate each nonlinear row over the root box by interval arithmetic, and leave it out of the model that the search relaxes if its enclosure is inside its right side to 1e-7. The search never leaves that box, so nothing is lost, and points are still checked against the whole model. One binary ran both arms, chosen by a variable of the experiment. The 176 models, 60 s, one thread, 3 at a time, the arms next to each other and their order alternated.
+
+117 of the 176 still had such a row when the search began. In the others the presolve had already removed them (`crudeoil_lee4_05`: 612 of 760 in the file, 0 at the search), and the two arms are one program.
+
+**One run each, 117 models.** Optimal: 38 with the rows, 36 without. No crash, and no optimum off its reference in either arm. Of the 36 that both proved:
+
+- `gastrans582*` (16): 5.2 times the nodes and 1.19 times the time without the rows (geometric means). None took fewer nodes, 14 took more.
+- the others (20): 1.10 times the nodes and 0.98 times the time. 4 took fewer nodes, 12 the same, 4 more.
+
+**Three runs each, 39 models**: those that both arms proved and that took over 0.5 s, the two that were lost, and the open ones whose bound had moved most. Load 3.7 to 10.5.
+
+- `gastrans582*` (16 proved in both arms): 5.5 times the nodes, and 281 s becomes 373 s in total. Beyond two standard deviations, 4 are faster and 9 slower.
+- the others (12 proved in both arms): 1.32 times the nodes, and 102 s becomes 111 s. 5 are faster and 4 slower.
+- *Proofs lost in all three runs*: `gastrans135` (256 nodes, 18 s) and `gastrans582_warm31_95` (16 nodes, 27 s) reach the limit.
+- *Worse in all three*: `nvs05` 711 to 5,157 nodes; the bound of `carton7` 173 to 178 becomes 113 to 153, of `powerflow0030r` 530.9 becomes 489.9, and of `kan_peaks_h1_n5` -31.4 becomes -32.0.
+- *Better in all three*: `feedtray2` 1.7 to 0.7 s; the bounds of `powerflow0014r` 7900.8 to 8045.1, `transswitch0009r` 3656 to 3782, `ghg_3veh` 3.20 to 3.39, `carton9` 101.7 to at least 113.3, and `orth_d3m6` 0.009 to 0.033. None of these five was proved.
+
+**A single run misled.** From the first pass alone `carton7` was reported as clearly better without the rows. It is worse in all three repeats. `gams05` was reported as better too, and is only in some of its repeats (367 or 540, where it has 367 with the rows). Both statements are withdrawn.
+
+**Why it probably fails.** A row that is redundant for the *model* need not be for its *relaxation*: its envelopes tie the same products and lifted columns that other rows use, and they get tighter as the box is split. That fits the node counts, but it was not tested on its own.
+
+**Conclusion: keep the rows.** The test "implied by the box" does not tell the rows that help the relaxation from those that do not, and the gains are on single models. The linear case in `shrink.rs` is another matter and stays: a linear row that the box implies is implied for the linear relaxation also.
+
+**What would reopen it.** A test on the relaxation in place of the box, such as a row whose removal leaves the root bound and the lifted columns of other rows as they are, stated before the run and measured with repeats on these 39 models. The bounds of `powerflow0014r` and `transswitch0009r` are where to look first. The other kinds in the count were not tried: copies are safe to drop and sit in one family, and combinations of equalities need a proof for each row.
+
+*Commands.* `DISCOPT_MILP_THREADS=1 discopt-solver -q <model>.nl time_limit=60`, with the experiment's `DISCOPT_DROP_IMPLIED_NL=0|1`. The patch, the count and the logs stay in the scratchpad.

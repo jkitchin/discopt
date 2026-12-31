@@ -55,6 +55,46 @@ The release procedure that produces these entries is documented in
 - **`dm.nonlinear_to_pwl` writes rows on one scale (#3002).** The rows that hold the error of a segment had coefficients up to
   1e15 apart, and `Badly scaled model` was printed in every round. A coefficient below 1e-8 of its row now becomes part of the
   row's constant, on the side that loosens the row.
+- **`oil2` and `routingdelay_bigm` are proved in a few seconds again (#3006).** Three things went wrong when a model was
+  made smaller. A row in one variable such as `x <= c` becomes a bound, and it was stored a billionth looser, so a term
+  `1/(c - x)` had its pole inside the box and lost its relaxation; the bound is now stored as stated. A variable was
+  taken out although its own bound kept the objective from going below; it now stays in a nonconvex model. And an LP of
+  the root tightening that broke down was solved again from the start, which took the rest of that step's time. Both
+  models take 3 to 8 s in every order tried. `blend531` still does not end in 60 s: its search stalls on nodes whose
+  point is integral.
+- **A tight gap on a MILP no longer costs the certificate (#3016).** With `gap_tolerance=1e-9` the Rust MILP engine could end with
+  a point that misses its big-M rows by 5e-8, which is within the tolerances and worth more than the gap; `Model.solve` moves the
+  point onto its rows and then withdrew the proof. The engine now solves for the other variables once more with the integers at
+  whole numbers, and its own test of the gap has no allowance of 1e-9 beside what was asked for.
+- **`max_nodes` is a limit for the whole solve (#3017).** The Rust solver may search a model in more than one form, and each search
+  had the full `max_nodes`: up to three times the nodes. They now share it.
+- **`obbt_at_root=True` is the default again (#3015).** Written out, it moved a solve from the Rust solver to the Python tree, and
+  `False` did nothing. Now `True` changes nothing, and `False` runs on the Python tree, which has the pass that it leaves out.
+  `"auto"` for an option of another solver (`milp_solver="auto"`) no longer moves a solve either.
+- **An option that moves a solve off the Rust solver says so (#3019).** `rlt=True`, `presolve=False`, `tuning=...`,
+  `pounce_options=...` and others need the Python routes, with other node counts, bounds and times, and only `algorithm_route`
+  showed it. A `UserWarning` now names the option and the route, once for a call. It replaces the warning about `pounce_options` on
+  a convex MINLP, which named two routes that did not run.
+- **A debugger that writes to a buffer writes no colour codes in a notebook (#3011).** `ReplFrontend.color` decides, and
+  `CLICOLOR_FORCE`, which every notebook kernel sets, no longer overrides it. It also says no to `TERM=dumb`.
+- **A program can rebuild the tree of the Rust solver from the debugger (#3010).** A child in `ctx.created` has no number yet, and
+  nothing said which node it became: `NodeLineage.birth(k)`, its parent and side, is the same for both. A split can be at a column
+  that stands for a term of the model: `ctx.column_names` names every column, and the `batch` and `created` fields of the JSON
+  protocol have the text of the split in `branch`.
+- **The statistics of a solve count what the Rust solver did (#3012).** `mip_count`, `subnlp_calls` and `pounce_time` read 0 on
+  the default routes although MILPs and NLPs were solved; they now have the counts and the time of the Rust solver, with
+  `rust/nlp_solves`, `rust/nlp_iterations` and, for a MILP, `lp/iters` and `lp/driver_nodes` in `solver_stats`. What it does not
+  count is `None` or has no key: `subnlp_feasible`, and the pivots of a nonconvex search. `rust_time` of `solver="rust"` was 0 as
+  well. `solver="mip-nlp"` names its route in `algorithm_route`, and the documentation of `root_bound` says what it is on each route.
+- **`gdp_method="hull"` on a convex GDP is solved as a convex model (#3014).** The hull of a nonlinear disjunct divides by
+  `z + 1e-8`, and a decimal factor beside that quotient, as in `log(1 + F/10)`, was taken to be rounded by up to 6e-8. The solver
+  allowed for that with an extra variable, with which it could not prove the row convex, and searched the model as a nonconvex
+  one. It now reads from the rows `F <= 100*z` that the quotient is at most 100. A process network of 10 units takes 5 nodes and
+  1.3 s where it took 443 nodes and 8.6 s. A quotient without such a row is treated as before.
+- **More pooling models are closed at the root (#3013).** The first local solve of such a model can end at a poor local optimum,
+  and the box is tightened with its value. The search for a point by linear programs, until now only for a model without any
+  point, runs there as well. Of 450 random pooling models 17 take more than one node, where 36 did.
+  `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
 
 ## [0.19.0] - 2026-12-30
 

@@ -13,6 +13,7 @@ use discopt_core::bnb::spatial_solve::root_box;
 use discopt_core::clock::Instant;
 use discopt_core::debug::stands_as_it_is;
 use discopt_core::expr::{ModelRepr, VarInfo};
+use discopt_core::tally::{self, Counts, Tally};
 use discopt_solver::debug::{Ended as Over, Report};
 use discopt_solver::{
     cut_at_nodes, is_rounded, solve, solve_convex_once, solve_geometric, solve_if_convex,
@@ -25,6 +26,7 @@ use pyo3::exceptions::{PyIndexError, PyKeyboardInterrupt, PyRuntimeError, PyValu
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -43,7 +45,7 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// Solve `repr` with the Rust solver.
 ///
 /// Returns a dict with `status`, `method`, `x`, `objective`, `bound`, `root_bound`, `nodes`,
-/// `local_calls`, `rejected_points`, and the seconds until there was a point,
+/// `local_calls`, `local_improvements`, `rejected_points`, and the seconds until there was a point,
 /// `first_point_s`, and until `root_bound` was known, `root_time_s`. Raises `ValueError`
 /// naming what a refused model holds. `log` is called with each line of the search's
 /// progress, and `finder` without arguments if a spatial search has no point after a while;
@@ -333,9 +335,58 @@ fn alone<T>(
     move |given, open, opts, _| as_declared(given, open, opts, &by)
 }
 
+thread_local! {
+    /// What the last solve that Python asked for on this thread did.
+    static LAST: Cell<Counts> = const { Cell::new(Counts::NONE) };
+}
+
+/// What the last call of `solve_model_py`, or of one like it, on this thread did in all of its
+/// searches together, also if it raised or gave `None`: a dict with `mips`, the linear programs
+/// with integers that the MILP engine searched, `mip_nodes` and `lp_iterations`, the nodes and
+/// the simplex pivots of that engine, `nlps`, `nlp_iterations` and `nlp_time_s`, the runs of
+/// the interior-point solver, their iterations and the seconds in them. A second look at the
+/// same solve finds nothing.
+#[pyfunction]
+pub fn work_of_last_solve_py(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
+    let did = LAST.replace(Counts::NONE);
+    let out = PyDict::new(py);
+    out.set_item("mips", did.mips)?;
+    out.set_item("mip_nodes", did.mip_nodes)?;
+    out.set_item("lp_iterations", did.lp_iterations)?;
+    out.set_item("nlps", did.nlps)?;
+    out.set_item("nlp_iterations", did.nlp_iterations)?;
+    out.set_item("nlp_time_s", did.nlp_time.as_secs_f64())?;
+    Ok(out)
+}
+
+/// [`searched`], with its work for [`work_of_last_solve_py`].
+fn answered<'py, T: Send>(
+    py: Python<'py>,
+    repr: &PyModelRepr,
+    opts: SolveOptions,
+    debug: Option<Bound<'py, PyAny>>,
+    by: impl Fn(
+            &ModelRepr,
+            &ModelRepr,
+            &SolveOptions,
+            &Calls,
+        ) -> Result<Option<(Solution, T)>, BuildRefusal>
+        + Sync,
+) -> PyResult<Option<(Bound<'py, PyDict>, T)>> {
+    let did = Arc::new(Tally::default());
+    let counted = |model: &ModelRepr, open: &ModelRepr, opts: &SolveOptions, calls: &Calls| {
+        let _count = tally::begin(Some(did.clone()));
+        by(model, open, opts, calls)
+    };
+    let out = searched(py, repr, opts, debug, counted);
+    // A solve that this one called back has had its own.
+    LAST.set(did.counts());
+    out
+}
+
 /// The answer of `by` for the model of `repr` with `opts`, and what `by` has beside it, while
 /// `debug` listens. `by` gets that model and the same [`without_default_bounds`].
-fn answered<'py, T: Send>(
+fn searched<'py, T: Send>(
     py: Python<'py>,
     repr: &PyModelRepr,
     mut opts: SolveOptions,
@@ -911,6 +962,7 @@ fn as_dict<'py>(py: Python<'py>, s: Solution, times: &Times) -> PyResult<Bound<'
     out.set_item("bound_contradicted", s.bound_contradicted)?;
     out.set_item("nodes", s.nodes)?;
     out.set_item("local_calls", s.local_calls)?;
+    out.set_item("local_improvements", s.local_improvements)?;
     out.set_item("rejected_points", s.rejected_points)?;
     Ok(out)
 }

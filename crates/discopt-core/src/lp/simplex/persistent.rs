@@ -85,6 +85,13 @@ fn past(opts: &SimplexOptions) -> bool {
     crate::clock::over(opts.deadline)
 }
 
+/// The options of a solve that does not go on from the kept factorization.
+fn general(opts: &SimplexOptions) -> SimplexOptions {
+    let mut o = opts.clone();
+    milp_lp_members(&mut o);
+    o
+}
+
 fn decided(s: LpStatus) -> bool {
     matches!(
         s,
@@ -213,19 +220,36 @@ impl PersistentLp {
 
     /// Solve for the costs `c` (length `n`). The result is in original coordinates.
     pub fn solve(&mut self, c: &[f64], opts: &SimplexOptions) -> LpSolve {
+        if let Some(sol) = self.solve_from_kept(c, opts) {
+            return sol;
+        }
+        let sol = self.solve_afresh(c, &general(opts), opts);
+        self.keep(&sol);
+        sol
+    }
+
+    /// As [`solve`](Self::solve), but `None` where that would start afresh: nothing is kept
+    /// yet, or no solve from what is kept ends. For one LP of many that a caller can do
+    /// without, since an LP that breaks down from an optimal basis nearby can take
+    /// thousands of times as long afresh.
+    pub fn solve_from_kept(&mut self, c: &[f64], opts: &SimplexOptions) -> Option<LpSolve> {
         self.prob.set_c(c);
         let mut start = Start::Kept;
         if !std::mem::take(&mut self.foreign) {
             if let Some(sol) = self.solve_live(c, opts, &mut start) {
-                return sol;
+                return Some(sol);
             }
         }
         self.general_solves += 1;
-        let sol = self.solve_general(c, opts, start);
+        let sol = self.solve_general(c, &general(opts), start)?;
+        self.keep(&sol);
+        Some(sol)
+    }
+
+    fn keep(&mut self, sol: &LpSolve) {
         if sol.status == LpStatus::Optimal && sol.basis.basic_vars.len() == self.m {
             self.basis = Some(sol.basis.clone());
         }
-        sol
     }
 
     /// The solve from the kept factorization; `None` hands the LP to the general route.
@@ -278,45 +302,42 @@ impl PersistentLp {
         }
     }
 
-    fn solve_general(&self, c: &[f64], opts: &SimplexOptions, start: Start) -> LpSolve {
+    /// The solve from a basis, and `None` when there is none or it decides nothing in time.
+    fn solve_general(&self, c: &[f64], o: &SimplexOptions, start: Start) -> Option<LpSolve> {
         let _steering_only = ExactFarkasNotNeeded::enter();
-        let mut o = opts.clone();
-        milp_lp_members(&mut o);
         let start = match start {
             Start::Kept => self.basis.clone(),
             Start::Ended(b) => (b.basic_vars.len() == self.m).then_some(b),
-        };
-        if let Some(start) = start {
-            if let Some(sol) = self.solve_warm(c, &start, &o) {
-                return sol;
-            }
-            if past(opts) {
-                return self.out_of_time();
-            }
-            // Refused as a basis, or the solve from it broke down: once more from its
-            // completion, when that is a different basis (it was singular).
-            if let Some(done) = self
-                .completed(&start)
-                .filter(|d| d.col_status != start.col_status)
-            {
-                if let Some(sol) = self.solve_warm(c, &done, &o) {
-                    return sol;
-                }
-                if past(opts) {
-                    return self.out_of_time();
-                }
-            }
+        }?;
+        if let Some(sol) = self.solve_warm(c, &start, o) {
+            return Some(sol);
         }
+        if past(o) {
+            return Some(self.out_of_time());
+        }
+        // Refused as a basis, or the solve from it broke down: once more from its
+        // completion, when that is a different basis (it was singular).
+        let done = self
+            .completed(&start)
+            .filter(|d| d.col_status != start.col_status)?;
+        if let Some(sol) = self.solve_warm(c, &done, o) {
+            return Some(sol);
+        }
+        past(o).then(|| self.out_of_time())
+    }
+
+    fn solve_afresh(&self, c: &[f64], o: &SimplexOptions, opts: &SimplexOptions) -> LpSolve {
+        let _steering_only = ExactFarkasNotNeeded::enter();
         let a = self.prob.original_matrix();
         let (m, n) = (self.m, self.n);
         if lp_presolve::lp_presolve_enabled() {
             if let Some((sol, _)) =
-                lp_presolve::solve_equality_presolved(a, m, n, c, &self.l, &self.u, &self.b, &o, &o)
+                lp_presolve::solve_equality_presolved(a, m, n, c, &self.l, &self.u, &self.b, o, o)
             {
                 return sol;
             }
         }
-        if let Some(sol) = cold_dual_csc(a, m, n, c, &self.l, &self.u, &self.b, &o) {
+        if let Some(sol) = cold_dual_csc(a, m, n, c, &self.l, &self.u, &self.b, o) {
             return sol;
         }
         if past(opts) {
@@ -534,6 +555,37 @@ mod tests {
 
     fn handle(p: &Lp) -> PersistentLp {
         PersistentLp::new(p.a.clone(), p.m, p.n, &p.b, &p.l, &p.u)
+    }
+
+    /// `solve_from_kept` gives up where `solve` starts afresh, and what is kept stays good.
+    #[test]
+    fn a_solve_from_what_is_kept_does_not_start_afresh_3006() {
+        let p = build(40, 30, |_| 1.0);
+        let cost = |k: usize| {
+            (0..p.n)
+                .map(|j| ((j * k) % 7) as f64 - 3.0)
+                .collect::<Vec<_>>()
+        };
+        let (o, mut few) = (SimplexOptions::default(), SimplexOptions::default());
+        few.max_iter = 1;
+        let mut kept = handle(&p);
+        assert!(
+            kept.solve_from_kept(&cost(1), &o).is_none(),
+            "nothing is kept yet"
+        );
+        assert_eq!(kept.solve(&cost(1), &o).status, LpStatus::Optimal);
+        for k in 2..6 {
+            assert!(kept.solve_from_kept(&cost(k), &few).is_none(), "cost {k}");
+            let on = kept
+                .solve_from_kept(&cost(k), &o)
+                .expect("a few pivots away");
+            let afresh = handle(&p).solve(&cost(k), &o);
+            assert_eq!(
+                (on.status, afresh.status),
+                (LpStatus::Optimal, LpStatus::Optimal)
+            );
+            assert!((on.obj - afresh.obj).abs() < 1e-7 * (1.0 + afresh.obj.abs()));
+        }
     }
 
     fn sweep(p: &Lp, ns: usize) {
@@ -888,7 +940,8 @@ mod tests {
         });
         reset();
         set_enabled(true);
-        let s = h.solve_general(&c, &SimplexOptions::default(), ended);
+        let o = general(&SimplexOptions::default());
+        let s = h.solve_general(&c, &o, ended).expect("repaired");
         let (pivots, cold) = (counter(Ctr::DualPivots), counter(Ctr::ColdDualAttempts));
         set_enabled(false);
         assert_eq!(s.status, LpStatus::Optimal);

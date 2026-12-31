@@ -63,7 +63,8 @@ pub(super) fn solve(
     options.root_cut_noinc_time_s = Some((0.5 * cut_time).max(0.5));
     options.simplex = SimplexOptions::default();
     let (l, u, b) = (&lp.l, &lp.u, &lp.b);
-    let r = solve_milp_hooked(lp.sp, lp.m, lp.n_total, &cost, l, u, b, 0.0, &options, None);
+    let r = solve_milp_hooked(lp.sp, lp.m, lp.n_total, &cost, l, u, b, 0.0, &options, None)
+        .tallied(&options);
     let bound = match r.status {
         _ if r.decert.is_some() => None,
         // No point is below the cutoff: a search without a point of its own prunes at the

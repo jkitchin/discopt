@@ -483,6 +483,10 @@ KNOWN_SLICES: tuple[tuple[str, str, str], ...] = (
     # #2491: ``propagate_box``'s millisecond limit from a deadline -- a unit
     # conversion of the caller's own deadline.
     ("_lp_dive.py", "(deadline - time.perf_counter()) * 1000.0", "measurement"),
+    # #3012: the seconds that the Rust solver was in POUNCE, for ``pounce_time``, read after
+    # its solve is over. Runs on several threads add up to more than the wall that the layer
+    # profile splits, so the report ends at that wall. No work depends on it.
+    ("solver.py", "min(did['nlp_time_s'], time.perf_counter() - began)", "measurement"),
     # #2491: ``oa_rounding`` shares what is left of its deadline between the
     # completion NLPs of its remaining rounds (like ``linear_rounding``'s starts).
     ("_relax/primal_heuristics.py", "(float(deadline) - _now()) / rounds_left", "contract"),

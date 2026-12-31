@@ -755,7 +755,8 @@ impl Rounds<'_, '_, '_, '_, '_> {
             cost[j] += a;
         }
         let m = rows.len();
-        let found = solve_milp_hooked(matrix, m, n, &cost, &l, &u, &b, offset, &options, None);
+        let found = solve_milp_hooked(matrix, m, n, &cost, &l, &u, &b, offset, &options, None)
+            .tallied(&options);
         self.nodes += found.nodes;
         found
     }

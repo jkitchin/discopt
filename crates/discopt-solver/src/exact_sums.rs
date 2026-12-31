@@ -28,7 +28,7 @@ use discopt_core::presolve::fbbt::{fbbt_until, forward_propagate_into, FwdScratc
 use num_rational::BigRational;
 use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// The part of a total that rounding may take.
 const REL: f64 = 1e-13;
@@ -48,6 +48,10 @@ const SWEEPS: usize = 3;
 const MAX_TERMS_PER_NODE: usize = 50;
 /// Factors past which a product is a term of its own.
 const MAX_FACTORS: usize = 32;
+/// Nodes of a sum past which it is not read for [`Reader::line`].
+const MAX_LINE: usize = 64;
+/// How far past a row a point may be that counts, relative to its numbers.
+const ROOM: f64 = 1e-6;
 
 /// `model` written so that no sum cancels in floating point.
 #[derive(Default)]
@@ -166,6 +170,17 @@ enum Look {
     Call(MathFunc, Vec<usize>),
 }
 
+/// `constant + sum factor * column`, exactly.
+type Line = (BigRational, BTreeMap<usize, BigRational>);
+
+/// `x <= at + slope z`, or `>=` where it is not `above`, for a column `x` and another one `z`.
+struct Side {
+    z: usize,
+    at: BigRational,
+    slope: BigRational,
+    above: bool,
+}
+
 struct Reader<'a> {
     model: &'a ModelRepr,
     /// The nodes that the model reads.
@@ -182,6 +197,8 @@ struct Reader<'a> {
     /// The columns' bounds as given, and by the rows too.
     bounds: Vec<Interval>,
     tight: OnceCell<Vec<Interval>>,
+    /// The sides of each column that the rows over it and one other set.
+    sides: OnceCell<HashMap<usize, Vec<Side>>>,
     scratch: RefCell<FwdScratch>,
 }
 
@@ -258,6 +275,7 @@ impl<'a> Reader<'a> {
                 .map(|v| Interval::new(v.lb[0], v.ub[0]))
                 .collect(),
             tight: OnceCell::new(),
+            sides: OnceCell::new(),
             scratch: RefCell::default(),
         })
     }
@@ -471,7 +489,8 @@ impl<'a> Reader<'a> {
         let key = self.key(id, &mut unused);
         let over = |bounds: &[Interval]| {
             let part = |&(base, p): &(usize, u64)| {
-                let most = match self.model.arena.get(ExprId(base)) {
+                let node = self.model.arena.get(ExprId(base));
+                let most = match node {
                     ExprNode::Variable { index, .. } => ends(&bounds[*index]),
                     _ => {
                         let mut scratch = self.scratch.borrow_mut();
@@ -481,6 +500,14 @@ impl<'a> Reader<'a> {
                                 [base],
                         )
                     }
+                };
+                let most = match node {
+                    ExprNode::BinaryOp {
+                        op: BinOp::Div,
+                        left,
+                        right,
+                    } if most > 1.0 => self.quotient(*left, *right).map_or(most, |q| q.min(most)),
+                    _ => most,
                 };
                 most.powf(f64::from_bits(p))
             };
@@ -506,6 +533,135 @@ impl<'a> Reader<'a> {
                 })
                 .collect()
         }))
+    }
+
+    /// `id` as a [`Line`] over at most two columns.
+    fn line(&self, id: ExprId) -> Option<Line> {
+        let (mut constant, mut slopes) = (BigRational::zero(), BTreeMap::new());
+        let mut open = vec![(exact(1.0)?, id)];
+        for _ in 0..MAX_LINE {
+            let Some((by, id)) = open.pop() else {
+                slopes.retain(|_, c: &mut BigRational| !c.is_zero());
+                return Some((constant, slopes));
+            };
+            let node = self.model.arena.get(id);
+            if let Some(v) = self.number[id.0] {
+                constant += by * exact(v)?;
+            } else if let Some((c, divide, rest)) = self.scaled_part(node) {
+                let c = exact(c)?;
+                open.push((if divide { by / c } else { by * c }, rest));
+            } else {
+                match node {
+                    ExprNode::Variable { index, .. } => {
+                        *slopes.entry(*index).or_insert_with(BigRational::zero) += by;
+                        if slopes.len() > 2 {
+                            return None;
+                        }
+                    }
+                    ExprNode::SumOver { terms } => {
+                        open.extend(terms.iter().map(|&t| (by.clone(), t)));
+                    }
+                    ExprNode::BinaryOp {
+                        op: op @ (BinOp::Add | BinOp::Sub),
+                        left,
+                        right,
+                    } => {
+                        let other = if *op == BinOp::Sub { -&by } else { by.clone() };
+                        open.extend([(by, *left), (other, *right)]);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// The rows over two columns, as sides of either.
+    fn sides(&self) -> &HashMap<usize, Vec<Side>> {
+        self.sides.get_or_init(|| {
+            let mut out: HashMap<usize, Vec<Side>> = HashMap::new();
+            for c in &self.model.constraints {
+                let Some((constant, slopes)) = self.line(c.body) else {
+                    continue;
+                };
+                let (Some(rhs), 2) = (exact(c.rhs), slopes.len()) else {
+                    continue;
+                };
+                let of: Vec<(&usize, &BigRational)> = slopes.iter().collect();
+                for ((&x, a), (&z, b)) in [(of[0], of[1]), (of[1], of[0])] {
+                    for up in [true, false] {
+                        let not = if up {
+                            ConstraintSense::Ge
+                        } else {
+                            ConstraintSense::Le
+                        };
+                        if c.sense != not {
+                            out.entry(x).or_default().push(Side {
+                                z,
+                                at: (&rhs - &constant) / a,
+                                slope: -b / a,
+                                above: up == a.is_positive(),
+                            });
+                        }
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    /// The largest `|over / under|` at the points that keep the rows, for `under` a line in one
+    /// column `z`, positive over its range, and `over` one in another column `x`, and `z` if need
+    /// be. `None` where that has no such form.
+    ///
+    /// The interval of a quotient does not see what the rows say of the two together. A hull
+    /// reformulation writes a function of `x` as one of `x / (z + 1e-8)` beside `x <= 100 z`:
+    /// that is 100 at most, and 1e10 by the ranges of `x` and `z`. With `x` at one of its sides
+    /// the quotient is that of two lines in `z`, which is monotone.
+    fn quotient(&self, over: ExprId, under: ExprId) -> Option<f64> {
+        let (at, slopes) = self.line(under)?;
+        let (&z, slope) = slopes.iter().next().filter(|_| slopes.len() == 1)?;
+        let (start, mut own) = self.line(over)?;
+        let along = own.remove(&z).unwrap_or_else(BigRational::zero);
+        let (&x, by) = own.iter().next().filter(|_| own.len() == 1)?;
+        let mut ends = Vec::new();
+        for z in [self.bounds[z].lo, self.bounds[z].hi] {
+            let z = exact(z)?;
+            let under = &at + slope * &z;
+            if !under.is_positive() {
+                return None;
+            }
+            ends.push((z, under));
+        }
+        // Each side bounds the quotient, from above or below: the closest of them count.
+        let (mut most, mut least): (Option<BigRational>, Option<BigRational>) = (None, None);
+        let mut take = |at: &BigRational, slope: &BigRational, above: bool| -> Option<()> {
+            let room = exact(ROOM * at.abs().to_f64()?.max(1.0))?;
+            let at = if above { at + room } else { at - room };
+            let value = |(z, under): &(BigRational, BigRational)| {
+                (&start + &along * z + by * (&at + slope * z)) / under
+            };
+            let (a, b) = (value(&ends[0]), value(&ends[1]));
+            if above == by.is_positive() {
+                let v = a.max(b);
+                most = Some(most.take().map_or(v.clone(), |m| m.min(v)));
+            } else {
+                let v = a.min(b);
+                least = Some(least.take().map_or(v.clone(), |m| m.max(v)));
+            }
+            Some(())
+        };
+        for side in self.sides().get(&x)?.iter().filter(|s| s.z == z) {
+            take(&side.at, &side.slope, side.above)?;
+        }
+        let box_of = self.bounds[x];
+        for (end, above) in [(box_of.lo, false), (box_of.hi, true)] {
+            if end.abs() < LP_INF {
+                take(&exact(end)?, &BigRational::zero(), above)?;
+            }
+        }
+        let size = most?.abs().max(least?.abs()).to_f64()?;
+        Some(next_up(size)).filter(|v| v.is_finite())
     }
 }
 
@@ -1111,6 +1267,104 @@ mod tests {
             .unwrap();
         let folded = exact_sums(&repr(&m));
         assert!(folded.model.is_none() && !folded.loose);
+    }
+
+    /// `eps`-perspective of `ln(1 + x / 10)`, on a switch `z`, with the row that ties `x` to `z`
+    /// (`x <= 100 z`), one that ties it to another column, or none.
+    fn perspective(tied: Option<bool>) -> Model {
+        let mut m = Model::new();
+        let [z, w] = [(); 2].map(|()| m.add_var(VarType::Binary, 0.0, 1.0).unwrap());
+        let [x, p] = [(); 2].map(|()| m.add_var(Continuous, 0.0, 100.0).unwrap());
+        let on = || z * (1.0 - 1e-8) + 1e-8;
+        let body = (p / on() - 22.0 * (1.0 + x / on() / 10.0).log()) * on();
+        m.add_constraint(f64::NEG_INFINITY, body, 0.0).unwrap();
+        if let Some(own) = tied {
+            let by = if own { z } else { w };
+            m.add_constraint(f64::NEG_INFINITY, x - 100.0 * by, 0.0)
+                .unwrap();
+        }
+        m.set_objective(Maximize, 30.0 * p - 9.0 * x - 120.0 * z)
+            .unwrap();
+        m
+    }
+
+    /// The factor 0.1 of `x / (z + 1e-8)` is rounded by 5.6e-18, which is 5.6e-8 of the 1e10 that
+    /// the ranges allow: more than [`FINE`], so the sum got a column, and with a column of its
+    /// own in the function the row was no perspective and the model not proven convex (#3014).
+    #[test]
+    fn a_perspective_has_no_column_for_rounding() {
+        let folded = exact_sums(&repr(&perspective(Some(true))));
+        assert!(folded.model.is_none() && !folded.loose);
+        for tied in [Some(false), None] {
+            let folded = exact_sums(&repr(&perspective(tied)));
+            assert_eq!((folded.added, folded.loose), (1, true), "{tied:?}");
+        }
+        let found = solve(&repr(&perspective(Some(true))), &SolveOptions::default()).unwrap();
+        assert_eq!(found.status, SolveStatus::Optimal);
+        assert_eq!(found.method, crate::SolveMethod::Convex);
+        // `30 * 22 / (10 + x) = 9`.
+        let x = 30.0 * 22.0 / 9.0 - 10.0;
+        let best = 30.0 * 22.0 * f64::ln(1.0 + x / 10.0) - 9.0 * x - 120.0;
+        assert!((found.objective.unwrap() - best).abs() < 1e-4, "{found:?}");
+    }
+
+    /// The size of a quotient holds at the points that keep the rows, and is taken by one.
+    #[test]
+    fn the_size_of_a_quotient_holds_where_the_rows_do() {
+        let mut seed = 7u64;
+        let mut draw = |lo: f64, hi: f64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((seed >> 11) as f64 / 2f64.powi(53))
+        };
+        let (mut sharper, mut checks) = (0, 0);
+        for _ in 0..300 {
+            let (zl, xl) = (draw(-2.0, 1.0), draw(-5.0, 1.0));
+            let (zu, xu) = (zl + draw(0.1, 3.0), xl + draw(0.1, 9.0));
+            // `under` is positive from `zl` on, and barely at one end.
+            let slope = draw(-2.0, 2.0);
+            let at = draw(1e-6, 0.1) - (slope * zl).min(slope * zu);
+            let (s, along, by) = (draw(-1.0, 1.0), draw(-1.0, 1.0), draw(-3.0, 3.0));
+            let rows: Vec<[f64; 3]> = (0..2)
+                .map(|_| [draw(-2.0, 2.0), draw(-9.0, 9.0), draw(-2.0, 4.0)])
+                .collect();
+            let mut m = Model::new();
+            let z = m.add_var(Continuous, zl, zu).unwrap();
+            let x = m.add_var(Continuous, xl, xu).unwrap();
+            for &[a, b, rhs] in &rows {
+                m.add_constraint(f64::NEG_INFINITY, a * x + b * z, rhs)
+                    .unwrap();
+            }
+            let quotient = (s + along * z + by * x) / (slope * z + at);
+            m.add_constraint(f64::NEG_INFINITY, quotient.exp(), 1e9)
+                .unwrap();
+            let m = repr(&m);
+            let reader = Reader::new(&m).unwrap();
+            let (over, under) = (0..m.arena.len())
+                .find_map(|k| match m.arena.get(ExprId(k)) {
+                    ExprNode::BinaryOp {
+                        op: BinOp::Div,
+                        left,
+                        right,
+                    } => Some((*left, *right)),
+                    _ => None,
+                })
+                .expect("the quotient");
+            let size = reader.quotient(over, under).expect("lines in two columns");
+            let value = |x: f64, z: f64| ((s + along * z + by * x) / (slope * z + at)).abs();
+            let corners = [value(xl, zl), value(xl, zu), value(xu, zl), value(xu, zu)];
+            sharper += usize::from(size < 0.9 * corners.into_iter().fold(0.0, f64::max));
+            for _ in 0..200 {
+                let (x, z) = (draw(xl, xu), draw(zl, zu));
+                if rows.iter().all(|&[a, b, rhs]| a * x + b * z <= rhs) {
+                    checks += 1;
+                    let v = value(x, z);
+                    assert!(v <= size * (1.0 + 1e-9), "{v} for {size} at {x} {z}");
+                }
+            }
+        }
+        assert!(sharper > 50 && checks > 10_000, "{sharper} {checks}");
     }
 
     /// Terms that are functions, and integers of any size.

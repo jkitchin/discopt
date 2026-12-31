@@ -40,13 +40,18 @@ class ReplFrontend:
 
     @property
     def color(self) -> bool:
-        """Whether what is written to shows colors: a terminal, or a notebook."""
+        """Whether what is written to shows colors: a terminal, or a notebook.
+
+        This is the decision, for the Rust solver's debugger as well (#3011). A buffer has none,
+        whatever ``CLICOLOR_FORCE`` says: that is about the output of the process, and every
+        notebook kernel sets it.
+        """
         if os.environ.get("NO_COLOR"):
             return False
         if type(self._out).__module__.partition(".")[0] == "ipykernel":
             return True
         try:
-            return bool(self._out.isatty())
+            return bool(self._out.isatty()) and os.environ.get("TERM") != "dumb"
         except (AttributeError, ValueError):
             return False
 

@@ -43,7 +43,8 @@ def test_both_spellings_select_the_same_route(options):
     rp, wp = _solve(pounce_options=dict(options))
     ri, wi = _solve(ipopt_options=dict(options))
     assert rp.algorithm_route == ri.algorithm_route
-    assert wp == wi
+    # A warning names the option as it was written (#3019).
+    assert [w.replace("pounce_options", "ipopt_options") for w in wp] == wi
     assert rp.status == ri.status == "optimal"
     assert rp.objective == pytest.approx(1.0625, abs=1e-6)
     assert ri.objective == pytest.approx(1.0625, abs=1e-6)

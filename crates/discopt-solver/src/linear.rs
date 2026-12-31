@@ -62,11 +62,12 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
 pub(crate) const INT_TOL: f64 = 1e-5;
-/// Rounding that may separate two evaluations of one objective.
-const GAP_ROUNDING: f64 = 1e-9;
 /// Nodes, and share of the time limit, for completing a start.
 const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
+/// Nodes for the values of the other variables where the integers are fixed. That is one linear
+/// program, but the engine stops before it takes the root's point if it may not have a second node.
+const OTHERS_NODES: usize = 10;
 /// Nodes for the feasible point an unbounded answer needs.
 const POINT_NODES: usize = 2000;
 /// Nodes of a search without any bound before it is asked whether the objective has an end.
@@ -492,10 +493,14 @@ fn rounded(v: &[BigRational]) -> Option<Vec<f64>> {
 }
 
 /// Whether `objective` is within the gap `opts` asks for of `bound`.
+///
+/// It is the test that stops the MILP engine, and the one `Model.solve()` judges the answer by
+/// (`_gap_values_converged`), which takes an "optimal" back that fails it. So there is no
+/// allowance for rounding: 1e-9 of the objective is all of a gap of 1e-9 once more (#3016).
 pub(crate) fn gap_closed(objective: f64, bound: f64, opts: &SolveOptions) -> bool {
     let gap = (objective - bound).abs();
-    let scale = objective.abs().max(bound.abs());
-    gap <= opts.abs_gap.max(opts.rel_gap * scale) + GAP_ROUNDING * scale.max(1.0)
+    let scale = objective.abs().max(bound.abs()).max(1e-10);
+    gap <= opts.abs_gap || gap / scale <= opts.rel_gap
 }
 
 /// `min c'x + constant, A x = b, l <= x <= u`: the model's variables, then a slack per
@@ -934,6 +939,20 @@ impl Milp {
         let mut no_end = false;
         let mut bound = f64::NEG_INFINITY;
         let mut infeasible = self.empty;
+        // The engine with the integers of a point fixed, for the values of the other variables.
+        let others_at = |x: &[f64]| {
+            let (l, u) = self.fixed(x);
+            let whole = self.whole(OTHERS_NODES, left(deadline));
+            self.run(
+                Run {
+                    l: &l,
+                    u: &u,
+                    hooks,
+                    ..whole
+                },
+                opts,
+            )
+        };
         if !infeasible {
             let listens = opts.log.is_some() || opts.first_point.is_some();
             let listener = listens.then(|| Box::new(told.clone()) as _);
@@ -976,23 +995,19 @@ impl Milp {
                         answer.rejected_points += 1;
                         // Rounding an integer can break a row the engine accepted;
                         // the other variables may be able to repair it.
-                        let (l, u) = self.fixed(&r.x);
-                        let whole = self.whole(1, left(deadline));
-                        let y = self.run(
-                            Run {
-                                l: &l,
-                                u: &u,
-                                hooks,
-                                ..whole
-                            },
-                            opts,
-                        );
-                        check.check(&y.x).ok()
+                        check.check(&others_at(&r.x).x).ok()
                     });
                     let held = best.as_ref().map(|p| p.objective);
                     best = self.better(best, point);
                     let now = best.as_ref().map(|p| p.objective);
                     answer.solutions += usize::from(now != held);
+                }
+                if let Some(p) = best.as_ref().filter(|p| p.excess > 0.0) {
+                    let closed = |v: f64| {
+                        bound.is_finite() && gap_closed((self.sign * v).max(bound), bound, opts)
+                    };
+                    let kept = self.kept_to_its_rows(model, p, opts, closed, others_at);
+                    best = kept.or(best);
                 }
             }
         }
@@ -1053,6 +1068,39 @@ impl Milp {
             true => opts.max_nodes.min(LP_NODES),
             false => opts.max_nodes,
         }
+    }
+
+    /// A point with the integers of `p` that keeps the rows and is worth as much, where `p` moved
+    /// onto its rows is not: where the gap is `closed` at the value of `p` and open at that of the
+    /// point moved.
+    ///
+    /// A binary that is 1 - 1e-9 in the engine's linear program is 1 to the engine, and the
+    /// continuous variables stay where `y <= 50 (1 - b)` left them, 5e-8 off their row at `b = 1`.
+    /// That passes the check, and 1200 units of `y` earn 1.2e-5 by it. `Model.solve()` moves the
+    /// point onto its rows, and there the gap was open and the proof lost (#3016). The linear
+    /// program with the integers at whole numbers has no such room.
+    fn kept_to_its_rows(
+        &self,
+        model: &ModelRepr,
+        p: &CheckedPoint,
+        opts: &SolveOptions,
+        closed: impl Fn(f64) -> bool,
+        others_at: impl Fn(&[f64]) -> MilpResult,
+    ) -> Option<CheckedPoint> {
+        if self.integer.is_empty() || !closed(p.objective) {
+            return None;
+        }
+        let mut check = (PointCheck::new(model).ok()?.switched(opts.switched)).on_the_way(true);
+        if closed(check.cleaned(p)?.objective) {
+            return None;
+        }
+        let other = others_at(&p.x);
+        if other.x.len() < self.n_struct {
+            return None;
+        }
+        let other = check.check(&other.x).ok()?;
+        let other = check.cleaned(&other).unwrap_or(other);
+        closed(other.objective).then_some(other)
     }
 
     fn better(&self, a: Option<CheckedPoint>, b: Option<CheckedPoint>) -> Option<CheckedPoint> {
@@ -1474,6 +1522,7 @@ impl Milp {
             run.hooks.points,
             run.hooks.cuts,
         )
+        .tallied(&options)
     }
 }
 
@@ -1503,6 +1552,27 @@ mod tests {
                 claims,
                 "{off}: {status:?}"
             );
+        }
+    }
+
+    /// #3016: the test of the engine and of `Model.solve()`, with nothing added for rounding.
+    #[test]
+    fn a_gap_is_closed_by_what_was_asked_for() {
+        let opts = SolveOptions {
+            rel_gap: 1e-9,
+            abs_gap: 1e-6,
+            ..SolveOptions::default()
+        };
+        for (v, b, closed) in [
+            (9_899.999_998_25, 9_900.0, true),
+            (9_899.999_988, 9_900.000_000_08, false),
+            (1e9, 1e9 + 1.0, true),
+            (1e9, 1e9 + 1.5, false),
+            (0.0, 1e-6, true),
+            (0.0, 1.5e-6, false),
+            (0.0, f64::INFINITY, false),
+        ] {
+            assert_eq!(gap_closed(v, b, &opts), closed, "{v} {b}");
         }
     }
 

@@ -293,6 +293,13 @@ impl MilpResult {
             .then(|| self.root_bound.min(self.bound))
     }
 
+    /// Count this search, which `options` were for, in the [`crate::tally`] of the solve that
+    /// asked for it. The engine leaves that to its caller: a sub-MIP of its own is not one more.
+    pub fn tallied(self, options: &MilpOptions) -> Self {
+        crate::tally::mip(!options.integer_cols.is_empty(), self.nodes, self.lp_iters);
+        self
+    }
+
     /// [`Self::proved_root_bound`] and when it was known.
     pub fn proved_root(&self) -> Option<(f64, crate::clock::Instant)> {
         self.proved_root_bound().zip(self.root_at)

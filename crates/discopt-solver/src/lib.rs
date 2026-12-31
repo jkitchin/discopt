@@ -167,8 +167,10 @@ use std::time::Duration;
 pub(crate) const A_POINT: &str = "a point of the linear rows";
 pub(crate) const FIRST_POINT: &str = "a first point";
 pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
-/// Most time for each of two forms of a model before the choice between them.
+/// Most time for each of two forms of a model before the choice between them, and the share of
+/// the time and of `max_nodes` that it is.
 const RACE_MAX: Duration = Duration::from_secs(5);
+const RACE_SHARE: usize = 10;
 /// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
 const SPARE_MAX: Duration = Duration::from_secs(1);
 /// Nodes for a search from a point moved onto its rows ([`again_from`]), beside twice those of
@@ -890,21 +892,22 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     }
     // The LP engine could not decide. The others solve the model with POUNCE and an LP
     // of their own.
-    let mut rest = remaining(opts, started);
-    rest.start = first.x.clone().or(rest.start);
+    let sense = model.objective_sense;
     // Here too there is nothing to split at without an integer.
     let whole = |v: &VarInfo| v.var_type != VarType::Continuous;
     let few = linear::is_linear(model) && !model.variables.iter().any(whole);
-    if few {
-        rest.max_nodes = rest.max_nodes.min(linear::LP_NODES);
-    }
-    let mut second = search_nonlinear(model, &rest);
-    if let (Ok(s), true) = (&mut second, few && rest.max_nodes < opts.max_nodes) {
-        if s.status == SolveStatus::NodeLimit {
-            s.status = SolveStatus::Unresolved; // not the caller's limit
+    Ok(then_search(first, opts, started, sense, |rest| {
+        if !few || rest.max_nodes <= linear::LP_NODES {
+            return search_nonlinear(model, rest);
         }
-    }
-    Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)))
+        let mut few = rest.clone();
+        few.max_nodes = linear::LP_NODES;
+        let mut answer = search_nonlinear(model, &few)?;
+        if answer.status == SolveStatus::NodeLimit {
+            answer.status = SolveStatus::Unresolved; // not the caller's limit
+        }
+        Ok(answer)
+    }))
 }
 
 /// `model` as a MILP, where that is better than the convex method.
@@ -1056,7 +1059,8 @@ fn with_tangents(
 /// A model with integer products or tables, as it is or as the MILP `lowered`. Either may be far
 /// better, and no feature of a model is known that tells (performance-plan sections 70
 /// and 82), so both get a slice of the time and the one with the smaller gap the rest.
-/// Each starts from the best point so far.
+/// Each starts from the best point so far. Of `max_nodes`, which is for all three together
+/// (#3017), a slice has the share it has of the time.
 fn raced(
     model: &ModelRepr,
     lowered: &Lowered,
@@ -1070,6 +1074,14 @@ fn raced(
     let given = corner(model).map(|p| p.objective);
     let mut run = |linear: bool, time: Option<Duration>| -> Option<(f64, bool)> {
         let mut own = remaining(opts, started);
+        let used = best.as_ref().map_or(0, |b| b.nodes);
+        own.max_nodes = own.max_nodes.saturating_sub(used);
+        if own.max_nodes == 0 && used > 0 {
+            return None;
+        }
+        if time.is_some() {
+            own.max_nodes = own.max_nodes.min(opts.max_nodes.div_ceil(RACE_SHARE));
+        }
         own.trial = time.is_some() && own.time_limit.is_none();
         own.time_limit = match (own.time_limit, time) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -1103,7 +1115,8 @@ fn raced(
         });
         Some((gap, done))
     };
-    let slice = clock::budget(opts.time_limit.map_or(RACE_MAX, |t| RACE_MAX.min(t / 10)));
+    let share = |t: Duration| RACE_MAX.min(t / RACE_SHARE as u32);
+    let slice = clock::budget(opts.time_limit.map_or(RACE_MAX, share));
     let first = run(false, Some(slice));
     if !first.is_some_and(|f| f.1) {
         let second = run(true, Some(slice));
@@ -1141,10 +1154,12 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let mut rest = remaining(opts, started);
-        (rest.start, rest.extra.shrink) = (first.x.clone().or(rest.start), false);
-        let second = search_nonlinear(model, &rest);
-        return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.shrink = false;
+            search_nonlinear(model, &whole)
+        }));
     }
     let opts = &remaining(opts, started);
     if let Some(found) = fewer_columns(model, opts) {
@@ -1368,19 +1383,21 @@ fn search_as_is(
             return spatial(model, &rest, &mut local);
         }
         let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+        let sense = model.objective_sense;
         if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {
                 return Ok(first);
             }
-            let mut rest = remaining(opts, started);
-            rest.start = first.x.clone().or(rest.start);
-            let second = spatial(model, &rest, &mut local);
-            return Ok(second.map_or(first.clone(), |s| combine(first, s, model.objective_sense)));
+            return Ok(then_search(first, opts, started, sense, |rest| {
+                spatial(model, rest, &mut local)
+            }));
         }
         if opts.extra.log_space {
-            // Half of the time: the form is better for some models and worse for others.
+            // Half of the time and of the nodes: the form is better for some models and
+            // worse for others.
             let mut half = remaining(opts, started);
             half.time_limit = half.time_limit.map(|t| clock::budget(t / 2));
+            half.max_nodes /= 2;
             if let Some(first) = geometric::solve(model, true, &half, &mut local) {
                 if matches!(
                     first.status,
@@ -1388,12 +1405,9 @@ fn search_as_is(
                 ) {
                     return Ok(first);
                 }
-                let mut rest = remaining(opts, started);
-                rest.start = first.x.clone().or(rest.start);
-                let second = spatial(model, &rest, &mut local);
-                return Ok(
-                    second.map_or(first.clone(), |s| combine(first, s, model.objective_sense))
-                );
+                return Ok(then_search(first, opts, started, sense, |rest| {
+                    spatial(model, rest, &mut local)
+                }));
             }
         }
         if let Some(other) = Rewritten::with_cones(model, deadline) {
@@ -1405,12 +1419,9 @@ fn search_as_is(
                 if first.status != SolveStatus::Unresolved {
                     return Ok(first);
                 }
-                let mut rest = remaining(opts, started);
-                rest.start = first.x.clone().or(rest.start);
-                let second = spatial(model, &rest, &mut local);
-                return Ok(
-                    second.map_or(first.clone(), |s| combine(first, s, model.objective_sense))
-                );
+                return Ok(then_search(first, opts, started, sense, |rest| {
+                    spatial(model, rest, &mut local)
+                }));
             }
         }
         let Some(other) = Rewritten::of(model, deadline) else {
@@ -1432,12 +1443,10 @@ fn search_as_is(
     }
     // Valid but open: the spatial search has the rest of the time, from there. It
     // covers fewer functions.
-    let mut rest = remaining(opts, started);
-    rest.start = convex.x.clone().or(rest.start);
-    let Ok(spatial) = spatial(model, &rest, &mut local) else {
-        return Ok(convex);
-    };
-    Ok(combine(convex, spatial, model.objective_sense))
+    let sense = model.objective_sense;
+    Ok(then_search(convex, opts, started, sense, |rest| {
+        spatial(model, rest, &mut local)
+    }))
 }
 
 /// The spatial search, on half of the box for each change of sign the model allows.
@@ -1551,6 +1560,30 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
     second
 }
 
+/// `first`, an answer that is open, and `second`, a search from its point with what it left of
+/// `opts`: the time limit and `max_nodes` are for both together (#3017). `first` alone where
+/// `second` refuses the model or has no node left.
+fn then_search(
+    mut first: Solution,
+    opts: &SolveOptions,
+    started: Instant,
+    sense: ObjectiveSense,
+    second: impl FnOnce(&SolveOptions) -> Result<Solution, BuildRefusal>,
+) -> Solution {
+    let mut rest = remaining(opts, started);
+    rest.start = first.x.clone().or(rest.start);
+    rest.max_nodes = rest.max_nodes.saturating_sub(first.nodes);
+    // A limit of 0 that `first` has not touched still gives `second` its root.
+    if rest.max_nodes == 0 && first.nodes > 0 {
+        first.status = SolveStatus::NodeLimit;
+        return first;
+    }
+    match second(&rest) {
+        Ok(second) => combine(first, second, sense),
+        Err(_) => first,
+    }
+}
+
 fn remaining(opts: &SolveOptions, started: Instant) -> SolveOptions {
     let left = |t: std::time::Duration| t.saturating_sub(started.elapsed());
     SolveOptions {
@@ -1633,6 +1666,101 @@ mod tests {
         }
         let s = again_from(p, &model, once.clone(), &opts);
         assert!(s.objective > once.objective && s.nodes > once.nodes);
+    }
+
+    /// #3017: both forms of a model of integers with functions are tried and one goes on, and
+    /// `max_nodes` is for the three searches together.
+    #[test]
+    fn a_race_keeps_to_the_node_limit() {
+        // Sites on a ring, no chosen one with two chosen neighbours, and a gain that is largest
+        // where two of four neighbours are chosen.
+        let n = 9;
+        let mut m = Model::new();
+        let x: Vec<_> = (0..n)
+            .map(|_| m.add_var(VarType::Binary, 0.0, 1.0).unwrap())
+            .collect();
+        let at = |i: usize| x[i % n];
+        for i in 0..n {
+            let row = at(i) * (at(i + 1) + at(i + n - 1) + at(i + 3));
+            m.add_constraint(f64::NEG_INFINITY, row, 1.0).unwrap();
+        }
+        let gain = |i: usize| {
+            let near: Expr = [0, 1, 3, 4]
+                .map(|k| Expr::from(at(i + k)))
+                .into_iter()
+                .sum();
+            let off = near - 1.7 - 0.1 * i as f64;
+            (-1.0 * off.clone() * off).exp()
+        };
+        m.set_objective(ObjectiveSense::Maximize, (0..n).map(gain).sum::<Expr>())
+            .unwrap();
+        let model = crate::kept::Kept::of(&m, None).split().0;
+        assert!(
+            !is_convex_with(&model, SolveOptions::default().extra, None)
+                && products::expanded(&model, None).is_some()
+        );
+        let with = |max_nodes: usize| {
+            let opts = SolveOptions {
+                max_nodes,
+                deterministic: true,
+                ..SolveOptions::default()
+            };
+            solve(&model, &opts).unwrap()
+        };
+        let whole = with(usize::MAX);
+        assert_eq!(whole.status, SolveStatus::Optimal);
+        let mut stopped = 0;
+        for most in [0, 1, 2, 3, 5, 8, 13, 21, 34] {
+            let s = with(most);
+            // The MILP engine solves its root under any limit.
+            assert!(s.nodes <= most.max(1), "{} nodes of {most}", s.nodes);
+            assert!(s.bound.is_none_or(|b| b >= whole.objective.unwrap() - 1e-6));
+            stopped += usize::from(s.status == SolveStatus::NodeLimit);
+        }
+        assert!(stopped >= 5, "{stopped} of the limits were met: {whole:?}");
+    }
+
+    /// #3017: the nodes of a search that ends open are not there for the one that follows.
+    #[test]
+    fn a_search_has_the_nodes_that_the_one_before_left() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, 1.0 * x).unwrap();
+        let model = crate::kept::Kept::of(&m, None).split().0;
+        let answer = solve(&model, &SolveOptions::default()).unwrap();
+        for (most, used, left) in [
+            (10, 4, Some(6)),
+            (10, 10, None),
+            (10, 12, None),
+            (0, 0, Some(0)),
+            (usize::MAX, 7, Some(usize::MAX - 7)),
+        ] {
+            let opts = SolveOptions {
+                max_nodes: most,
+                ..SolveOptions::default()
+            };
+            let first = Solution {
+                status: SolveStatus::Unresolved,
+                nodes: used,
+                ..answer.clone()
+            };
+            let (now, up) = (Instant::now(), ObjectiveSense::Minimize);
+            let mut given = None;
+            let both = then_search(first, &opts, now, up, |rest| {
+                given = Some(rest.max_nodes);
+                Ok(Solution {
+                    nodes: 1,
+                    ..answer.clone()
+                })
+            });
+            assert_eq!(given, left);
+            let (status, nodes) = match left {
+                Some(_) => (SolveStatus::Optimal, used + 1),
+                None => (SolveStatus::NodeLimit, used),
+            };
+            assert_eq!((both.status, both.nodes), (status, nodes));
+            assert!(both.x.is_some());
+        }
     }
 
     /// The multipliers of one local solve prove its point, in either sense.

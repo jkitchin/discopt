@@ -896,9 +896,24 @@ def test_a_deterministic_solve_is_the_crate_s(crate, build):
     assert r.objective == pytest.approx({_milp: -12.0, _nonconvex: -9.0}[build], abs=1e-4)
 
 
+def _what_the_crate_brings():
+    """The names in ``discopt._rust`` that an extension built without the feature ``solver``
+    does not have. Each has to be left out there, or that build fails."""
+    lines = (Path(__file__).parents[2] / "crates/discopt-python/src/lib.rs").read_text().split("\n")
+    names = []
+    for before, line in zip(lines, lines[1:]):
+        if found := re.search(r"m\.add_\w+.*\b(?:solver|debug)_bindings::(\w+)", line):
+            assert before.strip() == '#[cfg(feature = "solver")]', line
+            names.append(found[1])
+    return names
+
+
 @pytest.mark.parametrize("build", [_milp, _nonconvex])
 def test_an_extension_without_the_crate_runs_the_other_routes(monkeypatch, caplog, build):
-    monkeypatch.delattr(_rust, "solve_model_py", raising=False)
+    names = _what_the_crate_brings()
+    assert {"solve_model_py", "work_of_last_solve_py", "Console"} <= set(names)
+    for name in names:
+        monkeypatch.delattr(_rust, name, raising=False)
     with caplog.at_level(logging.WARNING, logger="discopt"):
         r = build().solve(time_limit=30)
     assert r.gap_certified and not of_the_crate(r)
