@@ -1295,6 +1295,7 @@ impl PounceLocal {
             app.algorithm_builder_from_options(),
             backend,
         ));
+        let began = Instant::now();
         // POUNCE's statistics have the iterations only with both.
         let _iterations = self.keep.then(|| {
             app.enable_iter_history();
@@ -1319,6 +1320,7 @@ impl PounceLocal {
         self.keep_record(status, &app);
         let steps = usize::try_from(app.statistics().iteration_count).unwrap_or(0);
         self.iterations.set(self.iterations.get() + steps);
+        discopt_core::tally::nlp(steps, began.elapsed());
         Ok((status, x))
     }
 }

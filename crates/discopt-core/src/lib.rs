@@ -32,6 +32,7 @@ pub mod profile;
 pub mod routing;
 pub mod routing_ng;
 pub mod sat;
+pub mod tally;
 pub mod tape_plan;
 pub mod term_classifier;
 pub mod text;

@@ -57,12 +57,19 @@ The crate steps aside (`_crate_declines`, `_crate_class_of`) when
   of `_CRATE_GDP_METHODS` (`"big-m"`, `"hull"`, `"mbigm"`, `"auto"`) writes the rows of the
   `logic` class and changes nothing for a model without declared logic. Any other option
   (`solver=`, `nlp_bb`, `decomposition`, any other `gdp_method`, `highs_options`,
-  `milp_backend`, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route;
+  `milp_backend`, `solution_pool`, a knob of the spatial tree, ...) belongs to a Python route.
+  An option that only `**kwargs` carries has its default in `_DEFAULT_ROUTE_KWARGS`
+  (`obbt_at_root`: `True`, so only `False` steps the crate aside, #3015);
 - a `SolverTuning` of the caller is in scope;
 - the model has no objective, a row lowered with `gdp_method="simplex"`, a complementarity
   pair kept native, or a node with no Rust form (`dm.custom`, `dm.external`). A model with a
   constant objective is not offered to `spatial`, and a continuous model with declared
   blocks is not offered to `continuous`.
+
+Where an option moves a solve that the crate has a class for, `Model.solve` warns once and names the option
+and the route that ran (`_warn_off_the_crate`, #3019). It says nothing where the caller names the route
+(`_NAMES_A_ROUTE`), and a library function that sets such an option for its user leaves it out with
+`_options_of_ours`.
 
 `threads` above 1 is the number of the crate's MILP engine. 1 is the default of
 `Model.solve` and asks for nothing: the engine takes `DISCOPT_MILP_THREADS`, or one per CPU

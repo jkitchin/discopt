@@ -50,6 +50,17 @@ class NodeLineage:
     ``status`` is one of ``pending``, ``evaluated``, ``branched``, ``pruned``,
     ``fathomed`` at the moment of the checkpoint; ``pruned`` covers both a bound
     prune and an infeasible relaxation.
+
+    ``branch_var`` is a column of the *search*. The Rust solver (#2933) also splits columns
+    of its own, which stand for a term of the model (``x**2``) and follow the variables:
+    ``DebugContext.column_names`` has the names of all of them. The box of a child of such a
+    split need not be narrower in any variable. ``branch_var`` is -1 with a side that is not
+    ``""`` where presolve took the column out.
+
+    ``ids`` is -1 for a child that has no number yet. The Rust solver numbers its nodes in the
+    order in which it takes them up, so its ``created`` has only such children, and one that
+    is pruned or still open at the end never gets a number. :meth:`birth` says which node a
+    child became.
     """
 
     ids: np.ndarray
@@ -76,23 +87,39 @@ class NodeLineage:
     def __len__(self) -> int:
         return len(self.ids)
 
+    def birth(self, k: int) -> Optional[tuple[int, str]]:
+        """What tells node ``k`` from every other one of its search from the moment it is made:
+        the number of its parent and the side of the split. ``None`` for a root.
+
+        A child in ``created`` and the node in ``batch_lineage`` that it becomes have the same.
+        A solve of the Rust solver may have several searches, each with its own numbers:
+        ``DebugContext.extra["search"]["id"]`` tells them apart.
+        """
+        parent = int(self.parent[k])
+        return None if parent < 0 else (parent, self.branch_side[k])
+
     def branch_text(self, k: int, names: Optional[list[str]] = None) -> str:
         """The branch that created node ``k`` as text: ``root``, ``x3 <= 0``, ...
 
-        ``names`` maps a flat variable index to a display name; without it (or for
-        an index it does not cover) the variable shows as ``x[j]``.
+        ``names`` maps a column of the search to a display name, as
+        ``DebugContext.column_names`` does; without it (or for a column it does not cover)
+        the column shows as ``x[j]``.
         """
         j = int(self.branch_var[k])
         side = self.branch_side[k]
-        if j < 0 or side == "":
+        if side == "":
             return "root"
+        if j < 0:
+            return "a column of presolve"
         name = names[j] if names is not None and j < len(names) else f"x[{j}]"
         op = "<=" if side == "down" else ">="
         return f"{name} {op} {float(self.branch_value[k]):.6g}"
 
-    def to_dict(self) -> dict[str, list]:
-        """Columnar, JSON-ready form (the ``batch``/``created`` pause fields, #2049)."""
+    def to_dict(self, names: Optional[list[str]] = None) -> dict[str, list]:
+        """Columnar, JSON-ready form (the ``batch``/``created`` pause fields, #2049), with
+        the text of :meth:`branch_text` for a client that has no names of the columns."""
         return {
+            "branch": [self.branch_text(k, names) for k in range(len(self))],
             "ids": [int(v) for v in self.ids],
             "parent": [int(v) for v in self.parent],
             "depth": [int(v) for v in self.depth],
@@ -185,6 +212,9 @@ class DebugContext:
     # On a solve of the Rust solver (#2933): the names of the columns of the boxes and
     # points, and a way to its command engine, for the commands that the Python one lacks.
     names: Optional[list[str]] = None
+    #: ``names``, and after them what the columns stand for that the search has of its own:
+    #: the names for ``NodeLineage.branch_var``.
+    column_names: Optional[list[str]] = None
     command: Optional[Callable[[str], "CommandResult"]] = None
     extra: dict[str, Any] = field(default_factory=dict)
 

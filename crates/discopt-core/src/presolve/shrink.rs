@@ -11,8 +11,9 @@
 //!
 //! One round:
 //!
-//! 1. **Propagate** the box to a fixed point (the probing worklist, whose refutations
-//!    are confirmed against tolerance-relaxed rows) and store it in the model.
+//! 1. **State** what a row says of one column as its bound, **propagate** the box to a
+//!    fixed point (the probing worklist, whose refutations are confirmed against
+//!    tolerance-relaxed rows) and store it in the model.
 //! 2. **Drop** linear rows the stored box implies.
 //! 3. **Merge** parallel linear rows: a dominated one goes, an opposite pair with one
 //!    right-hand side becomes an equality.
@@ -34,7 +35,8 @@
 //! in the model. A propagated bound of a continuous column is stored [`bound_margin`]
 //! looser than found, and an implied row may be violated by [`ROW_MARGIN`] at a corner
 //! of the box: both enlarge the feasible set, so a dual bound of the result is a
-//! bound of the input. Only the substitutions change the columns; they are the
+//! bound of the input. The bound that a row of one column states has no round-off of
+//! propagation in it and is not loosened ([`state_bound_rows`]). Only the substitutions change the columns; they are the
 //! postsolve chain, and a bound or row change needs no entry in it.
 //!
 //! An infeasible verdict stops the pass and is reported in [`ShrinkStats::infeasible`];
@@ -48,11 +50,14 @@
 use crate::clock::Instant;
 
 use super::fbbt::{seed_block_interval, snap_integral_interval, Interval, FEAS_TOL};
+use super::polynomial::try_polynomial;
 use super::probe_worklist::{PropEnd, WorklistCtx};
 use super::redundancy::detect_row_redundancy_with;
 use super::substitute::{
-    linear_row, scalar_leaf_maps, substitute_to_fixpoint_with, SubstOptions, SubstitutionStats,
+    linear_row, multiaggregate_singletons, scalar_leaf_maps, substitute_to_fixpoint_with,
+    SubstOptions, SubstitutionStats,
 };
+use crate::bnb::convex_solve::is_convex;
 use crate::expr::{BinOp, ConstraintRepr, ConstraintSense, ExprId, ExprNode, ModelRepr, VarType};
 
 /// Largest violation at a corner of the box with which a row still counts as implied.
@@ -129,9 +134,10 @@ pub fn shrink_model(
     model: &ModelRepr,
     opts: ShrinkOptions,
 ) -> (Vec<ModelRepr>, Vec<SubstitutionStats>, ShrinkStats) {
-    let subst = SubstOptions {
+    let mut subst = SubstOptions {
         nonlinear_disjoint: true,
         bound_fixed: true,
+        objective_range: true,
         ..SubstOptions::default()
     };
     let expired = || opts.deadline.is_some_and(|d| Instant::now() >= d);
@@ -146,6 +152,7 @@ pub fn shrink_model(
     };
     while stats.rounds < opts.max_rounds && !expired() {
         stats.rounds += 1;
+        state_bound_rows(&mut cur);
         let Some(boxed) = propagated_box(&cur, opts.deadline) else {
             stats.infeasible = true;
             break;
@@ -172,23 +179,42 @@ pub fn shrink_model(
         if changed || red.equalities_merged > 0 {
             continue;
         }
-        if probe_rounds >= opts.max_probe_rounds || left.spent() || expired() {
-            break;
-        }
-        probe_rounds += 1;
-        match probe(&mut cur, &mut left, &opts, &mut stats) {
-            Probed::Nothing => break,
-            Probed::Changed => {}
-            Probed::Infeasible => {
-                stats.infeasible = true;
-                break;
+        if probe_rounds < opts.max_probe_rounds && !left.spent() && !expired() {
+            probe_rounds += 1;
+            match probe(&mut cur, &mut left, &opts, &mut stats) {
+                Probed::Nothing => {}
+                Probed::Changed => continue,
+                Probed::Infeasible => {
+                    stats.infeasible = true;
+                    break;
+                }
             }
         }
+        // Nothing is left to do but what the end of the objective forbids, for which only a
+        // search over boxes has a use.
+        if !subst.objective_range || expired() || !box_is_no_help(&cur, opts.deadline) {
+            break;
+        }
+        subst.objective_range = false;
     }
     // Postsolve reads the variable tables only.
     debug_assert_eq!(history.len(), chain.len());
     history.push(cur);
     (history, chain, stats)
+}
+
+/// Whether [`SubstOptions::objective_range`] keeps a column of `model` for nothing: its
+/// relaxation is the same on every box, since it is linear or proven convex. On 55 runs of the
+/// process models `rsyn*` and `syn*` of MINLPLib the kept columns took 16.4 nodes and not 13.2
+/// (#3006).
+fn box_is_no_help(model: &ModelRepr, deadline: Option<Instant>) -> bool {
+    // First what costs least: is a column kept at all?
+    if multiaggregate_singletons(model).1.variables_eliminated == 0 {
+        return false;
+    }
+    let line = |body| try_polynomial(&model.arena, body).is_some_and(|p| p.max_total_degree() <= 1);
+    let mut bodies = model.constraints.iter().map(|c| c.body);
+    line(model.objective) && bodies.all(line) || is_convex(model, deadline)
 }
 
 /// How far a propagated bound `x` of a continuous column is loosened before it is
@@ -218,6 +244,63 @@ fn propagated_box(model: &ModelRepr, deadline: Option<Instant>) -> Option<Vec<In
     let end = ctx.propagate_all_confirmed(&start, &mut out, deadline);
     let empty = end == PropEnd::Infeasible || out.iter().any(|b| b.is_empty_beyond(FEAS_TOL));
     (!empty).then_some(out)
+}
+
+/// The bound `(rhs - constant) / a` of a column, rounded up (`up`) or down where it is no
+/// floating-point number.
+fn stated_bound(rhs: f64, constant: f64, a: f64, up: bool) -> f64 {
+    let d = rhs - constant;
+    // The error of the difference (Knuth's TwoSum), and the remainder of the division.
+    let part = d - rhs;
+    let lost = (rhs - (d - part)) + (-constant - part);
+    let v = d / a;
+    if lost == 0.0 && (-v).mul_add(a, d) == 0.0 {
+        v
+    } else if up {
+        v.next_up()
+    } else {
+        v.next_down()
+    }
+}
+
+/// Take what an inequality in one continuous column says as the declared bound of that
+/// column, exactly.
+///
+/// [`store_box`] would loosen it, and past a bound the model can have a pole: with
+/// `1 / (c - x)` in it, `x <= c` keeps the term on one side of the pole, where it is convex,
+/// and `x <= c + 1e-9` leaves it without an envelope. All 331 such columns of MINLPLib
+/// routingdelay_bigm lost theirs (#3006).
+fn state_bound_rows(model: &mut ModelRepr) {
+    let (leaf_to_block, _, _) = scalar_leaf_maps(model);
+    let mut found: Vec<(usize, bool, f64)> = Vec::new();
+    for c in &model.constraints {
+        let Some(row) = linear_row(model, c, &leaf_to_block) else {
+            continue;
+        };
+        let (&[(j, a)], true) = (&row.terms[..], c.sense != ConstraintSense::Eq) else {
+            continue;
+        };
+        let upper = (c.sense == ConstraintSense::Le) == (a > 0.0);
+        let v = stated_bound(c.rhs, row.constant, a, upper);
+        // As in `store_box`: a huge one is left to its row.
+        if v.abs() <= MAX_STORED_BOUND {
+            found.push((j, upper, v));
+        }
+    }
+    for (j, upper, v) in found {
+        let var = &mut model.variables[j];
+        if var.var_type != VarType::Continuous || var.size != 1 {
+            continue;
+        }
+        let (lo, hi) = match upper {
+            true => (var.lb[0], var.ub[0].min(v)),
+            false => (var.lb[0].max(v), var.ub[0]),
+        };
+        // Bounds that cross are for propagation to judge, with its tolerance.
+        if lo <= hi {
+            (var.lb[0], var.ub[0]) = (lo, hi);
+        }
+    }
 }
 
 /// Intersect the declared bounds with `boxed` (one interval per block).
@@ -618,6 +701,77 @@ mod tests {
         assert!(chain.is_empty());
         assert_eq!(st.rows_implied, 1);
         assert_eq!(models.last().unwrap().constraints.len(), 2);
+    }
+
+    /// A row in one column states its bound without the margin of a propagated one. With the
+    /// margin, `x <= 4` reached past the pole of a term `1 / (4 - x)` (#3006).
+    #[test]
+    fn a_bound_that_a_row_states_is_stored_as_stated_3006() {
+        let mut b = Build::new();
+        let free = |b: &mut Build| b.var(f64::NEG_INFINITY, f64::INFINITY, VarType::Continuous);
+        let (x, y, z) = (free(&mut b), free(&mut b), free(&mut b));
+        b.row(&[(x, 2.0)], &[], Le, 8.0);
+        b.row(&[(x, -1.0)], &[], Le, -1.0);
+        b.row(&[(y, -3.0)], &[], Ge, -1.0); // y <= 1/3, which is no floating-point number
+        b.row(&[(y, 1.0)], &[], Ge, 0.1);
+        b.row(&[(x, 1.0), (z, 1.0)], &[], Le, 7.0); // z <= 6, by propagation
+        b.row(&[(z, 1.0)], &[], Ge, 0.0);
+        b.row(&[(x, 1.0)], &[(x, y, 1.0), (y, z, 1.0)], Le, 9.0);
+        let m = b.done(&[(x, -1.0), (z, -1.0)], &[(x, z, 1.0)]);
+        let (models, chain, st) = shrink_model(&m, ShrinkOptions::default());
+        assert!(chain.is_empty() && !st.infeasible);
+        let v = &models.last().unwrap().variables;
+        assert_eq!((v[x].lb[0], v[x].ub[0]), (1.0, 4.0));
+        assert_eq!((v[y].lb[0], v[z].lb[0]), (0.1, 0.0));
+        // The least number that is not below 1/3: `3 y <= 1` holds at the one before it.
+        let third = v[y].ub[0];
+        assert!(third * 3.0 - 1.0 >= 0.0 && third.next_down().mul_add(3.0, -1.0) < 0.0);
+        assert!(
+            v[z].ub[0] > 6.0 && v[z].ub[0] < 6.0 + 1e-7,
+            "{}",
+            v[z].ub[0]
+        );
+        assert_eq!(st.rows_implied, 5);
+    }
+
+    #[test]
+    fn a_stated_bound_is_rounded_outward_only_where_it_must_be() {
+        assert_eq!(stated_bound(0.0, -1443.0, 1.0, true), 1443.0);
+        assert_eq!(stated_bound(8.0, 2.0, -2.0, false), -3.0);
+        let (down, up) = (
+            stated_bound(1.0, 0.0, 3.0, false),
+            stated_bound(1.0, 0.0, 3.0, true),
+        );
+        assert!(down.mul_add(3.0, -1.0) < 0.0 && up.mul_add(3.0, -1.0) > 0.0);
+        // `9e15 - 1` keeps the 1, `1e17 - 1` loses it.
+        assert_eq!(stated_bound(9e15, 1.0, 1.0, true), 8_999_999_999_999_999.0);
+        assert!(stated_bound(1e17, 1.0, 1.0, false) < 1e17);
+        // The bound of `a x + k <= b` cuts off no number that satisfies the row, and the end
+        // of the row is no further than two numbers away. A fused `v a - d` has the sign of
+        // the exact one.
+        let mut state = 3006_u64;
+        let mut whole = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n) as f64
+        };
+        let mut exact = 0;
+        for _ in 0..2000 {
+            let (a, k, b) = (1.0 + whole(12), whole(999) - 500.0, whole(999) - 500.0);
+            let (up, down) = (stated_bound(b, k, a, true), stated_bound(b, k, a, false));
+            assert!(up.mul_add(a, k - b) >= 0.0 && down.mul_add(a, k - b) <= 0.0);
+            let near = |v: f64| {
+                v.next_down().next_down() < (b - k) / a && (b - k) / a < v.next_up().next_up()
+            };
+            assert!(near(up) && near(down), "{a} x + {k} <= {b}");
+            assert_eq!(
+                up == down,
+                (b - k) % a == 0.0 || up.mul_add(a, k - b) == 0.0
+            );
+            exact += usize::from(up == down);
+        }
+        assert!((400..1600).contains(&exact), "{exact}");
     }
 
     #[test]

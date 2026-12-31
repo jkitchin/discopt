@@ -16,7 +16,7 @@
 //! rows are the balances of the components, `u` their chemical potentials with the sign changed,
 //! and `f_k + u A_k` is how far the energy of phase `k` lies above the tangent plane (Michelsen
 //! 1982). On 72 models with blocks of any other kind, pricing the rows gave a better bound than the
-//! search on one (`docs/dev/performance-plan.md`, section 305).
+//! search on one (`docs/dev/performance-plan.md`, section 310).
 
 use crate::blocks::split;
 use crate::pounce_local::PounceLocal;

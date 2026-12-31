@@ -14,7 +14,7 @@
 //! one point of each ray. Where the least value is 0 and is taken at some `x`, it is taken along
 //! all of `t x`, and a search of the box has to split the ray to the end: three variables of a
 //! Gibbs energy (`ex6_2_13` of MINLPLib with its balances priced) keep a gap over 76,000 nodes, and
-//! the three faces take 979 together (`docs/dev/performance-plan.md`, section 305).
+//! the three faces take 979 together (`docs/dev/performance-plan.md`, section 310).
 //!
 //! A sum `x ln x + y ln y - (x + y) ln (x + y)` has degree 1 although no term of it has: each
 //! grows by `t ln t` times something linear, and these cancel. [`Grade`] keeps that part. What is

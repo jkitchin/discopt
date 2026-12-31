@@ -124,6 +124,10 @@ const FIRST_SHARE: f64 = 0.1;
 /// largest pooling models that is one linear program of 2 s, with half of 30 s left.
 const SIDES_SHARE: f64 = 0.2;
 const SIDES_FIRST: f64 = 0.4;
+/// Where the first local solve has a point, it has as long as that one took, at least this.
+const SIDES_LEAST: Duration = Duration::from_millis(50);
+/// And what makes its point another one than that, as a share of the value or of 1.
+const BETTER: f64 = 1e-4;
 /// How long it goes on during the search, against the time since the last look for a point. Of
 /// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
 /// were up to 0.4% looser than without any of it, and up to 0.2% with this.
@@ -232,6 +236,19 @@ impl Effort {
             time: self.time.saturating_sub(begun.elapsed()),
             ..self
         }
+    }
+}
+
+/// `DISCOPT_SIDES_BESIDE_POINT` (default ON, `=0` opts out): [`LocalSearch::by_sides`] also where
+/// the first local solve has a point. Of 450 random pooling models 36 took more than one node,
+/// and now 17 (performance-plan section 304).
+fn sides_beside_point_enabled() -> bool {
+    match std::env::var("DISCOPT_SIDES_BESIDE_POINT") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
     }
 }
 
@@ -1059,6 +1076,12 @@ impl Points<'_> {
         Some(self.sign * best.objective - self.offset)
     }
 
+    /// The internal value of `x` if the model accepts it, which is not kept.
+    fn value_of(&mut self, x: &[f64]) -> Option<f64> {
+        let p = self.check.check(x).ok()?;
+        Some(self.sign * p.objective - self.offset)
+    }
+
     /// The internal value of `x` if the model accepts it, and it is kept if it is the best.
     /// A point that would be is first moved onto the rows it misses within the tolerance
     /// ([`PointCheck::cleaned`]), and counts with the value it has there. Where that does not
@@ -1701,18 +1724,36 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         best
     }
 
-    /// Before the search: no local solve has a point yet, so look for one by linear programs,
-    /// where the products of the model have two sides ([`sides::search`]).
-    fn by_sides(&mut self, spec: &SpatialKernelSpec, points: &mut Points) -> Option<f64> {
+    /// Before the search: look for a point by linear programs, where the products of the model
+    /// have two sides ([`sides::search`]), for at most `most`.
+    ///
+    /// With `best`, the value of the point there is, this is for another local optimum. A point
+    /// that is better by less than [`BETTER`] is the same one, less accurate: it ends where a
+    /// linear program does, on rows with a tolerance. So it is not kept.
+    fn by_sides(
+        &mut self,
+        spec: &SpatialKernelSpec,
+        most: Duration,
+        best: Option<f64>,
+        points: &mut Points,
+    ) -> Option<f64> {
         let mark = self.mark();
         let left = (self.whole()).map(|whole| whole.saturating_sub(self.elapsed_at(mark.0)));
-        let share = |s: f64| left.map_or(HUNT_MAX, |left| HUNT_MAX.min(left.mul_f64(s)));
+        let share = |s: f64| left.map_or(most, |left| most.min(left.mul_f64(s)));
         let time = share(SIDES_SHARE);
         let ends = [share(SIDES_FIRST), time].map(|t| stage_end(mark.0 + t));
         let over = || crate::clock::past(ends[1]) || self.since(mark) >= time;
         let n = self.lo.len();
-        let mut judge = |x: &[f64]| points.offer(&x[..n]);
+        let below = best.map_or(f64::INFINITY, |b| b - BETTER * b.abs().max(1.0));
+        let mut judge = |x: &[f64]| {
+            let value = points.value_of(&x[..n])?;
+            match value < below {
+                true => points.offer(&x[..n]),
+                false => Some(value),
+            }
+        };
         let found = sides::search(spec, &lp_options(), ends, &over, &mut judge);
+        let found = found.filter(|&v| v < below);
         self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
         found
@@ -2224,7 +2265,13 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     ) -> Option<f64> {
         let x0 = self.middle(0.0);
         if !self.integer.contains(&true) {
+            let mark = self.mark();
             let found = self.improve_near(&x0, false, None, points).map(|(v, _)| v);
+            if let (Some(v), Some(spec), true) = (found, spec, sides_beside_point_enabled()) {
+                // It is one local optimum of several, and the box is tightened with its value.
+                let most = self.since(mark).max(SIDES_LEAST).min(HUNT_MAX);
+                return self.by_sides(spec, most, Some(v), points).or(Some(v));
+            }
             let found = found.or_else(|| {
                 self.room = false;
                 let (lo, hi) = (self.lo.clone(), self.hi.clone());
@@ -2232,7 +2279,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 self.starts_within((&lo, &hi), end, self.few_starts(), points)
             });
             // These are short, and where one of them has a point the search can begin.
-            return (found.or_else(|| self.by_sides(spec?, points)))
+            return (found.or_else(|| self.by_sides(spec?, HUNT_MAX, None, points)))
                 .or_else(|| self.first_turn(points));
         }
         let now = self.mark();
@@ -4338,17 +4385,33 @@ mod tests {
         }
     }
 
-    /// Where no local solve has a point before the search, linear programs find one of a model
-    /// whose products have two sides. A model with a point from them is not looked at.
+    /// Before the search linear programs find a point of a model whose products have two sides:
+    /// where no local solve has one, and where the one that a local solve has is poor. One that
+    /// is better by a hair does not take the place of a local solve's.
     #[test]
     fn a_pooling_model_has_a_first_point_without_a_local_solve() {
         let m = load("haverly");
+        // A share of all flows of the best point, at the quality of the pool there.
+        let best = solve(&m);
+        let (x, top) = (best.x.unwrap(), best.objective.unwrap().abs());
+        let part = |share: f64| -> Vec<f64> {
+            let flow = |(j, &x): (usize, &f64)| if j == 2 { x } else { share * x };
+            x.iter().enumerate().map(flow).collect()
+        };
         let bounds = root_box(&m, None).unwrap();
         let build = build_spatial_spec(&m, &bounds.0, &bounds.1, None).unwrap();
         for (answer, spec, found) in [
             (vec![1e6; m.n_vars], Some(&build.spec), Some(400.0)),
             (vec![1e6; m.n_vars], None, None),
-            (vec![0.0; m.n_vars], Some(&build.spec), Some(0.0)),
+            (vec![0.0; m.n_vars], None, Some(0.0)),
+            (vec![0.0; m.n_vars], Some(&build.spec), Some(400.0)),
+            (part(0.99), None, Some(0.99 * top)),
+            (part(0.99), Some(&build.spec), Some(400.0)),
+            (
+                part(1.0 - 1e-5),
+                Some(&build.spec),
+                Some((1.0 - 1e-5) * top),
+            ),
         ] {
             let _determined = crate::clock::determine(true, Some(Duration::from_secs(600)));
             let mut points = no_points(&m);

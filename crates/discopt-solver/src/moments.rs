@@ -336,7 +336,9 @@ pub(crate) fn suggested(
         },
         ..QpOptions::default()
     };
+    let began = Instant::now();
     let got = solve_socp_ipm(&problem, &specs, &how, backend);
+    discopt_core::tally::nlp(got.iters, began.elapsed());
     if !(fine(&got.x) && fine(&got.y) && fine(&got.z)) || got.x.len() != problem.n {
         return None;
     }
