@@ -275,3 +275,19 @@ constraints, logic, multipliers, sensitivities, several solutions, decomposition
 own. Its
 [README](https://github.com/jkitchin/discopt/blob/main/crates/discopt-solver/README.md) lists what there is.
 A program takes the crate from a checkout of the repository, by its path.
+
+A program that makes its models as matrices needs no expressions. These calls do what those of the C
+interface of HiGHS do:
+
+| HiGHS | `discopt_solver` |
+|---|---|
+| `Highs_passLp`, `Highs_passMip`, `Highs_passHessian` | `Model::from_arrays` with `ModelArrays`; `Model::set_quadratic_objective` for the objective of a model that is there |
+| `Highs_addRows` | `Model::add_rows` |
+| `Highs_presolve`, `Highs_getPresolvedLp` | `Model::presolve`, a `PresolvedModel` with arrays that `from_arrays` reads, names, and `solution` for the way back |
+| `Highs_getBasis`, `Highs_setBasis` | `LpAnswer::basis`, `Model::set_basis` |
+| `Highs_getPrimalRay`, `Highs_getDualRay` | `LpAnswer::primal_ray`, `LpAnswer::dual_ray` |
+| `Highs_getBasicVariables`, `Highs_getBasisInverseRow`, `Highs_getBasisInverseCol`, `Highs_getBasisSolve`, `Highs_getBasisTransposeSolve`, `Highs_getReducedRow`, `Highs_getReducedColumn` | `LpAnswer::tableau`, a `Tableau` with `basic`, `inverse_row`, `inverse_column`, `solve`, `solve_transposed`, `row`, `column` |
+| `Highs_getRanging` | `LpAnswer::ranging`, a `Ranging` with `cost`, `lower_bound`, `upper_bound`, `lower_side`, `upper_side` |
+| `Highs_passLinearObjectives` | `Model::solve_objectives` with a list of `Objective`, which need not be linear |
+
+An `LpAnswer` is what `Model::solve_lp` returns.

@@ -136,10 +136,7 @@ impl Kept {
             } else if let Some(data) = data {
                 p.column[slot] = p.columns.len();
                 p.columns.push(slot);
-                let name = match model.names.get(&slot) {
-                    Some(name) => name.clone(),
-                    None => format!("x{slot}"),
-                };
+                let name = model.column_name(slot);
                 let id = add_column(&mut repr.arena, &mut repr.variables, name, data);
                 p.node[slot] = Some(id);
             }
@@ -170,10 +167,7 @@ impl Kept {
                         Some((id, _)) if !body_too => id,
                         _ => body.lower(&mut repr.arena, &p.node),
                     };
-                    let name = match model.row_names.get(&slot) {
-                        Some(name) => name.clone(),
-                        None => format!("c{slot}"),
-                    };
+                    let name = model.row_name(slot);
                     push_sides(&mut rows, id, *lower, *upper, &name);
                     Some((id, rows.len()))
                 }
