@@ -735,6 +735,11 @@ pub struct Extra {
     /// shows whether any point of the box can be better
     /// (`docs/dev/performance/3049-second-order.md`). Read by the solver crate.
     pub second_order: bool,
+    /// A model in blocks that share at most three variables is tried with a search over these alone.
+    /// Off: it proves `ex8_4_7`, but of 20 generated models of the same kind it proved 3 in 10 s and
+    /// the tree 4, with a wider gap on 10 and a narrower one on 7. On once it does no harm on models
+    /// it was not tuned on. Read by the solver crate.
+    pub few_shared: bool,
 }
 
 impl Default for Extra {
@@ -760,13 +765,14 @@ impl Default for Extra {
             pairs: true,
             running_sums: true,
             second_order: true,
+            few_shared: false,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 20] = [
+    pub const NAMES: [&'static str; 21] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -787,6 +793,7 @@ impl Extra {
         "pairs",
         "running_sums",
         "second_order",
+        "few_shared",
     ];
 
     /// The switch of the method called `name`.
@@ -812,6 +819,7 @@ impl Extra {
             "pairs" => Some(&mut self.pairs),
             "running_sums" => Some(&mut self.running_sums),
             "second_order" => Some(&mut self.second_order),
+            "few_shared" => Some(&mut self.few_shared),
             _ => None,
         }
     }

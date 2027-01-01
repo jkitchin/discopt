@@ -38,6 +38,7 @@ mod eliminate;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
+mod few_shared;
 mod files;
 mod first_order;
 mod flips;
@@ -1834,6 +1835,7 @@ fn by_structure(
     let first = switched::solve(model, opts, local)
         .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
         .or_else(|| linked::solve(model, opts, local, look))
+        .or_else(|| few_shared::solve(model, &remaining(opts, started), local, look))
         .or_else(|| timestep::solve(model, &remaining(opts, started), local))
         .or_else(|| one_sided::solve(model, &remaining(opts, started), local));
     let Some(first) = first else {
