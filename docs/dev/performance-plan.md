@@ -33875,8 +33875,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there.
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well.
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 317 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 317 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -34242,3 +34242,93 @@ Two entry experiments outside the solver show a way for two other groups of chai
 
 - `catmix100` to `catmix800` (listed bounds 38 % to 3,000 % from the best point): for given controls the two states follow linear dynamics, so the least cost to come from a state is a minimum of linear functions: concave, homogeneous, and with that a function of one ratio. Chords of it on a grid lie below it, and dynamic programming gives -0.0480708, -0.0480604, -0.0480579 and -0.0480577 in 3, 8, 10 and 13 s, for best known values of -0.0480694, -0.0480591, -0.0480565 and -0.0480558: 2.6e-5 to 3.8e-5 apart. The control was sampled at 101 to 401 values, so these are estimates until the values in between are covered.
 - `lnts50` to `lnts400` (0.3 to 0.5 % open for all but the first): minimal time with a free step `h`. Speeds over `h` and heights over `h^2` have linear dynamics in the cosines and sines of the angles, and three end conditions in `s = 1/h` remain: `100 sum w_k cos u_k = 45 s`, `100 sum w_k sin u_k = 0`, `100 sum W_k sin u_k = 5 s^2`. At given prices each angle is chosen by itself, and the bound on `s` is the root of a quadratic. It is within 1e-8 of the best known time on all four.
+
+## 317. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+
+What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
+
+*Entry experiments.*
+
+- **Is it the point?** On 50 random models of all forms that stay open at the root, the best known point as the start closes 4 more there, and both arms prove 24. So on most a better point is not what is missing.
+- **Is it the form?** 300 new random models, each in the three forms, 2,000 nodes and 10 s. More than one node: `p` 53, `q` 5, `pq` 6. No proof: 31, 0, 0. Nodes: 65,204, 2,400, 2,199. The values of the forms agree.
+- **What does the `q` form have?** The flow from each source to each product, as its products. Written into the 53 open `p` models as columns `v_ij` with linear rows only, they leave 6 open, none without a proof, and 3,823 nodes for 64,957. That is as good as the `q` form (5). The products `q_i y_j = v_ij` on top of them bring little (5 open) and take 40 s for 9.
+
+**Now, 1: the relaxation has these flows** (`crates/discopt-core/src/bnb/flows.rs`). Let columns `y_j >= 0` be multiplied by the same `p_k`. A row without a right-hand side that reads the `y_j` and the products `p_k y_j` only by their sums holds for each part of it when it is multiplied by the share `s_j = y_j / sum y`. With new columns `v_ij = x_i s_j` for its other columns `x_i` that is a linear row for each `j`. The rows decide, not the names or the shape of a model, so it also finds pools that feed each other, and rows that presolve has rewritten. `DISCOPT_POOL_FLOWS=0` opts out.
+
+**Now, 2: the search of section 304 has a second start** where there is a point (`sides.rs` `better_end`). The steps begin in the middle of what the relaxation allows and end at the nearest local optimum. When they end, the least and the greatest value of each held column, over the part of the relaxation that is better than the point, is a start too. In the issue's model the quality is 1 at the optimum of 400 and 3 at the one of 600. It is part of `DISCOPT_SIDES_BESIDE_POINT`, and its time is that of the search.
+
+**The model of the issue** takes 1 node with a root bound of 600 in all three forms. The second start does that; the flows alone leave it at 3 nodes.
+
+**The panel**, `discopt-solver`, `deterministic=1`, one thread, 300 nodes, 10 s, before and after:
+
+| models | proved | more than one node | nodes where both have a proof | time, s |
+|---|---|---|---|---|
+| 300 random, `p` form | 258 → 295 | 53 → 7 | 1,266 → 258 | 102 → 32 |
+| the same in the `q` and `pq` forms (600) | 596 → 596 | 11 → 10 | 1,515 → 1,512 | 51 → 51 |
+| 300 of the shape of Haverly's, three forms (900) | 898 → 898 | 44 → 36 | 2,141 → 1,911 | 28 → 28 |
+| 750 of the older random ones | 714 → 738 | 52 → 14 | 1,381 → 716 | 75 → 57 |
+| 60 larger | 41 → 57 | 22 → 6 | 54 → 54 | 70 → 35 |
+
+- All optimal values agree. Of the first three rows two models take more nodes than before, and 23 fewer.
+- *Bounds.* The root bound of 870 models in the `p` form, with the flows and without: 117 are tighter and none is looser (the most by 2.4e-8). None is past a point of its model.
+- *The new start alone*: of 900 models of Haverly's shape 40 for 44 have more than one node, and none takes more. Haverly's second problem in the `q` and `pq` forms in 40 orders of its variables: not closed at the root in 21, and now in none.
+- *The `.nl` files of the repository* (185, 200 nodes, 5 s): 136 and 136 proved, with equal values, and equal nodes but for `haverly`, 41 → 1. Three that the clock ended differ in nodes. 156 s each.
+- *MINLPLib.* 25 of the 1,549 models read (all below 3 MB) get flows, as written. At 12 s, off and on: 7 and 11 proved. `pooling_digabel16`, `18` and `19` are proved at the root in about 3 s and `genpooling_lee2` in 845 nodes; all four were open. Where both are open the bound is tighter on 3 and looser on none. No bound is past the reference (50 checks).
+
+*Falsified on the way.*
+
+- *Any set of columns with a common factor is a pool.* It gave `pedigree_ex1058` 98 million columns after two minutes. What is wrong there: without a row that reads a product, splitting the point of the relaxation itself keeps all the new rows, so they cut nothing. A set now comes from such a row, and finding all of them takes at most 0.4 s on these and the files of the repository. The new columns are at most four for each that is there.
+- *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
+- *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
+
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 318 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+
+## 318. The first splits of a product: probe both children (2027-01-01, #3013)
+
+What section 317 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+
+*Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
+
+*Entry experiments*, the 36 models and 41 that branch of 1,400 new ones, 1,000 nodes:
+
+| rule | nodes, 36 models | nodes, 41 new ones |
+|---|---|---|
+| as before | 2,133 | 3,654 |
+| only the side of the proportions (the colouring of `sides.rs`) | 268 | 1,463 |
+| **both child LPs of a column that was not split yet** | 296 | 813 |
+
+On the 36 only the side of the flows is the worst of all: with 300 nodes 32 are proved, for 34 as before. So the side matters, and the probes find it without being told. They are also right where the side is wrong: with the best point inside all ranges the gap goes with the product of both widths, and one such model takes 635 nodes with the proportions alone for 175 before.
+
+**Now** (`spatial_tree.rs` `spatial_strong_branch_init`; reliability branching for nonconvex models, `Belotti2009` in `docs/references.bib`): before the score picks, the columns of the terms that the node's point does not keep, at most 8 and those with the largest gaps first, have both child LPs solved if they were not split before. The gains are their first pseudocosts, and they are compared as the next paragraph says. Integer columns have had this since #1913, and both now use one `Probe`. Only the order of the splits depends on it. `DISCOPT_SPATIAL_STRONG_BRANCH=0` opts out.
+
+**How the gains are compared** (`expected_gains`). The first version only filled the pseudocosts in. It was pushed, and CI on Windows found a market model without a proof in the 60 nodes of its test (`shares.rs` `a_market_is_solved`). That was no matter of the platform: of 25 such models with costs moved by up to 0.1 %, 24 took more nodes than without probes, 1,001 and 1,527 in all. Two reasons, both seen in the candidates of each node:
+
+- *A column without a gain of its own got the mean gain per unit of the others*, and that has no meaning between units. The budget ended after three probes, of shares in [0, 1] that gain 4,000 per unit, and the first split was of a column in [0, 150] with an eighth of the largest gap. It now gets the mean gain of a split of the others.
+- *A gain per unit does not hold over the depth.* One was measured near the root with the bound at -1,328, and at a bound of -27.9 the column was still split for it, and gave 0.03. No side now counts for more than the bound has left to the incumbent.
+
+| rule | market, 46 models | pooling, 36 | 41 | 37 harder, proved | 185 `.nl` files, 5 s |
+|---|---|---|---|---|---|
+| no probes | 2,523 | 2,133 | 3,654 | 22 | 43,743 |
+| the first version | 2,969 | 296 | 823 | 20 | 42,138 |
+| the mean gain of the others | | 296 | 823 | 24 | |
+| **that, and what is left** | 2,715 | 294 | 1,067 | 25 | 40,959 |
+| gain per unit of the gap, and what is left | 2,579 | 264 | 1,459 | 22 | 41,256 |
+
+The last rule (the infeasibility of `Belotti2009` as the unit) is better on the markets, and worse on models that no rule had seen: of 1,800 new pooling models 73 branch, with 2,715 nodes without probes, 1,039 for the rule in bold and 1,182. On the 74 of MINLPLib that all prove, with the gap times the part that is cut off as the unit, it is 62,836, 53,500 and 56,838.
+
+*What it may cost.* All probes of a tree together have a quarter of its pivots and 100 more. Without a limit `st_e35` and `casctanks` had half of their nodes in 5 s. With half of the pivots the larger models were slower for no fewer nodes on the small ones, and without the 100 free ones the 41 models take 1,341 nodes for 823. The trees that only look for a point near the best one have no probes.
+
+**The panel**, `=0` and default in one build:
+
+- *Pooling*, 1,000 nodes, the models that branch: of the 900 of Haverly's shape 36, proved 36 and 36, 2,133 and 294 nodes, at most 543 and 25, fewer on 22 and more on none. Of the 1,400 new ones 41, proved 40 and 41, 3,654 and 1,067 nodes, fewer on 26 and more on 3. Of 1,800 drawn after the rule was fixed 73, all proved, 2,715 and 1,039 nodes, fewer on 45 and more on 10. Of 37 harder ones 22 and 25 are proved. All values agree.
+- *The `.nl` files of the repository* (185, 10 s): 159 of the 160 that are proved without probes, with equal values, 46,272 and 43,488 nodes, 58 and 56 s. `kall_circles_c8a` ends at 9.2 s without probes and has no proof after 10; with more time it takes 9.3 and 10.2 s. Of the 25 that are open at 8 s 4 and 4 are proved in 20 s, `ex1233` only with the probes (10.7 s, and open after 90 s without) and `wastewater05m2` only without (18.6 and 26.4 s). At 5 s 157 and 157 are proved.
+- *MINLPLib*: the 249 that take more than one node of 420 drawn at random from the 1,148 nonconvex ones read, 10 s, both arms side by side. Proved: 85 and 85, `kall_diffcircles_10` won and `kall_circles_c8a` lost. No value is apart, and none of 478 bounds is past the reference. Where both are proved, 80,692 and 69,401 nodes, fewer on 32 and more on 11, 162 and 155 s. Of the open ones the bound is tighter on 18 and looser on 5.
+- *The market models* still take 10 % more nodes than without probes (1,938 and 2,130 on 42 new ones), none of 150 with costs moved by 1e-9 or less more than 57.
+
+*Falsified on the way.*
+
+- *The split at the best point's value.* The first run showed no effect, because the tree is given only the value of that point and the switch did nothing. With the point itself, 1,463 → 1,415 nodes on the 41 on top of the proportions alone. On top of the probes it is better on both small sets (218 and 611) and worse on 17 larger ones (6,545 for 5,482). Left out.
+- *The probes mislead where functions have tangent cuts*, which the child LPs do not get. So only the factors of products were probed: `pindyck` and `kriging_peaks-red200` were as loose as with all. The reason for `pindyck` was the mean per unit: its bound at 10 s is -2,099 without probes, was -2,358, and is -2,100.
+- *37 harder models are neutral, and `st_e35` is looser for the time that the probes take.* Both were said of the first version. With the gains compared as above 25 are proved for 22, and the bound of `st_e35` at 5 s is 39,377 without probes, was 38,806, and is 40,074.
+
+*Open.* The probes cost time where the LPs are large: `kriging_peaks-red200` is proved in 1,005 nodes and 28 s without them and in 835 nodes and 37 s with them. The limit counts pivots, and not what it takes to set up an LP. The market models take 10 % more nodes.

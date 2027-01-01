@@ -162,6 +162,10 @@ compositional (looser) counterparts.
 - **Principal-minor cuts in the Rust spatial search (#2896, default on)** —
   for a product `x_i x_j` whose factors both have a lifted square, `v'Mv >= 0` on `M = [[1, x_i, x_j],
   [x_i, s_i, w], [x_j, w, s_j]]`, root only (`bnb/minor_cuts.rs`). Valid for any `v`, box-independent.
+- **Flows through a pool in the Rust spatial search (#3013, `DISCOPT_POOL_FLOWS`, default on)** — where columns
+  `y_j >= 0` have a common factor `p`, a homogeneous row that reads them and the `p y_j` by their sums is written for each
+  part, over new columns `v_ij` that split its other columns as the `y_j` are (`bnb/flows.rs`). Linear, box-independent
+  but for the ends of `v_ij`, added with the root relaxation. Gives the `p` form of a pooling model what the `q` form has.
 - **c-MIR cuts in the Rust spatial search (#2904, default on)** — the MILP engine's path and
   tableau separators on the main tree's root LP (`bnb/kernel_mip_cuts.rs`). Box-local: they read envelope rows.
 - **Constraint-factor RLT rows in the numpy relaxation (#1944, default on)** — two families over

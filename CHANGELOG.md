@@ -198,8 +198,17 @@ The release procedure that produces these entries is documented in
   1.3 s where it took 443 nodes and 8.6 s. A quotient without such a row is treated as before.
 - **More pooling models are closed at the root (#3013).** The first local solve of such a model can end at a poor local optimum,
   and the box is tightened with its value. The search for a point by linear programs, until now only for a model without any
-  point, runs there as well. Of 450 random pooling models 17 take more than one node, where 36 did.
-  `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
+  point, runs there as well, and it begins at the ends of the range of a quality too. Of 450 random pooling models 17 take more
+  than one node, where 36 did. `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
+- **Pooling models with the quality of a pool as a variable have a stronger relaxation (#3013).** All that a pool sends out is one
+  mixture of what came in, and the relaxation did not know: each product could get a mixture of its own. It now has the flow from
+  each source to each product, with linear rows. Of 300 random models 295 are proved within 300 nodes, where 258 were, and 7 take
+  more than one node, where 53 did. `pooling_digabel16`, `18` and `19` of MINLPLib are proved at the root in about 3 s.
+  `DISCOPT_POOL_FLOWS=0` opts out.
+- **Nonconvex models with products take fewer nodes where the first splits decide (#3013).** The Rust solver split the column with
+  the largest gap, which in a pooling model is a flow, where a split of the proportions closes the gap. It now solves both child
+  problems of a column before it splits it for the first time, within a quarter of the pivots of the search. 36 pooling models that
+  need more than one node take 294 for 2,133. `DISCOPT_SPATIAL_STRONG_BRANCH=0` turns it off.
 
 ## [0.19.0] - 2026-12-30
 

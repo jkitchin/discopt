@@ -740,9 +740,18 @@ impl SpatialKernelSpec {
         (self.blf_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Product(i)));
         (self.uni_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Atom(i)));
         (self.norm_terms.iter().enumerate()).for_each(|(i, t)| put(t.w, Is::Norm(i)));
+        let mut rows = vec![Vec::new(); self.n_cols];
+        for r in &self.fixed_rows {
+            for &j in r.cols.iter().filter(|&&j| j >= self.n_orig) {
+                if at[j].is_none() {
+                    rows[j].push(r);
+                }
+            }
+        }
         let mut lifted = Lifted {
             spec: self,
             at,
+            rows,
             texts: names.iter().map(|n| Some(Text::atom(n.as_str()))).collect(),
             reads: vec![Vec::new(); self.n_cols],
             begun: vec![false; self.n_cols],
@@ -773,6 +782,8 @@ enum Is {
 struct Lifted<'a> {
     spec: &'a SpatialKernelSpec,
     at: Vec<Option<Is>>,
+    /// The rows of each lifted column without a term.
+    rows: Vec<Vec<&'a FixedRow>>,
     texts: Vec<Option<Text>>,
     reads: Vec<Vec<usize>>,
     begun: Vec<bool>,
@@ -843,17 +854,36 @@ impl Lifted<'_> {
         }
     }
 
+    /// What a column without a term is by the equation that adds it and others without one up
+    /// to a column that has a meaning: which of them, and that column.
+    fn part(&self, w: usize, row: &FixedRow) -> Option<(usize, usize)> {
+        let free = |j: usize| j >= self.spec.n_orig && self.at[j].is_none();
+        let (parts, whole): (Vec<_>, Vec<_>) =
+            (row.cols.iter().zip(&row.coeffs)).partition(|e| free(*e.0));
+        let &[(&whole, &by)] = &whole[..] else {
+            return None;
+        };
+        let sum = row.rhs == 0.0 && parts.iter().all(|e| *e.1 == -by);
+        let at = parts.iter().position(|e| *e.0 == w)?;
+        (sum && parts.len() > 1).then_some((at + 1, whole))
+    }
+
     /// The linear function that the shortest equation gives a column without a term.
     fn row(&mut self, w: usize) -> Option<Text> {
-        let rows = self.spec.fixed_rows.iter();
-        let mine: Vec<&FixedRow> = rows.filter(|r| r.cols.contains(&w)).collect();
+        let mine = std::mem::take(&mut self.rows[w]);
         // An equation is two rows.
         let turned = |a: &FixedRow, b: &FixedRow| {
             let mut coeffs = a.coeffs.iter().zip(&b.coeffs);
             a.cols == b.cols && a.rhs == -b.rhs && coeffs.all(|(p, q)| *p == -*q)
         };
-        let equal = mine.iter().filter(|a| mine.iter().any(|b| turned(a, b)));
-        let row = equal.min_by_key(|r| r.cols.len())?;
+        let equal: Vec<_> = (mine.iter())
+            .filter(|a| mine.iter().any(|b| turned(a, b)))
+            .collect();
+        if let Some((at, whole)) = equal.iter().find_map(|r| self.part(w, r)) {
+            let whole = self.form(w, &[whole], &[1.0], 0.0);
+            return Some(Text::atom(format!("part {at} of {whole}")));
+        }
+        let row = equal.into_iter().min_by_key(|r| r.cols.len())?;
         let by = -row.coeffs[row.cols.iter().position(|&j| j == w)?];
         let others = row.cols.iter().zip(&row.coeffs).filter(|(&j, _)| j != w);
         let (cols, coeffs): (Vec<_>, Vec<_>) = others.map(|(&j, a)| (j, a / by)).unzip();
