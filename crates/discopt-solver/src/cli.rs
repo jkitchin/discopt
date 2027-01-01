@@ -82,6 +82,7 @@ before discopt_options.
   one_sided=1         0 leaves out the bound from the convex sides of equations
   timestep=1          0 divides out no variable that only scales others, as a time step does
   stages=1            0 bounds no chain of stages with linear states by dynamic programming
+  ratios=1            0 gets no ends of variables from the ratios of neighbours in products
   near_points=1       0 starts no local search from a point that is nearly feasible
   plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500

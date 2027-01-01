@@ -84,6 +84,10 @@ The release procedure that produces these entries is documented in
   one stage hands to the next. The Rust solver bounds it from the last stage to the first, with room for all controls between two
   grid values and for rounding. `catmix100`, `200`, `400` and `800` of MINLPLib, 38 to 3,000 % open until now, take 0.5 to 6 s on
   one thread. Ends of states, budgets and fixed end values get a price. The option `stages = 0` of the Rust solver switches it off.
+- **Variables that multiply their neighbours get bounds from their ratios.** A row such as `c x1 x3 <= x1 x2 + x2 x3`, the
+  convexity of an outline, is a sum of two ratios once it is divided by `x1 x3`. The Rust solver tightens the bounds of such ratios
+  together with those of the variables. `camshape200`, `400` and `800` of MINLPLib, 8 to 20 % open until now, are proved at the root
+  in under 1 s. The option `ratios = 0` of the Rust solver switches it off.
 
 - **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
   its big-M row was refused, and is now searched case by case.

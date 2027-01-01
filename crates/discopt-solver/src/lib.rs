@@ -76,6 +76,7 @@ mod pricing;
 mod products;
 mod program;
 mod ranging;
+mod ratios;
 mod relaxation;
 mod rewrite;
 mod routes;
@@ -1526,6 +1527,11 @@ fn search_as_is(
             return spatial(model, &rest, &mut local);
         }
         let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+        if let Some(narrow) = ratios::narrowed(model, opts, deadline) {
+            let mut rest = remaining(opts, started);
+            rest.extra.ratios = false;
+            return search_as_is(&narrow, &rest, true);
+        }
         let sense = model.objective_sense;
         if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {

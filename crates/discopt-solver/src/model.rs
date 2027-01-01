@@ -1806,6 +1806,7 @@ impl Model {
     /// | `one_sided` | 1 | 0 tries no bound from the convex sides of the rows alone, at the multipliers of the best point, on a model whose equations have one each |
     /// | `timestep` | 1 | 0 does not divide out a variable that only sets the scale of others, such as the step in a model of the least time |
     /// | `stages` | 1 | 0 tries no dynamic programming on a model of stages whose states are linear for a given control, such as a reactor with a choice of catalyst along its length |
+    /// | `ratios` | 1 | 0 gets no ends of variables from the ratios of neighbours that stand in products with each other, as in the outline of a cam |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

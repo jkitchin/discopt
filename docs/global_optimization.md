@@ -393,6 +393,13 @@ of intervals of the control, and refines both until the gap is closed
 number of ways to choose the controls. Ends of states and rows over several stages take part with a price, which can leave a
 gap to the search. The option `stages` of the Rust solver switches the step off.
 
+Bound tightening says little about a row in which every term is a product, such as
+`c*x[1]*x[3] <= x[1]*x[2] + x[2]*x[3]`, which keeps an outline convex. Divided by `x[1]*x[3]` it reads
+`c <= x[2]/x[3] + x[2]/x[1]`. If all but one factor of each product are also in another one, and the variables are
+positive, each ratio gets bounds of its own, and these are tightened together with those of the variables and the
+linear rows, before the search begins (`185 variables have narrower ends by their ratios with others`). The
+option `ratios` of the Rust solver switches the step off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

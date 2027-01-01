@@ -721,6 +721,10 @@ pub struct Extra {
     /// few numbers between two stages, gets its bound by dynamic programming
     /// (`docs/dev/performance-plan.md`, section 318). Read by the solver crate.
     pub stages: bool,
+    /// Positive variables that stand in products with each other get ends for their ratios too, and from
+    /// these narrower ends of their own (`docs/dev/performance-plan.md`, section 319). Read by the
+    /// solver crate.
+    pub ratios: bool,
 }
 
 impl Default for Extra {
@@ -742,13 +746,14 @@ impl Default for Extra {
             one_sided: true,
             timestep: true,
             stages: true,
+            ratios: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 16] = [
+    pub const NAMES: [&'static str; 17] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -765,6 +770,7 @@ impl Extra {
         "one_sided",
         "timestep",
         "stages",
+        "ratios",
     ];
 
     /// The switch of the method called `name`.
@@ -786,6 +792,7 @@ impl Extra {
             "one_sided" => Some(&mut self.one_sided),
             "timestep" => Some(&mut self.timestep),
             "stages" => Some(&mut self.stages),
+            "ratios" => Some(&mut self.ratios),
             _ => None,
         }
     }
