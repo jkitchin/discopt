@@ -392,8 +392,11 @@ impl Search<'_> {
             };
             (part, others) = self.left(part, &known);
         }
-        let lowered = Lowered::new(part, others, run.deadline);
-        lowered.map(Some).map_err(Refusal::NoFiniteBound)
+        match Lowered::new(part, others, run.deadline) {
+            Ok(lowered) => Ok(Some(lowered)),
+            Err(_) if self.refuted(choice, run) => Ok(None),
+            Err(what) => Err(Refusal::NoFiniteBound(what)),
+        }
     }
 
     fn answer(&self, lowered: &Lowered, s: Solution, run: &Run) -> Answer {
@@ -408,12 +411,18 @@ impl Search<'_> {
 
     /// The model with the rows of `choice`, solved.
     pub(crate) fn ask(&self, choice: &Choice, run: &mut Run) -> Result<Answer, Refusal> {
-        let Some(lowered) = self.lowered(choice, run)? else {
-            return Ok(Answer {
-                status: SolveStatus::Infeasible,
-                bound: f64::INFINITY,
-                point: None,
-            });
+        let without = |status, bound| Answer {
+            status,
+            bound,
+            point: None,
+        };
+        let lowered = match (self.lowered(choice, run), run.over()) {
+            (Ok(Some(lowered)), _) => lowered,
+            (Ok(None), _) => return Ok(without(SolveStatus::Infeasible, f64::INFINITY)),
+            (Err(Refusal::NoFiniteBound(_)), Some(why)) => {
+                return Ok(without(why, f64::NEG_INFINITY))
+            }
+            (Err(why), _) => return Err(why),
         };
         let s = run.solve(lowered.model()).map_err(Refusal::Model)?;
         Ok(self.answer(&lowered, s, run))
