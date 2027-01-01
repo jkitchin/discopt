@@ -3,11 +3,13 @@
 //! Implements interval arithmetic and forward/backward propagation
 //! through the expression DAG to tighten variable bounds.
 
+use crate::bnb::elementary::Elementary;
 use crate::clock::Instant;
 use crate::expr::{
     xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
     ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
 };
+use crate::normal;
 use crate::presolve::directed::{
     abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_down_exact0, lib_up,
     lib_up_exact0, mul_down, mul_up, next_down, next_up, powi_down, powi_up, root_down, root_up,
@@ -1407,6 +1409,18 @@ fn eval_node_interval(
                     let sp = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
                     Interval::new(lib_down(sp(a0.lo)).max(0.0), lib_up(sp(a0.hi)))
                 }
+                MathFunc::NormCdf => {
+                    let (lo, hi) = Elementary::NormCdf.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
+                MathFunc::LogNormCdf => {
+                    let (lo, hi) = Elementary::LogNormCdf.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
+                MathFunc::SignedPower(f) => {
+                    let (lo, hi) = f.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
                 MathFunc::Entropy => entropy_interval(&a0),
                 MathFunc::Centropy => match args.get(1) {
                     Some(b) => centropy_interval(&a0, &node_bounds[b.0]),
@@ -2732,6 +2746,39 @@ fn backward_step(
                         erfinv,
                         |x| lib_up(libm::erf(x)),
                         |x| lib_down(libm::erf(x)),
+                    );
+                    next.push((args[0], pre));
+                }
+                MathFunc::NormCdf => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        0.0,
+                        1.0,
+                        normal::norm_cdf_inverse,
+                        |x| lib_up(normal::norm_cdf(x)),
+                        |x| lib_down(normal::norm_cdf(x)),
+                    );
+                    next.push((args[0], pre));
+                }
+                MathFunc::LogNormCdf => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        f64::NEG_INFINITY,
+                        0.0,
+                        normal::log_norm_cdf_inverse,
+                        |x| lib_up(normal::log_norm_cdf(x)),
+                        |x| lib_down(normal::log_norm_cdf(x)),
+                    );
+                    next.push((args[0], pre));
+                }
+                MathFunc::SignedPower(f) => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        f64::NEG_INFINITY,
+                        f64::INFINITY,
+                        |y| f.inverse(y),
+                        |x| f.range(x, x).1,
+                        |x| f.range(x, x).0,
                     );
                     next.push((args[0], pre));
                 }
@@ -6814,6 +6861,7 @@ mod prod_reduction_tests {
 mod tests_1908 {
     use super::*;
     use crate::expr::*;
+    use crate::signed_power::SignedPower;
     use std::f64::consts::FRAC_PI_2;
 
     /// Backward-propagate `func(x) in out` on `x in [lo, hi]`; the new box of x.
@@ -6922,13 +6970,19 @@ mod tests_1908 {
     #[test]
     fn increasing_inverses_never_cut_a_sampled_feasible_point() {
         type F = fn(f64) -> f64;
-        let cases: [(MathFunc, F, f64); 6] = [
+        let signed = |p| MathFunc::SignedPower(SignedPower::new(p).unwrap());
+        let cases: [(MathFunc, F, f64); 11] = [
             (MathFunc::Expm1, f64::exp_m1, 60.0),
             (MathFunc::Tanh, f64::tanh, 40.0),
             (MathFunc::Atan, f64::atan, 1e17),
             (MathFunc::Sigmoid, sigmoid, 60.0),
             (MathFunc::Erf, libm::erf, 8.0),
             (MathFunc::Softplus, softplus, 60.0),
+            (MathFunc::NormCdf, normal::norm_cdf, 37.0),
+            (MathFunc::LogNormCdf, normal::log_norm_cdf, 38.0),
+            (MathFunc::LogNormCdf, normal::log_norm_cdf, 1e6),
+            (signed(2.0), |t| t * t.abs(), 1e6),
+            (signed(0.5), |t| t.signum() * t.abs().sqrt(), 1e6),
         ];
         let mut rng = Lcg(1908);
         let mut checks = 0usize;
@@ -6960,7 +7014,7 @@ mod tests_1908 {
                 checks += 1;
             }
         }
-        assert_eq!(checks, 2400);
+        assert_eq!(checks, 4400);
     }
 
     #[test]

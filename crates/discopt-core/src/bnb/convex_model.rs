@@ -347,6 +347,11 @@ impl<'a> Rules<'a> {
                     None => Unknown,
                 }
             }
+            Func::SignedPower(f) => match f.curvature(lo, hi) {
+                Some(Shape::Convex) => Convex.when(k.vex()),
+                Some(Shape::Concave) => Concave.when(k.cave()),
+                None => Unknown,
+            },
             Func::Tanh | Func::Erf | Func::Sin | Func::Cos | Func::Custom(_) => Unknown,
         }
     }
@@ -1185,7 +1190,7 @@ impl ConvexModel {
                     Text::product(&all(over), &all(under))
                 }
                 Node::Call(f, t) => match f {
-                    Func::Elementary(e) => univariate(Univariate::Elementary(*e), &of(t)),
+                    Func::Elementary(_) | Func::SignedPower(_) => univariate(f.atom(), &of(t)),
                     Func::Custom(_) => Text::call("custom", &[of(t)]),
                     f => Text::call(&format!("{f:?}").to_lowercase(), &[of(t)]),
                 },
@@ -2269,6 +2274,7 @@ fn call_slope(f: Func, b: Iv, v: Iv) -> Option<Iv> {
         Func::Abs => one,
         Func::Entropy => iv_add(iv_log(b), one),
         Func::Elementary(e) => return e.slope(b.0, b.1),
+        Func::SignedPower(f) => power_slope(iv_call(Func::Abs, b), f.exponent()),
         Func::Custom(_) => return None, // never proven convex
     })
 }

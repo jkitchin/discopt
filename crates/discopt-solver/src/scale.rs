@@ -267,6 +267,7 @@ fn call(f: &MathFunc, args: &[&Grade]) -> Option<Grade> {
         (MathFunc::Centropy, [a, b]) => a.times(&a.over(b)?.log(one)?)?,
         (MathFunc::Sqrt, [a]) => a.to_the(0.5)?,
         (MathFunc::Abs, [a]) => a.to_the(1.0)?,
+        (MathFunc::SignedPower(f), [a]) => a.to_the(f.exponent())?,
         (MathFunc::Sign, [a]) if a.steady() => Grade::plain(0.0),
         (
             MathFunc::Min

@@ -195,6 +195,8 @@ pub fn separate_uni(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bnb::elementary::Elementary::{LogNormCdf, NormCdf};
+    use crate::signed_power::SignedPower;
 
     fn atom(atom: Univariate, coeff: f64, cst: f64) -> UniAtom {
         UniAtom {
@@ -210,6 +212,7 @@ mod tests {
     /// the box, and is violated at the LP point it was separated from.
     #[test]
     fn tangent_cuts_are_valid_on_box_and_cut_the_point() {
+        let signed = |p| Univariate::SignedPower(SignedPower::new(p).unwrap());
         let cases: Vec<(Univariate, f64, f64, f64, f64)> = vec![
             (Univariate::Exp, 1.0, 0.0, -2.0, 3.0),
             (Univariate::Expm1, 1.0, 0.0, -2.0, 3.0),
@@ -225,6 +228,10 @@ mod tests {
             (Univariate::Erf, 1.0, 0.0, 0.0, 3.0),
             (Univariate::XLogX, 1.0, 0.0, 0.0, 3.0),
             (Univariate::ScaledExp(-2.0), 1.0, 0.0, -1.0, 2.0),
+            (Univariate::Elementary(NormCdf), 1.0, 0.0, -6.0, 0.0),
+            (Univariate::Elementary(LogNormCdf), 1.0, 0.0, -50.0, 5.0),
+            (signed(1.852), 1.0, 0.0, -3.0, 0.0),
+            (signed(0.4), 1.0, 0.0, 0.0, 3.0),
         ];
         let mut n_cuts = 0usize;
         let mut n_checks = 0usize;

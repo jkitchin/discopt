@@ -19,9 +19,11 @@ use discopt_core::expr::{
     ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, Registration};
+use discopt_core::signed_power::SignedPower;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::f64::consts::{LN_10, LN_2};
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -338,6 +340,24 @@ impl Expr {
         self.tokens.extend(right.tokens);
         self.then(Token::Bin(op))
     }
+
+    /// `func` of this. The logarithm of a [`Expr::norm_cdf`] is a function of its own.
+    fn call(mut self, func: MathFunc) -> Expr {
+        let of_base = match func {
+            MathFunc::Log => 1.0,
+            MathFunc::Log2 => LN_2,
+            MathFunc::Log10 => LN_10,
+            _ => return self.then(Token::Call(func)),
+        };
+        match self.tokens.last_mut() {
+            Some(Token::Call(last @ MathFunc::NormCdf)) => *last = MathFunc::LogNormCdf,
+            _ => return self.then(Token::Call(func)),
+        }
+        match func {
+            MathFunc::Log => self,
+            _ => self / of_base,
+        }
+    }
 }
 
 macro_rules! operators {
@@ -427,8 +447,24 @@ macro_rules! functions {
                 self.tokens.extend(other.into().tokens);
                 self.then(Token::Pick(MathFunc::Centropy))
             }
+            /// `sign(self) |self|^p` for a constant `p > 0`: a power that keeps the sign, as
+            /// in the loss of pressure along a pipe, `signed_pow(1.852)` of the flow. For an odd
+            /// whole `p` it is [`Expr::pow`]. Any other `p` than a positive number is refused
+            /// where the expression is used.
+            pub fn signed_pow(self, p: f64) -> Expr {
+                match SignedPower::new(p) {
+                    Some(f) if p % 2.0 != 1.0 => self.then(Token::Call(MathFunc::SignedPower(f))),
+                    Some(_) => self.pow(p),
+                    None if p == 1.0 => self,
+                    None => self.pow(f64::NAN),
+                }
+            }
+            /// The cube root, which is negative where `self` is.
+            pub fn cbrt(self) -> Expr {
+                self.signed_pow(1.0 / 3.0)
+            }
             $($(#[$doc])* pub fn $name(self) -> Expr {
-                self.then(Token::Call($func))
+                self.call($func)
             })*
         }
         impl Var {
@@ -439,6 +475,14 @@ macro_rules! functions {
             /// `self ^ p` for any `p`, where `self` cannot be negative.
             pub fn powf(self, p: impl Into<Expr>) -> Expr {
                 Expr::from(self).powf(p)
+            }
+            /// `sign(self) |self|^p` for a constant `p > 0`, see [`Expr::signed_pow`].
+            pub fn signed_pow(self, p: f64) -> Expr {
+                Expr::from(self).signed_pow(p)
+            }
+            /// The cube root, which is negative where `self` is.
+            pub fn cbrt(self) -> Expr {
+                Expr::from(self).cbrt()
             }
             /// The larger of the two.
             pub fn max(self, other: impl Into<Expr>) -> Expr {
@@ -506,6 +550,13 @@ functions! {
     sigmoid MathFunc::Sigmoid;
     /// `ln(1 + e ^ self)`
     softplus MathFunc::Softplus;
+    /// The distribution function of the standard normal distribution, `(1 + erf(self / sqrt(2)))
+    /// / 2`, with all its digits also where it is small. The distribution function of a normal
+    /// distribution with a mean and a deviation is that of `(self - mean) / deviation`.
+    norm_cdf MathFunc::NormCdf;
+    /// The natural logarithm of [`Expr::norm_cdf`]. It is concave, and it has a value also where
+    /// `norm_cdf` is too small for a number. The logarithms of a `norm_cdf` are made from it.
+    log_norm_cdf MathFunc::LogNormCdf;
     /// -1, 0 or 1 by the sign.
     sign MathFunc::Sign;
     /// The absolute value.
@@ -542,6 +593,7 @@ fn fold(func: MathFunc, v: f64) -> f64 {
         MathFunc::Custom(op) => op.get().value(v),
         MathFunc::Abs => v.abs(),
         MathFunc::Expm1 => v.exp_m1(),
+        MathFunc::SignedPower(f) => f.value(v),
         _ => Elementary::of(func).map_or(f64::NAN, |e| e.f(v)),
     }
 }
