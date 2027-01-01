@@ -1670,6 +1670,7 @@ impl Model {
     /// | `shrink` | 1 | 0 searches a nonlinear model as it is, without fixed and implied columns and rows taken out first |
     /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
     /// | `relaxation_milp` | 1 | 0 leaves out the MILP of the relaxation, which a search with integers and an objective solves beside its tree for a bound and points |
+    /// | `faces` | 1 | 0 searches the box of a nonconvex model with at most 8 continuous variables also where all of it grows with a power of a factor on them, and so the faces of the box would do |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

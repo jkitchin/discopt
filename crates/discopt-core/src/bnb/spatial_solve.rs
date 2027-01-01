@@ -692,6 +692,10 @@ pub struct Extra {
     /// The relaxation with its integers as a MILP, during the search, for its bound and for
     /// points near its own ([`crate::bnb::relaxation_milp`], #2894, #2953).
     pub relaxation_milp: bool,
+    /// A nonconvex model whose objective and rows grow with a power of a factor on its
+    /// variables is solved on the faces of its box (`docs/dev/performance-plan.md`, section
+    /// 311). Read by the solver crate.
+    pub faces: bool,
 }
 
 impl Default for Extra {
@@ -708,13 +712,14 @@ impl Default for Extra {
             shrink: true,
             lp_dive: true,
             relaxation_milp: true,
+            faces: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 11] = [
+    pub const NAMES: [&'static str; 12] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -726,6 +731,7 @@ impl Extra {
         "shrink",
         "lp_dive",
         "relaxation_milp",
+        "faces",
     ];
 
     /// The switch of the method called `name`.
@@ -742,6 +748,7 @@ impl Extra {
             "shrink" => Some(&mut self.shrink),
             "lp_dive" => Some(&mut self.lp_dive),
             "relaxation_milp" => Some(&mut self.relaxation_milp),
+            "faces" => Some(&mut self.faces),
             _ => None,
         }
     }
@@ -845,7 +852,8 @@ pub enum SolveMethod {
     Convex,
     /// A [`LocalSolver`] alone ([`first_point`]).
     Local,
-    /// Elimination, for a polynomial over 0/1 variables (the `discopt-solver` crate).
+    /// Elimination or fixing signs, for a polynomial over 0/1 variables without constraints
+    /// (the `discopt-solver` crate).
     Boolean,
     /// DIRECT, which evaluates points only (the `discopt-solver` crate).
     Direct,
