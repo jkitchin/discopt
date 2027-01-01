@@ -20,6 +20,13 @@ The release procedure that produces these entries is documented in
   optimal for every cost, bound and side. `Model::solve_objectives` takes several objectives by priority and weight. The page
   of `discopt-solver` lists the HiGHS call that each one stands for.
 
+- **The Rust solver reads the logic of a `.nl` file (#2610).** Logical constraints (`and`, `or`, `not`, `==>`, `<==>`, `count`,
+  `atleast` and its relatives, `numberof`, `alldiff`), which is also how indicator constraints are written there, `if`, and the
+  remainder are read in text and binary files, by the command `discopt-solver` and by `solve_nl` and `ModelFile`. A strict
+  inequality holds strictly in the answer; where the best value is only approached, the status is `unresolved`. A function that a
+  file imports can be given by a Rust program (`ModelFile::read_with`), with one argument. Without it the file is refused by the
+  name of the function, as before. `discopt.modeling.from_nl` in Python still refuses files with conditions.
+
 ### Changed
 
 - **Polynomials over 0/1 variables are solved exactly at larger sizes.** Where no constraint holds the variables, the Rust solver
@@ -51,8 +58,17 @@ The release procedure that produces these entries is documented in
   `transswitch0030r` and `0030p`, which need more threads or time, eleven of them are models that no solver listed there has
   closed. The option `semidefinite = 0` of the Rust solver switches it off.
 
+- **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
+  its big-M row was refused, and is now searched case by case.
+
+- **Fewer local searches in a nonconvex search (#2610).** In the Rust solver a local solve that ends at the value of the best point
+  again now halves the free work of the next one, down to 1/32, and its iteration limit no longer doubles once there is a point.
+
 ### Fixed
 
+- **A search that goes on after its point is moved keeps its tree (#2610).** When the point of a nonconvex model is moved onto its
+  rows and the proof no longer closes, the Rust solver searched the model a second time from the start. It goes on from the tree
+  it has.
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.

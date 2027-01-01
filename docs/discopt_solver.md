@@ -83,9 +83,14 @@ solution that was found, if there is one.
 
 | Ending | Format | What it cannot say here |
 |---|---|---|
-| `.nl` | AMPL's, as text or binary, with complementarity constraints and SOS sets | functions without a valid relaxation, such as `floor`, `round` and `if`, are refused; there are no names, so the variables are `x0`, `x1`, ... |
+| `.nl` | AMPL's, as text or binary, with complementarity constraints, SOS sets, logical constraints (`and`, `or`, `not`, `==>`, counts, `alldiff`), `if` and the remainder | functions without a valid relaxation, such as `floor` and `round`, and imported functions are refused; there are no names, so the variables are `x0`, `x1`, ... |
 | `.lp` | CPLEX's LP format | the objective can be quadratic, the constraints not |
 | `.mps` | free MPS format | linear only |
+
+A condition of a `.nl` file may be a strict inequality between numbers that are not whole. Every
+point of an answer then keeps it, and where the best value is only approached and never reached, as
+in `min x` with `x > 1`, the status is `unresolved` with the best point found and a valid bound.
+`discopt.modeling.from_nl` in Python reads files without conditions only.
 
 An `.lp` file is easy to write by hand. This one has a product in its objective, so it is not convex:
 

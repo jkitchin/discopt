@@ -236,7 +236,7 @@ impl Reader<'_> {
         let variables = &self.model.variables;
         let whole = |j: usize| variables[j].var_type != VarType::Continuous;
         if rest.is_empty() {
-            if let [] = linear[..] {
+            if linear.is_empty() {
                 return match op.holds(0.0, side) {
                     true => Tree::True,
                     false => Tree::False,

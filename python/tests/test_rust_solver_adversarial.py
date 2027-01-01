@@ -475,11 +475,16 @@ def test_nl_reads_comments_and_the_first_objective(tmp_path, solver):
         assert r.objective == pytest.approx(3.0)
 
 
+_LOGICAL = ("J0 1\n0 1\n", "J0 1\n0 1\nL0\no20\no28\nv0\nn5\no23\nv0\nn2\n")
+
+
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
         # x >= 5 or x <= 2: read past, and 3 was certified for a truth of 5.
-        ([("J0 1\n0 1\n", "J0 1\n0 1\nL0\no20\no28\nv0\nn5\no23\nv0\nn2\n")], "logical"),
+        ([_LOGICAL, ("1 1 1 0 0\n", "1 1 1 0 0 1\n")], "logical"),
+        # The same without a count of logical constraints in the header.
+        ([_LOGICAL], "`L` segment: index 0 out of range"),
         ([("1 1 1 0 0\n", "1 1 1 0 0 1\n")], "logical"),
         ([("J0 1\n0 1\n", "")], "cut short"),
         ([("2 3\n", "2\n")], "malformed"),
