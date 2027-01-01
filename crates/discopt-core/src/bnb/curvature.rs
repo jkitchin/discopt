@@ -25,6 +25,7 @@ use crate::bnb::spatial_build::{
     int_exp, iv_add, iv_call, iv_mul, iv_power, widen_exact0, Func, Iv, Node, NodeId,
 };
 use crate::clock::Instant;
+use crate::expr::{BinOp, ExprArena, ExprId, ExprNode, UnOp};
 use crate::presolve::directed::{add_up, mul_up, sub_up};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -212,6 +213,115 @@ fn called(f: Func, b: Iv) -> Option<(Iv, Iv, Iv)> {
         }
         Func::Abs | Func::SignedPower(_) | Func::Custom(_) => return None,
     })
+}
+
+/// A function of one variable over an interval: what holds its value, its slope and its second
+/// derivative at each point there, with room for rounding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Along {
+    /// The values.
+    pub v: (f64, f64),
+    /// The slopes.
+    pub d: (f64, f64),
+    /// The second derivatives.
+    pub dd: (f64, f64),
+}
+
+impl Along {
+    /// The number `v`.
+    pub fn number(v: f64) -> Along {
+        Along {
+            v: (v, v),
+            d: ZERO,
+            dd: ZERO,
+        }
+    }
+
+    /// The variable itself, from `lo` to `hi`.
+    pub fn variable(lo: f64, hi: f64) -> Along {
+        Along {
+            v: (lo, hi),
+            d: (1.0, 1.0),
+            dd: ZERO,
+        }
+    }
+
+    /// The sum.
+    pub fn plus(&self, o: &Along) -> Along {
+        Along {
+            v: iv_add(self.v, o.v),
+            d: iv_add(self.d, o.d),
+            dd: iv_add(self.dd, o.dd),
+        }
+    }
+
+    /// The product.
+    pub fn times(&self, o: &Along) -> Along {
+        let ends = iv_add(iv_mul(self.v, o.dd), iv_mul(o.v, self.dd));
+        Along {
+            v: iv_mul(self.v, o.v),
+            d: iv_add(iv_mul(self.v, o.d), iv_mul(o.v, self.d)),
+            dd: iv_add(ends, iv_mul((2.0, 2.0), iv_mul(self.d, o.d))),
+        }
+    }
+
+    /// The power `p`; `None` where it is not smooth.
+    pub fn power(&self, p: f64) -> Option<Along> {
+        Some(self.through(power(self.v, p)?))
+    }
+
+    fn through(&self, (v, d, dd): (Iv, Iv, Iv)) -> Along {
+        let own = iv_mul(dd, iv_power(self.d, 2.0));
+        Along {
+            v,
+            d: iv_mul(d, self.d),
+            dd: iv_add(iv_mul(d, self.dd), own),
+        }
+    }
+
+    /// The expression `id` of variable `j`, which is `x`. `None` if it reads another one, is not
+    /// smooth there or not finite.
+    pub fn expression(arena: &ExprArena, id: ExprId, j: usize, x: &Along) -> Option<Along> {
+        let of = |id: ExprId| Along::expression(arena, id, j, x);
+        let found = match arena.get(id) {
+            ExprNode::Constant(v) => Along::number(*v),
+            ExprNode::Parameter { value, .. } if value.len() == 1 => Along::number(value[0]),
+            ExprNode::Variable { index, size: 1, .. } if *index == j => *x,
+            ExprNode::UnaryOp { op, operand } => match op {
+                UnOp::Neg => Along::number(-1.0).times(&of(*operand)?),
+                UnOp::Abs => {
+                    let a = of(*operand)?;
+                    a.through(called(Func::Abs, a.v)?)
+                }
+            },
+            ExprNode::SumOver { terms } => {
+                (terms.iter()).try_fold(Along::number(0.0), |all, &t| Some(all.plus(&of(t)?)))?
+            }
+            ExprNode::BinaryOp { op, left, right } => {
+                let a = of(*left)?;
+                match op {
+                    BinOp::Add => a.plus(&of(*right)?),
+                    BinOp::Sub => a.plus(&Along::number(-1.0).times(&of(*right)?)),
+                    BinOp::Mul => a.times(&of(*right)?),
+                    BinOp::Div => a.times(&of(*right)?.power(-1.0)?),
+                    BinOp::Pow => match arena.get(*right) {
+                        ExprNode::Constant(p) => a.power(*p)?,
+                        _ => return None,
+                    },
+                }
+            }
+            ExprNode::FunctionCall { func, args } => match args[..] {
+                [arg] => {
+                    let a = of(arg)?;
+                    a.through(called(Func::of(*func)?, a.v)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let ends = [found.v, found.d, found.dd];
+        (ends.iter().all(|v| v.0.is_finite() && v.1.is_finite())).then_some(found)
+    }
 }
 
 /// `sum c node` over the variables `vars`.
@@ -494,5 +604,69 @@ mod tests {
         );
         assert!(power((0.0, 1.0), 1.5).is_none() && power((-1.0, 1.0), -2.0).is_none());
         assert!(called(Func::Sqrt, (-1.0, 1.0)).is_none());
+    }
+
+    /// [`Along`] on composed expressions: the value at points, and the difference quotients.
+    #[test]
+    fn a_function_along_a_line_holds_its_derivatives() {
+        use crate::expr::MathFunc;
+        let mut a = ExprArena::new();
+        let x = a.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let mut number = |v: f64| a.add(ExprNode::Constant(v));
+        let [two, half, far] = [2.0, 0.5, 7.0].map(&mut number);
+        let binary =
+            |a: &mut ExprArena, op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        let square = binary(&mut a, BinOp::Pow, x, two);
+        let shifted = binary(&mut a, BinOp::Sub, far, square);
+        let ratio = binary(&mut a, BinOp::Div, x, shifted);
+        let root = binary(&mut a, BinOp::Pow, shifted, half);
+        let wave = a.add(ExprNode::FunctionCall {
+            func: MathFunc::Sin,
+            args: vec![square],
+        });
+        let minus = a.add(ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand: wave,
+        });
+        let product = binary(&mut a, BinOp::Mul, minus, root);
+        let all = a.add(ExprNode::SumOver {
+            terms: vec![ratio, product, half],
+        });
+        let other = a.add(ExprNode::Variable {
+            name: "y".into(),
+            index: 1,
+            size: 1,
+            shape: vec![],
+        });
+        let mixed = binary(&mut a, BinOp::Add, all, other);
+        let mut checks = 0;
+        for (lo, hi) in [(0.1, 0.4), (-1.0, 1.0), (1.9, 2.0), (2.1, 2.2), (0.3, 0.3)] {
+            let along = |id| Along::expression(&a, id, 0, &Along::variable(lo, hi));
+            assert!(along(mixed).is_none());
+            for id in [ratio, root, product, all] {
+                let f = along(id).unwrap();
+                for k in 0..=10 {
+                    let (t, h) = (lo + (hi - lo) * f64::from(k) / 10.0, 1e-4);
+                    let [l, m, u] = [t - h, t, t + h].map(|t| a.evaluate(id, &[t, 0.0]));
+                    assert!(f.v.0 <= m && m <= f.v.1, "{m} {:?}", f.v);
+                    let (d, dd) = ((u - l) / (2.0 * h), (u - 2.0 * m + l) / (h * h));
+                    assert!(f.d.0 - 1e-4 <= d && d <= f.d.1 + 1e-4, "{d} {:?}", f.d);
+                    assert!(
+                        f.dd.0 - 1e-3 <= dd && dd <= f.dd.1 + 1e-3,
+                        "{dd} {:?}",
+                        f.dd
+                    );
+                    checks += 3;
+                }
+            }
+            // The root of 7 - x^2 has an end.
+            assert!(Along::expression(&a, root, 0, &Along::variable(2.0, 3.0)).is_none());
+        }
+        assert_eq!(checks, 5 * 4 * 11 * 3);
     }
 }

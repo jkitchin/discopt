@@ -376,6 +376,30 @@ fraction of the allowed gap. Production functions count as concave with their ex
 printed, with 15 digits, and the bound has room for what those add up to above 1. The option
 `one_sided` of the Rust solver switches the step off.
 
+In a model of the least time the length `h` of a step is a variable, and it multiplies every rate:
+`v[k+1] == v[k] + h*a*cos(u[k])`. If each row keeps its form when the other variables are measured in powers of
+`h`, as speeds in `h` and positions in `h**2`, then `h` can be divided out, and only the ends of the path still
+read it. Where every term reads one variable after that, the rows are priced at the multipliers of the best point
+and each variable goes to its least value by itself. This often is the whole proof
+(`without h as a factor, at the multipliers of the best point: bound ..`), for 400 steps too. That `h` cannot
+be close to 0 is shown first. The option `timestep` of the Rust solver switches the step off.
+
+In a chain of stages with one control each, such as a reactor with a choice of catalyst along its length, a harvest
+or a switched linear system, everything is linear in the states once the controls are given. Then the least cost to come
+is a concave function of what one stage hands to the next, and if that is two numbers (or one, with constants beside the
+states) it is a function of one direction. The solver bounds it from the last stage to the first on a grid of directions and
+of intervals of the control, and refines both until the gap is closed
+(`101 stages, 500 directions, 256 intervals: bound ..`). The time grows with the number of stages, not with the
+number of ways to choose the controls. Ends of states and rows over several stages take part with a price, which can leave a
+gap to the search. The option `stages` of the Rust solver switches the step off.
+
+Bound tightening says little about a row in which every term is a product, such as
+`c*x[1]*x[3] <= x[1]*x[2] + x[2]*x[3]`, which keeps an outline convex. Divided by `x[1]*x[3]` it reads
+`c <= x[2]/x[3] + x[2]/x[1]`. If all but one factor of each product are also in another one, and the variables are
+positive, each ratio gets bounds of its own, and these are tightened together with those of the variables and the
+linear rows, before the search begins (`185 variables have narrower ends by their ratios with others`). The
+option `ratios` of the Rust solver switches the step off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

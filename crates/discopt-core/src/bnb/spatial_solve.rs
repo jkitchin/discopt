@@ -711,6 +711,18 @@ pub struct Extra {
     /// presses on, is tried with a bound from the multipliers of its best point
     /// (`docs/dev/performance-plan.md`, section 315). Read by the solver crate.
     pub one_sided: bool,
+    /// A continuous model in which one variable only sets the scale of others, such as a time step,
+    /// is tried without it, with a bound from the multipliers of its best point
+    /// (`docs/dev/performance/3042-time-step.md`). Read by the solver crate.
+    pub timestep: bool,
+    /// A model that is a chain of stages with linear states for given controls, one control each and
+    /// few numbers between two stages, gets its bound by dynamic programming
+    /// (`docs/dev/performance/3042-stages.md`). Read by the solver crate.
+    pub stages: bool,
+    /// Positive variables that stand in products with each other get ends for their ratios too, and from
+    /// these narrower ends of their own (`docs/dev/performance/3042-ratios.md`). Read by the
+    /// solver crate.
+    pub ratios: bool,
 }
 
 impl Default for Extra {
@@ -730,13 +742,16 @@ impl Default for Extra {
             faces: true,
             semidefinite: true,
             one_sided: true,
+            timestep: true,
+            stages: true,
+            ratios: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 14] = [
+    pub const NAMES: [&'static str; 17] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -751,6 +766,9 @@ impl Extra {
         "faces",
         "semidefinite",
         "one_sided",
+        "timestep",
+        "stages",
+        "ratios",
     ];
 
     /// The switch of the method called `name`.
@@ -770,6 +788,9 @@ impl Extra {
             "faces" => Some(&mut self.faces),
             "semidefinite" => Some(&mut self.semidefinite),
             "one_sided" => Some(&mut self.one_sided),
+            "timestep" => Some(&mut self.timestep),
+            "stages" => Some(&mut self.stages),
+            "ratios" => Some(&mut self.ratios),
             _ => None,
         }
     }

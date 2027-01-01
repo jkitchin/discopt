@@ -76,6 +76,7 @@ mod pricing;
 mod products;
 mod program;
 mod ranging;
+mod ratios;
 mod relaxation;
 mod rewrite;
 mod routes;
@@ -84,6 +85,7 @@ mod separate;
 mod shares;
 mod shrink;
 mod spins;
+mod stages;
 mod structure;
 mod surrogate;
 mod switched;
@@ -93,6 +95,7 @@ mod tables;
 mod tasks;
 mod thin;
 mod through;
+mod timestep;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -1524,6 +1527,11 @@ fn search_as_is(
             return spatial(model, &rest, &mut local);
         }
         let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+        if let Some(narrow) = ratios::narrowed(model, opts, deadline) {
+            let mut rest = remaining(opts, started);
+            rest.extra.ratios = false;
+            return search_as_is(&narrow, &rest, true);
+        }
         let sense = model.objective_sense;
         if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {
@@ -1565,22 +1573,17 @@ fn search_as_is(
                 }));
             }
         }
-        // By semidefinite relaxations. Without a scale, by the faces of its box or of those of
-        // its blocks.
-        let rest = remaining(opts, started);
-        let look = |m: &ModelRepr, o: &SolveOptions, l: &mut PounceLocal| spatial(m, o, l).ok();
-        let first = switched::solve(model, &rest, &mut local)
-            .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
-            .or_else(|| linked::solve(model, &rest, &mut local, look))
-            .or_else(|| one_sided::solve(model, &remaining(opts, started), &mut local));
-        let Some(first) = first else {
-            return by_the_tree(model, &remaining(opts, started), &mut local);
+        // As stages with few states. What that leaves open is as open to the other methods.
+        let Some(first) = stages::solve(model, &remaining(opts, started), &mut local) else {
+            return by_structure(model, &remaining(opts, started), &mut local);
         };
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
         return Ok(then_search(first, opts, started, sense, |rest| {
-            by_the_tree(model, rest, &mut local)
+            let mut rest = rest.clone();
+            rest.extra.stages = false;
+            by_structure(model, &rest, &mut local)
         }));
     };
     if convex.status != SolveStatus::Unresolved {
@@ -1735,6 +1738,32 @@ fn then_search(
         }
     }
     both
+}
+
+/// `model` by semidefinite relaxations; without a scale, by the faces of its box or of those of its
+/// blocks; by prices on the rows that link its parts; and by the search.
+fn by_structure(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    local: &mut PounceLocal,
+) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let sense = model.objective_sense;
+    let look = |m: &ModelRepr, o: &SolveOptions, l: &mut PounceLocal| spatial(m, o, l).ok();
+    let first = switched::solve(model, opts, local)
+        .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
+        .or_else(|| linked::solve(model, opts, local, look))
+        .or_else(|| timestep::solve(model, &remaining(opts, started), local))
+        .or_else(|| one_sided::solve(model, &remaining(opts, started), local));
+    let Some(first) = first else {
+        return by_the_tree(model, &remaining(opts, started), local);
+    };
+    if first.status != SolveStatus::Unresolved {
+        return Ok(first);
+    }
+    Ok(then_search(first, opts, started, sense, |rest| {
+        by_the_tree(model, rest, local)
+    }))
 }
 
 /// `model` by the spatial search, rewritten where that helps.

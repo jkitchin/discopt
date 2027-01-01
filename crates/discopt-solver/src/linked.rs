@@ -66,7 +66,7 @@ fn coupling(model: &ModelRepr) -> Option<BTreeSet<usize>> {
 
 /// Every row, if each variable is then a block of its own, but for those that are linear everywhere,
 /// and a row that is not linear reads more than one block. With the number of blocks.
-fn alone(model: &ModelRepr) -> Option<(BTreeSet<usize>, usize)> {
+pub(crate) fn alone(model: &ModelRepr) -> Option<(BTreeSet<usize>, usize)> {
     let continuous = |v: &VarInfo| v.var_type == VarType::Continuous;
     if !model.variables.iter().all(continuous) {
         return None;
@@ -94,7 +94,7 @@ fn alone(model: &ModelRepr) -> Option<(BTreeSet<usize>, usize)> {
 
 /// At least what the blocks of [`alone`] can give at the multipliers `u` of the rows, as the model is
 /// minimised: each function of one variable at some points of its range and at `x`.
-fn at_most(model: &ModelRepr, u: &[f64], x: &[f64]) -> Option<f64> {
+pub(crate) fn at_most(model: &ModelRepr, u: &[f64], x: &[f64]) -> Option<f64> {
     let all: BTreeSet<usize> = (0..model.constraints.len()).collect();
     let blocks = split(model, &BTreeSet::new(), &all)?;
     let mut least = vec![f64::INFINITY; blocks.blocks.len()];
