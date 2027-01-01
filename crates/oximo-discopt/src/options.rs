@@ -90,15 +90,23 @@ impl DiscoptOptions {
 
     /// The absolute and the relative gap of a solve with these options.
     pub(crate) fn gaps(&self) -> (f64, f64) {
-        let last = |name: &str| {
-            let found = self.params.iter().rev().find(|(n, _)| n == name);
-            found.and_then(|(_, v)| match v {
-                OptionValue::Number(v) => Some(*v),
-                _ => None,
-            })
-        };
-        let absolute = last("abs_gap").or(self.abs_gap).unwrap_or(1e-6);
-        (absolute, last("rel_gap").or(self.rel_gap).unwrap_or(1e-4))
+        let absolute = self.number("abs_gap").or(self.abs_gap).unwrap_or(1e-6);
+        let relative = self.number("rel_gap").or(self.rel_gap).unwrap_or(1e-4);
+        (absolute, relative)
+    }
+
+    /// Whether a solve goes on from the one before.
+    pub(crate) fn keeps_search(&self) -> bool {
+        self.number("keep_search") != Some(0.0)
+    }
+
+    /// The number that [`param`](Self::param) set last for `name`.
+    fn number(&self, name: &str) -> Option<f64> {
+        let found = self.params.iter().rev().find(|(n, _)| n == name);
+        found.and_then(|(_, v)| match v {
+            OptionValue::Number(v) => Some(*v),
+            _ => None,
+        })
     }
 
     /// Give all of them to `native`, with `left` as the time.
