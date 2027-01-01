@@ -56,6 +56,9 @@ pub(crate) fn solve_again(
         by(model, &opts)?
     };
     let found = joined(found, bound, point.filter(|_| !empty), sign, &opts);
+    if found.warning.is_some() {
+        return Ok(found); // not one to build on
+    }
     memory.keep_answer(KeptAnswer {
         shape,
         empty: found.status == SolveStatus::Infeasible,
@@ -82,6 +85,7 @@ fn nothing(status: SolveStatus) -> Solution {
         infeasible_how: None,
         refuted: None,
         bound_contradicted: false,
+        warning: None,
         solutions: 0,
     }
 }

@@ -866,6 +866,7 @@ pub(crate) fn solve_with(
         root_at: first.root_at,
         infeasible_how: None,
         bound_contradicted: first.bound_contradicted || second.bound_contradicted,
+        warning: first.warning.or(second.warning),
         ..second
     })
 }

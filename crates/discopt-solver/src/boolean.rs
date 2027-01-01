@@ -119,6 +119,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<An
         infeasible_how: None,
         refuted: None,
         bound_contradicted: false,
+        warning: None,
         solutions: 1,
     }))
 }
