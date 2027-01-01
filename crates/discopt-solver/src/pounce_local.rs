@@ -21,6 +21,7 @@ use discopt_core::expr::{
     BinOp, ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo,
     VarType,
 };
+use discopt_core::parallel;
 use pounce_nl::nl_reader::{
     BinOp as PBin, CmpOp, Expr, NlProblem, NlProblemParts, NlTnlp, NlVariation, UnaryOp as PUn,
 };
@@ -588,7 +589,27 @@ fn schedule(nlp: &mut NlTnlp) -> Vec<(&'static str, &'static str)> {
     if free && held_blocks(nlp) > HELD_BLOCKS_MAX {
         out.push(("feral_min_par_flops", "1e19"));
     }
+    if factors_alone(nlp) {
+        out.push(ONE_FACTOR_THREAD);
+    }
     out
+}
+
+/// The option for a pool of one thread. POUNCE has none for no pool at all: only a factory of
+/// the backend can ask for that.
+const ONE_FACTOR_THREAD: (&str, &str) = ("feral_num_threads", "1");
+
+/// Whether the factorizations of `nlp` are to run on this thread
+/// ([`parallel::factors_alone`]). A variable of the environment stands.
+fn factors_alone(nlp: &mut NlTnlp) -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some();
+    if set("POUNCE_FERAL_NUM_THREADS") || set("FERAL_PARALLEL") {
+        return false;
+    }
+    // The variables, then a slack and a multiplier for each constraint.
+    let order = |n: i32, m: i32| n as usize + 2 * m as usize;
+    let order = (nlp.get_nlp_info()).map_or(usize::MAX, |info| order(info.n, info.m));
+    parallel::factors_alone(order)
 }
 
 /// Bytes of the blocks that the columns in a tenth of the rows or more leave, or 0 where they
@@ -1234,6 +1255,8 @@ impl PounceLocal {
             .expect("a case has one entry per variable and row");
         // Asked at every iteration, on this thread. While it says no the solve is the same.
         nlp.set_stop_check(clock::raised);
+        // A large model's derivatives are otherwise taken by rayon's global pool, to the same bits.
+        nlp.set_serial_eval(parallel::is_one_thread());
         if let Some(from) = &self.warm {
             let p = nlp.problem_mut();
             p.lambda0.clone_from(&from.rows);
@@ -1265,7 +1288,8 @@ impl PounceLocal {
             let set = options.set_numeric_value("mu_init", NEAR_MU, true, true);
             set.map_err(|e| e.message)?;
         }
-        for (name, value) in schedule(&mut nlp) {
+        let ours = schedule(&mut nlp);
+        for (name, value) in &ours {
             let set = options.set_from_text(name, value, true);
             set.map_err(|e| e.message)?;
         }
@@ -1285,7 +1309,16 @@ impl PounceLocal {
         app.initialize().map_err(|e| e.message)?;
         // A bare application has no feasibility restoration: it gives up at the first
         // step the line search rejects. POUNCE's own frontends install it like this.
-        let feral = feral_config_from_options(app.options());
+        let mut feral = feral_config_from_options(app.options());
+        if ours.contains(&ONE_FACTOR_THREAD) && feral.num_threads == Some(1) {
+            // Not even a pool of one (#3029). POUNCE's own factory, which a second attempt of
+            // it uses, and which has the counts for the record, starts that one.
+            feral.parallel = Some(false);
+            if !self.keep && self.options.is_empty() {
+                let factory = default_backend_factory(feral.clone(), Ma57Config::default());
+                app.set_linear_backend_factory(factory);
+            }
+        }
         let backend = move || -> InnerBackendFactoryFactory {
             let feral = feral.clone();
             Box::new(move || default_backend_factory(feral.clone(), Ma57Config::default()))

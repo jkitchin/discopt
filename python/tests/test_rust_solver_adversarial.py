@@ -205,11 +205,19 @@ def test_a_node_limit_out_of_range_is_named(solver, build, value):
 
 
 @rust_solver
-@pytest.mark.parametrize("value", [-1, 1.5, None])
+@pytest.mark.parametrize("value", [-1, 1.5, "2"])
 def test_a_thread_count_out_of_range_is_named(value):
     m, _ = _linear()
     with pytest.raises(ValueError, match="threads must be a whole number"):
         m.solve(solver="rust", threads=value)
+
+
+@rust_solver
+def test_no_thread_count_is_the_default():
+    """``None`` was refused until it became the default (#3029)."""
+    m, optimum = _linear()
+    r = m.solve(solver="rust", threads=None)
+    assert r.status == "optimal" and r.objective == pytest.approx(optimum)
 
 
 @both_routes

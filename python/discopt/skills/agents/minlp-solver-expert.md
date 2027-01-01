@@ -33,9 +33,9 @@ result = m.solve(
     initial_solution=None,  # {Variable: value} warm start
     debug=None,  # True, "json", "on-error" or debug.record(...)
     solver=None,  # the algorithm, not the NLP backend: "rust", "bb", "amp", "mip-nlp", "gp", ...
+    threads=None,  # of the search of a linear or convex model; 1 keeps all work on one
     # Every option below leaves the Rust solver when it is not at its default:
     nlp_solver="pounce",  # NLP backend of the older routes
-    threads=1,
     nlp_bb=None,  # None=auto, True/False overrides
     skip_convex_check=False,  # True on a continuous model: ONE local solve, no bound
     lazy_constraints=None,  # callback(ctx, model) -> list[CutResult]
