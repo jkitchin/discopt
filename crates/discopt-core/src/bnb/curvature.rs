@@ -25,7 +25,7 @@ use crate::bnb::spatial_build::{
     int_exp, iv_add, iv_call, iv_mul, iv_power, widen_exact0, Func, Iv, Node, NodeId,
 };
 use crate::clock::Instant;
-use crate::expr::{BinOp, ExprArena, ExprId, ExprNode, UnOp};
+use crate::expr::{BinOp, ExprArena, ExprId, ExprNode, MathFunc, UnOp};
 use crate::presolve::directed::{add_up, mul_up, sub_up};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -321,6 +321,162 @@ impl Along {
         };
         let ends = [found.v, found.d, found.dd];
         (ends.iter().all(|v| v.0.is_finite() && v.1.is_finite())).then_some(found)
+    }
+}
+
+/// An expression of many variables over a box: what holds its value, its slopes and its second
+/// derivatives at each point there, with room for rounding. What has no entry is 0.
+#[derive(Clone, Debug, Default)]
+pub struct Curved {
+    /// The values.
+    pub v: (f64, f64),
+    /// The slopes, by variable.
+    pub g: BTreeMap<usize, (f64, f64)>,
+    /// The second derivatives by `i` and `j`, for `i >= j`.
+    pub h: BTreeMap<(usize, usize), (f64, f64)>,
+}
+
+impl Curved {
+    fn number(v: Iv) -> Curved {
+        Curved {
+            v,
+            ..Default::default()
+        }
+    }
+
+    fn add(&mut self, c: Iv, o: &Curved) {
+        self.v = iv_add(self.v, iv_mul(c, o.v));
+        for (&i, &b) in &o.g {
+            let a = self.g.entry(i).or_insert(ZERO);
+            *a = iv_add(*a, iv_mul(c, b));
+        }
+        for (&i, &b) in &o.h {
+            let a = self.h.entry(i).or_insert(ZERO);
+            *a = iv_add(*a, iv_mul(c, b));
+        }
+    }
+
+    /// `f(self)` for a function with this value, slope and second derivative.
+    fn through(&self, (v, d, dd): (Iv, Iv, Iv)) -> Curved {
+        let mut out = Curved::number(v);
+        out.add(d, self);
+        out.v = v;
+        if dd != ZERO {
+            for (&i, &a) in &self.g {
+                for (&j, &b) in self.g.range(..=i) {
+                    let pair = if i == j {
+                        iv_power(a, 2.0)
+                    } else {
+                        iv_mul(a, b)
+                    };
+                    let e = out.h.entry((i, j)).or_insert(ZERO);
+                    *e = iv_add(*e, iv_mul(dd, pair));
+                }
+            }
+        }
+        out
+    }
+
+    fn times(&self, o: &Curved) -> Curved {
+        let mut out = Curved::number(ZERO);
+        out.add(self.v, o);
+        out.add(o.v, self);
+        out.v = iv_mul(self.v, o.v);
+        for (&i, &a) in &self.g {
+            for (&j, &b) in &o.g {
+                let both = if i == j { (2.0, 2.0) } else { (1.0, 1.0) };
+                let e = out.h.entry((i.max(j), i.min(j))).or_insert(ZERO);
+                *e = iv_add(*e, iv_mul(both, iv_mul(a, b)));
+            }
+        }
+        out
+    }
+
+    /// The expression `id` of scalar variables, of which `j` is in `ends[j]`. `None` if it is not
+    /// smooth there or not finite.
+    pub fn expression(arena: &ExprArena, id: ExprId, ends: &[(f64, f64)]) -> Option<Curved> {
+        // Sums by a list, as they can be long and nested to the left.
+        let (mut out, mut todo) = (Curved::number(ZERO), vec![(id, 1.0)]);
+        while let Some((id, c)) = todo.pop() {
+            match arena.get(id) {
+                ExprNode::SumOver { terms } => todo.extend(terms.iter().map(|&t| (t, c))),
+                ExprNode::UnaryOp {
+                    op: UnOp::Neg,
+                    operand,
+                } => todo.push((*operand, -c)),
+                ExprNode::BinaryOp {
+                    op: op @ (BinOp::Add | BinOp::Sub),
+                    left,
+                    right,
+                } => {
+                    todo.push((*left, c));
+                    todo.push((*right, if *op == BinOp::Add { c } else { -c }));
+                }
+                _ => out.add((c, c), &Curved::term(arena, id, ends)?),
+            }
+        }
+        let finite = |v: &Iv| v.0.is_finite() && v.1.is_finite();
+        let fine = finite(&out.v) && out.g.values().all(finite) && out.h.values().all(finite);
+        fine.then_some(out)
+    }
+
+    fn term(arena: &ExprArena, id: ExprId, ends: &[(f64, f64)]) -> Option<Curved> {
+        let of = |id: ExprId| Curved::expression(arena, id, ends);
+        let number = |id: ExprId| match arena.get(id) {
+            ExprNode::Constant(v) => Some(*v),
+            ExprNode::Parameter { value, .. } if value.len() == 1 => Some(value[0]),
+            _ => None,
+        };
+        if let Some(v) = number(id) {
+            return Some(Curved::number((v, v)));
+        }
+        Some(match arena.get(id) {
+            ExprNode::Variable { index, size: 1, .. } => {
+                let mut out = Curved::number(*ends.get(*index)?);
+                out.g.insert(*index, (1.0, 1.0));
+                out
+            }
+            ExprNode::UnaryOp {
+                op: UnOp::Abs,
+                operand,
+            } => {
+                let a = of(*operand)?;
+                a.through(called(Func::Abs, a.v)?)
+            }
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Mul if left == right => {
+                    let a = of(*left)?;
+                    a.through(power(a.v, 2.0)?)
+                }
+                BinOp::Mul => of(*left)?.times(&of(*right)?),
+                BinOp::Div => {
+                    let b = of(*right)?;
+                    of(*left)?.times(&b.through(power(b.v, -1.0)?))
+                }
+                BinOp::Pow => match (number(*left), number(*right)) {
+                    (_, Some(p)) => {
+                        let a = of(*left)?;
+                        a.through(power(a.v, p)?)
+                    }
+                    (Some(c), None) if c > 0.0 => {
+                        let rate = iv_call(Func::of(MathFunc::Log)?, (c, c));
+                        let mut a = Curved::number(ZERO);
+                        a.add(rate, &of(*right)?);
+                        a.through(called(Func::of(MathFunc::Exp)?, a.v)?)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            ExprNode::FunctionCall { func, args } => match args[..] {
+                [arg] => {
+                    let a = of(arg)?;
+                    a.through(called(Func::of(*func)?, a.v)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
     }
 }
 
@@ -668,5 +824,97 @@ mod tests {
             assert!(Along::expression(&a, root, 0, &Along::variable(2.0, 3.0)).is_none());
         }
         assert_eq!(checks, 5 * 4 * 11 * 3);
+    }
+
+    /// Values, slopes and second derivatives of expressions of three variables hold those at
+    /// points of the box, by difference quotients, and have no entry where there is nothing.
+    #[test]
+    fn many_variables_hold_their_derivatives() {
+        let mut a = ExprArena::new();
+        let [x, y, z] = ["x", "y", "z"].map(|name| {
+            let index = ["x", "y", "z"].iter().position(|n| *n == name).unwrap();
+            a.add(ExprNode::Variable {
+                name: name.into(),
+                index,
+                size: 1,
+                shape: vec![],
+            })
+        });
+        let [base, rate, three] = [1.02, -0.4, 3.0].map(|v| a.add(ExprNode::Constant(v)));
+        let bin =
+            |a: &mut ExprArena, op, left, right| a.add(ExprNode::BinaryOp { op, left, right });
+        // 1.02 ^ (-0.4 x) (y + 3) - y / z + (x - z)^2 x - exp(y z)
+        let power = bin(&mut a, BinOp::Mul, rate, x);
+        let power = bin(&mut a, BinOp::Pow, base, power);
+        let more = bin(&mut a, BinOp::Add, y, three);
+        let first = bin(&mut a, BinOp::Mul, power, more);
+        let ratio = bin(&mut a, BinOp::Div, y, z);
+        let gap = bin(&mut a, BinOp::Sub, x, z);
+        let square = bin(&mut a, BinOp::Mul, gap, gap);
+        let third = bin(&mut a, BinOp::Mul, square, x);
+        let both = bin(&mut a, BinOp::Mul, y, z);
+        let last = a.add(ExprNode::FunctionCall {
+            func: MathFunc::Exp,
+            args: vec![both],
+        });
+        let last = a.add(ExprNode::UnaryOp {
+            op: UnOp::Neg,
+            operand: last,
+        });
+        let start = bin(&mut a, BinOp::Sub, first, ratio);
+        let all = a.add(ExprNode::SumOver {
+            terms: vec![start, third, last],
+        });
+        let mut checks = 0;
+        for ends in [
+            [(0.5, 0.5), (1.0, 1.0), (2.0, 2.0)],
+            [(0.0, 1.0), (-1.0, 0.5), (0.5, 1.5)],
+            [(-3.0, -2.0), (0.1, 0.2), (-2.0, -1.0)],
+        ] {
+            let f = Curved::expression(&a, all, &ends).unwrap();
+            assert_eq!((f.g.len(), f.h.len()), (3, 6));
+            for k in 0..125 {
+                let at = |j: usize, k: usize| {
+                    ends[j].0
+                        + (ends[j].1 - ends[j].0) * (k / 5usize.pow(j as u32) % 5) as f64 / 4.0
+                };
+                let p = [at(0, k), at(1, k), at(2, k)];
+                let h = 1e-4;
+                let value = |i: usize, s: f64, j: usize, t: f64| {
+                    let mut q = p;
+                    q[i] += s * h;
+                    q[j] += t * h;
+                    a.evaluate(all, &q)
+                };
+                let own = value(0, 0.0, 0, 0.0);
+                assert!(f.v.0 <= own && own <= f.v.1);
+                for i in 0..3 {
+                    let d = (value(i, 1.0, i, 0.0) - value(i, -1.0, i, 0.0)) / (2.0 * h);
+                    let g = f.g[&i];
+                    assert!(g.0 - 1e-4 <= d && d <= g.1 + 1e-4, "{i} {d} {g:?}");
+                    for j in 0..=i {
+                        let corner = |s: f64, t: f64| value(i, s, j, t);
+                        let dd = (corner(1.0, 1.0) - corner(1.0, -1.0) - corner(-1.0, 1.0)
+                            + corner(-1.0, -1.0))
+                            / (4.0 * h * h);
+                        let own = f.h[&(i, j)];
+                        assert!(
+                            own.0 - 1e-3 <= dd && dd <= own.1 + 1e-3,
+                            "{i} {j} {dd} {own:?}"
+                        );
+                        checks += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checks, 3 * 125 * 6);
+        // `z` may not pass 0 under the ratio, and a sum has no second derivatives.
+        assert!(Curved::expression(&a, all, &[(0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)]).is_none());
+        let line = Curved::expression(&a, gap, &[(0.0, 1.0); 3]).unwrap();
+        assert!(line.h.is_empty() && line.g.len() == 2);
+        for (j, slope) in [(0, 1.0), (2, -1.0)] {
+            let g = line.g[&j];
+            assert!(g.0 <= slope && slope <= g.1 && g.1 - g.0 < 1e-14, "{g:?}");
+        }
     }
 }

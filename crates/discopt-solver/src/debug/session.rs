@@ -389,7 +389,16 @@ impl Session {
             if once || self.stops.nodes.contains(&at) {
                 return Some(format!("iteration {at}"));
             }
-            let holds = |c: &&Condition| c.holds(|m| self.metric(m));
+        }
+        // There is a depth only once a node is chosen.
+        let of_node = match step.at {
+            At::IterStart => Some(false),
+            At::AfterSelect => Some(true),
+            _ => None,
+        };
+        if let Some(of_node) = of_node {
+            let here = |c: &&Condition| c.clauses.iter().any(|c| c.0 == "depth") == of_node;
+            let holds = |c: &&Condition| here(c) && c.holds(|m| self.metric(m));
             if let Some(c) = self.stops.conditions.iter().find(holds) {
                 return Some(format!("condition: {}", c.text));
             }
