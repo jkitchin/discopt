@@ -17,6 +17,9 @@ use std::borrow::Cow;
 /// a solve of a linear or convex model the solver also goes on from what the last search found,
 /// which `param("keep_search", 0.0)` turns off. The answer is that of a new solve either way.
 ///
+/// It starts from the last solution. The initial values of the variables are for the first solve,
+/// and for the next one after any of them is changed.
+///
 /// It starts over for another model, for one that got smaller, for other
 /// [`params`](DiscoptOptions::params) and after an error. An error of
 /// [`validate_model`](Solver::validate_model) changes nothing.

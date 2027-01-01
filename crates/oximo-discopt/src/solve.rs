@@ -30,6 +30,7 @@ struct State {
     params: Vec<(String, OptionValue)>,
     problem: Problem,
     resident: Resident,
+    last: Option<Vec<f64>>,
 }
 
 /// The solver's model of the last solve, and how often it was built and changed.
@@ -61,16 +62,20 @@ impl Engine {
             // An option once set cannot be taken back.
             s.params == opts.params() && !s.resident.is_spent(&s.problem, &problem)
         });
-        let mut resident = match kept {
+        let (mut resident, last) = match kept {
             Some(mut s) => {
                 let changed = s.resident.update(Some(&s.problem), &problem);
                 changed.map_err(backend)?;
+                let goes_on = opts.keeps_search() && problem.begins_as(&s.problem);
+                let last = s.last.filter(|_| goes_on);
+                let begun = s.resident.begin_at(&problem, last.as_deref());
+                begun.map_err(backend)?;
                 self.reuses += 1;
-                s.resident
+                (s.resident, last)
             }
             None => {
                 self.builds += 1;
-                Resident::new(&problem)?
+                (Resident::new(&problem)?, None)
             }
         };
         opts.apply(&mut resident.native, clock.left())?;
@@ -80,7 +85,10 @@ impl Engine {
             _ => native.solve_pool(count),
         };
         let outcomes = found.map_err(refused)?;
+        let values = resident.vars.iter().map(|&v| outcomes[0].value(v).ok());
+        let found: Option<Vec<f64>> = values.collect();
         self.state = Some(State {
+            last: found.or(last),
             params: opts.params().to_vec(),
             problem,
             resident,

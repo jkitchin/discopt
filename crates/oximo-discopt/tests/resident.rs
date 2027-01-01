@@ -191,3 +191,43 @@ fn an_infeasible_subsystem_has_every_kind_of_member() {
     let why = Discopt::new().compute_iis(&m, &opts).unwrap_err();
     assert!(why.to_string().contains("no IIS"), "{why}");
 }
+
+#[test]
+fn initial_values_do_not_undo_what_the_last_solve_found() {
+    let m = Model::untyped("initial");
+    variable!(m, 0 <= x <= 3, Int);
+    variable!(m, 0 <= y <= 3, Int);
+    variable!(m, 0.0 <= z <= 3.0);
+    constraint!(m, row, 12.0 * x + 7.0 * y + 11.0 * z <= 47.5);
+    objective!(
+        m,
+        Max,
+        24.0 * x + 13.0 * y + 23.0 * z - x * x - 0.5 * y * y - z * z
+    );
+
+    let opts = DiscoptOptions::default();
+    for initial in [false, true] {
+        if initial {
+            m.set_initial(x, 1.0).unwrap();
+        }
+        let mut kept = Discopt::new().persistent();
+        let work = |r: &oximo_solver::SolverResult| (r.node_count.unwrap(), r.iterations);
+        let first = kept.solve(&m, &opts).unwrap();
+        assert!(work(&first).1 > 0);
+
+        let best = first.objective().unwrap();
+        let again = kept.solve(&m, &opts).unwrap();
+        assert_eq!(work(&again), (0, 0), "initial: {initial}");
+
+        close(again.objective().unwrap(), best);
+        m.set_initial(y, 0.5).unwrap();
+        let again = kept.solve(&m, &opts).unwrap();
+        assert_eq!(work(&again), (0, 0), "initial: {initial}");
+
+        close(again.objective().unwrap(), best);
+        let opts = opts.clone().param("keep_search", 0.0);
+        for _ in 0..2 {
+            assert!(work(&kept.solve(&m, &opts).unwrap()).1 > 0);
+        }
+    }
+}
