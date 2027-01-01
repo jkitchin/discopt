@@ -678,17 +678,14 @@ fn holds(item: &Logic, model: &ModelRepr, x: &[f64]) -> bool {
     }
 }
 
-/// `logic` with what has no finite bound as a choice between cases, which needs none.
+/// What of `logic` has no finite bound, as choices between cases, which need none, and the rest.
 pub(crate) fn as_cases(
     base: &ModelRepr,
     logic: Vec<Logic>,
     deadline: Option<Instant>,
-) -> Vec<Logic> {
+) -> (Vec<Logic>, Vec<Logic>) {
     let fits = Lowered::fits(base, &logic, deadline);
-    let change = |(item, fits): (Logic, bool)| {
-        if fits {
-            return item;
-        }
+    let change = |item: Logic| {
         let (name, cases) = match item {
             Logic::Indicator {
                 name,
@@ -723,7 +720,15 @@ pub(crate) fn as_cases(
         };
         of_cases(name, cases, vec![whole])
     };
-    logic.into_iter().zip(fits).map(change).collect()
+    let (mut open, mut rest) = (Vec::new(), Vec::new());
+    for (item, fits) in logic.into_iter().zip(fits) {
+        match fits {
+            true => rest.push(item),
+            false => open.push(change(item)),
+        }
+    }
+
+    (open, rest)
 }
 
 /// Solve `base` with `logic`, for which there are not the bounds to write it as rows.
@@ -733,14 +738,17 @@ fn solve_cases(
     opts: &SolveOptions,
 ) -> Result<Solution, Refusal> {
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-    let logic = as_cases(base, logic, deadline);
-    let base = with_names(base.clone(), &logic);
+    let (open, rest) = as_cases(base, logic, deadline);
+    let base = with_names(base.clone(), &open);
     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let opts = SolveOptions {
         time_limit: left,
         ..opts.clone()
     };
-    Search::new(&base, logic, None, &opts).run()
+    let mut search = Search::new(&base, open, None, &opts);
+    search.others.extend(rest);
+
+    search.run()
 }
 
 /// Add `rows` to `model`.
@@ -894,4 +902,5 @@ fn joint(
     };
     let stopped = [second, first].into_iter().find(limit);
     stopped.unwrap_or(SolveStatus::Unresolved)
+}
 }
