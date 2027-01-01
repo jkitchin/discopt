@@ -38,7 +38,7 @@ use crate::bnb::spatial_tree::{
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
     SpatialTreeConfig, TreeProgress, TreeStatus, WatchFn, NO_SIDE,
 };
-use crate::bnb::{poly_cuts, relaxation_milp, sides, slp};
+use crate::bnb::{flows, poly_cuts, relaxation_milp, sides, slp};
 use crate::caller_cuts::Asking;
 use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
@@ -130,8 +130,6 @@ const SIDES_SHARE: f64 = 0.2;
 const SIDES_FIRST: f64 = 0.4;
 /// Where the first local solve has a point, it has as long as that one took, at least this.
 const SIDES_LEAST: Duration = Duration::from_millis(50);
-/// And what makes its point another one than that, as a share of the value or of 1.
-const BETTER: f64 = 1e-4;
 /// How long it goes on during the search, against the time since the last look for a point. Of
 /// nine large pooling models the same two had a point after 60 s with 1 as with this; the bounds
 /// were up to 0.4% looser than without any of it, and up to 0.2% with this.
@@ -715,14 +713,14 @@ pub struct Extra {
     pub one_sided: bool,
     /// A continuous model in which one variable only sets the scale of others, such as a time step,
     /// is tried without it, with a bound from the multipliers of its best point
-    /// (`docs/dev/performance-plan.md`, section 317). Read by the solver crate.
+    /// (`docs/dev/performance/3042-time-step.md`). Read by the solver crate.
     pub timestep: bool,
     /// A model that is a chain of stages with linear states for given controls, one control each and
     /// few numbers between two stages, gets its bound by dynamic programming
-    /// (`docs/dev/performance-plan.md`, section 318). Read by the solver crate.
+    /// (`docs/dev/performance/3042-stages.md`). Read by the solver crate.
     pub stages: bool,
     /// Positive variables that stand in products with each other get ends for their ratios too, and from
-    /// these narrower ends of their own (`docs/dev/performance-plan.md`, section 319). Read by the
+    /// these narrower ends of their own (`docs/dev/performance/3042-ratios.md`). Read by the
     /// solver crate.
     pub ratios: bool,
 }
@@ -1699,6 +1697,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             deadline: Some(end),
             max_nodes: NEAR_NODES,
             mip_cut_rounds_root: 0, // they would prove nothing here
+            spatial_reliability: 0, // nor would a better order of the splits
             initial_incumbent: incumbent,
             obj_offset: build.offset,
             ..default_tree_config(&build.spec)
@@ -1788,7 +1787,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
     /// have two sides ([`sides::search`]), for at most `most`.
     ///
     /// With `best`, the value of the point there is, this is for another local optimum. A point
-    /// that is better by less than [`BETTER`] is the same one, less accurate: it ends where a
+    /// that is not [`sides::better_than`] it is the same one, less accurate: it ends where a
     /// linear program does, on rows with a tolerance. So it is not kept.
     fn by_sides(
         &mut self,
@@ -1804,7 +1803,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         let ends = [share(SIDES_FIRST), time].map(|t| stage_end(mark.0 + t));
         let over = || crate::clock::past(ends[1]) || self.since(mark) >= time;
         let n = self.lo.len();
-        let below = best.map_or(f64::INFINITY, |b| b - BETTER * b.abs().max(1.0));
+        let below = best.map_or(f64::INFINITY, sides::better_than);
         let mut judge = |x: &[f64]| {
             let value = points.value_of(&x[..n])?;
             match value < below {
@@ -1812,7 +1811,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
                 false => Some(value),
             }
         };
-        let found = sides::search(spec, &lp_options(), ends, &over, &mut judge);
+        let found = sides::search(spec, &lp_options(), ends, best, &over, &mut judge);
         let found = found.filter(|&v| v < below);
         self.spent += self.since(mark);
         self.improvements += usize::from(found.is_some());
@@ -2866,6 +2865,15 @@ fn uni_width_share_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_SPATIAL_STRONG_BRANCH`: [`SpatialTreeConfig::spatial_reliability`] of the search is 1.
+/// Default ON; `0` opts out, for a comparison (performance-plan section 318).
+fn spatial_strong_branch_enabled() -> bool {
+    match std::env::var("DISCOPT_SPATIAL_STRONG_BRANCH") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_SPATIAL_STRONG_BRANCH", &v),
+    }
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -2891,6 +2899,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         spatial_score: true,
         uni_width_share: uni_width_share_enabled(),
         spatial_pscost_weight: 0.9,
+        spatial_reliability: usize::from(spatial_strong_branch_enabled()),
         spatial_midpull: 0.75,
         no_side: NO_SIDE,
         undecided_unpropagated_retry: true,
@@ -3215,6 +3224,7 @@ fn search_spatial(
     let meet = |spec: &mut SpatialKernelSpec| {
         let best = points.borrow().best.as_ref().map(|p| p.x.clone());
         poly_cuts::add(spec, &best.unwrap_or_else(|| box_centre(&lo, &hi)));
+        flows::add(spec);
     };
     meet(&mut build.spec);
     let limit = Instant::now() + tightening_time(deadline);

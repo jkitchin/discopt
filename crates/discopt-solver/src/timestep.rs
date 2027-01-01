@@ -21,7 +21,7 @@
 //! gap of that is small (Aubin and Ekeland 1976).
 //!
 //! A search of the model as it is given splits `h` and every state, and the product of the two has
-//! a gap in each stage (`docs/dev/performance-plan.md`, section 317).
+//! a gap in each stage (`docs/dev/performance/3042-time-step.md`).
 
 use crate::blocks::columns;
 use crate::linked::{alone, at_most};

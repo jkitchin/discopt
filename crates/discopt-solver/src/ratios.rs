@@ -13,7 +13,7 @@
 //! variables. So every positive variable next to another one in such a row gets a ratio with it,
 //! with 1 as a variable too, and the ends of both are tightened together with the linear rows. In
 //! a model that asks for the largest outline that alone can be the proof, where a tree splits
-//! every variable (`docs/dev/performance-plan.md`, section 319).
+//! every variable (`docs/dev/performance/3042-ratios.md`).
 
 use crate::timestep::{power_of, read, Read};
 use discopt_core::bnb::spatial_solve::SolveOptions;

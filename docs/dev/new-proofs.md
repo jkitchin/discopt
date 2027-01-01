@@ -2,9 +2,9 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2027-01-01. **44 models, 41 of them by discopt itself.**
+2027-01-01. **45 models, 42 of them by discopt itself.**
 
-| models | value | best listed bound | method (`performance-plan.md`) | time |
+| models | value | best listed bound | method, and its section in `performance-plan.md` or its record | time |
 |---|---|---|---|---|
 | `sporttournament40`, `42`, `44`, `46`, `48`, `50` | 746, 850, 922, 1034, 1154, 1198 | 756, 862, 932, 1048, 1170, 1218 | elimination in integers, 308 | 2.3 to 18 s; 59 and 107 s |
 | `autocorr_bern35-35fix`, `40-40`, `45-45` | -41068, -68064, -112916 | -71356, -189737, -410399 | fixing signs, 309 | 1.4 s, 4 and 38 s with four threads |
@@ -20,9 +20,10 @@ it is proved to that gap here. In every case the value is the one already listed
 | `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 315 | 4, 13 s with four threads |
 | `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 315 | 17 to 20 s with four threads |
 | `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 316 | 0.3 s |
-| `lnts100`, `lnts200`, `lnts400` | 0.5545954, 0.5545770, 0.5545724 | 0.5529904, 0.5521987, 0.5520440 | time step divided out, 317 | 1.2, 2.2, 4.6 s |
-| `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, 318 | 0.5, 0.9, 1.6, 6.2 s |
-| `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, 319 | 0.15, 0.25, 0.50 s |
+| `lnts100`, `lnts200`, `lnts400` | 0.5545954, 0.5545770, 0.5545724 | 0.5529904, 0.5521987, 0.5520440 | time step divided out, [time step](performance/3042-time-step.md) | 1.2, 2.2, 4.6 s |
+| `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, [stages](performance/3042-stages.md) | 0.5, 0.9, 1.6, 6.2 s |
+| `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, [ratios](performance/3042-ratios.md) | 0.15, 0.25, 0.50 s |
+| `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 2.7 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
@@ -46,6 +47,7 @@ How each was checked, besides the solver's own proof:
 - `catmix`: a second program (Python) with the same recursion from the formula of the model, on a grid that does not adapt:
   -0.04807079, -0.04806192, -0.04805903 and -0.04805772, all within 1e-4 of the value. That the formula is the model was checked
   with every row of the `.gms` text at random points (18,024 rows).
+- `pooling_digabel19`: no second program yet.
 - `camshape`: a recursion in exact rationals from the `.gms` text, one step for each radius: -4.278500232993, -4.275688478926
   and -4.274274141954. The values listed for `400` and `800` are lower than these by 2e-6 and 8e-6 (relative), as their points
   miss some rows by the tolerance.

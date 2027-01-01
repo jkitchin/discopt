@@ -186,7 +186,7 @@ pre-commit install
 5. Run `ruff check` and `ruff format` before committing.
 6. Keep commits focused; use descriptive commit messages.
 7. Open a PR against `main` with a clear description that links the proposal issue.
-8. Add a one-line entry to the `## [Unreleased]` section of `CHANGELOG.md` under the appropriate group (Added / Changed / Fixed / etc.).
+8. Add a changelog entry as a file of its own, `changelog.d/<issue or PR number>-<words>.<group>.md` (`added`, `changed`, `fixed`, etc.; see `changelog.d/README.md`). Do not add it to `CHANGELOG.md`: open PRs would conflict there.
 
 ## Releasing
 

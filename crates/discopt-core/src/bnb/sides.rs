@@ -46,6 +46,8 @@ const NEARLY: f64 = 1e-6;
 /// The steps end where so many of them together gain less than this share of the value.
 const LAST: usize = 8;
 const GAIN: f64 = 1e-4;
+/// What makes a point better than another, as a share of the value or of 1.
+const BETTER: f64 = 1e-4;
 /// The share of the time that the relaxation may take.
 const RELAXED: f64 = 0.5;
 
@@ -393,8 +395,8 @@ impl<'a> Flat<'a> {
     }
 }
 
-/// The point of the linear rows alone, or with `terms` of the relaxation on the whole box.
-fn relaxed(flat: &Flat, lp: &SimplexOptions, terms: bool) -> Option<Vec<f64>> {
+/// The linear rows alone, or with `terms` the relaxation on the whole box.
+fn relaxation(flat: &Flat, terms: bool) -> RowLp {
     let spec = flat.spec;
     let rows = flat.rows.iter();
     let mut p = RowLp {
@@ -407,7 +409,7 @@ fn relaxed(flat: &Flat, lp: &SimplexOptions, terms: bool) -> Option<Vec<f64>> {
         u: spec.global_hi.clone(),
     };
     if !terms {
-        return solved(&p, lp);
+        return p;
     }
     // The rows after the fixed ones are the envelopes of the terms.
     let all = assemble_node_lp(spec, &p.l, &p.u);
@@ -423,7 +425,7 @@ fn relaxed(flat: &Flat, lp: &SimplexOptions, terms: bool) -> Option<Vec<f64>> {
     p.lo.resize(p.rows.len(), -INF);
     p.up.extend(&all.b[first..]);
     (p.l, p.u) = (all.l[..p.n].to_vec(), all.u[..p.n].to_vec());
-    solved(&p, lp)
+    p
 }
 
 fn solved(p: &RowLp, lp: &SimplexOptions) -> Option<Vec<f64>> {
@@ -431,15 +433,66 @@ fn solved(p: &RowLp, lp: &SimplexOptions) -> Option<Vec<f64>> {
     (s.status == LpStatus::Optimal).then(|| s.x[..p.n].to_vec())
 }
 
+/// Less than this is another local optimum than one worth `v`, and not the same one a little
+/// less accurate.
+pub(super) fn better_than(v: f64) -> f64 {
+    v - BETTER * v.abs().max(1.0)
+}
+
+/// Another start for the steps (#3013): the least and the greatest value of each of the `own`
+/// columns of the held side, over the part of the relaxation (`whole`) that is worth `aim` or
+/// better. `held` gives the point with that side held there. The first one worth less than `aim`.
+///
+/// The steps begin in the middle of what the relaxation allows, and of two local optima the
+/// other can lie at an end. On Haverly's second problem the quality of the pool is 1 at the
+/// one worth 400 and 3 at the one worth 600.
+fn better_end(
+    (spec, whole): (&SpatialKernelSpec, &mut RowLp),
+    own: &[usize],
+    aim: f64,
+    lp: &SimplexOptions,
+    over: &dyn Fn() -> bool,
+    held: &mut dyn FnMut(Vec<f64>) -> Option<(f64, At)>,
+) -> Option<(f64, At)> {
+    let costs = spec.c.iter().copied().enumerate().filter(|e| e.1 != 0.0);
+    whole.rows.push(costs.collect());
+    whole.lo.push(-INF);
+    whole.up.push(aim);
+    let mut found = None;
+    for (j, sign) in own.iter().flat_map(|&j| [(j, 1.0), (j, -1.0)]) {
+        if over() {
+            break;
+        }
+        whole.c.fill(0.0);
+        whole.c[j] = sign;
+        // Without an answer nothing there is better, or the time is up.
+        let Some(x) = solved(whole, lp) else {
+            break;
+        };
+        found = held(x).filter(|f| f.0 < aim);
+        if found.is_some() {
+            break;
+        }
+    }
+    whole.rows.pop();
+    whole.lo.pop();
+    whole.up.pop();
+    found
+}
+
 /// Points of a model without integers whose products have two [`sides`], until `over`. First
 /// with either side held at the point of the linear rows; its linear programs have until
 /// `first`, those after it until `until`. If that gives no point there is no more. Then steps
 /// from the relaxation's point, each with the linear program with that side held. `judge`
 /// gives the value of a point, `None` if the model does not accept it. The best of these.
+///
+/// With `known`, the value of a point there is, this looks for another local optimum, so it goes
+/// on from other starts ([`better_end`]).
 pub(super) fn search(
     spec: &SpatialKernelSpec,
     lp: &SimplexOptions,
     [first, until]: [Instant; 2],
+    known: Option<f64>,
     over: &dyn Fn() -> bool,
     judge: &mut dyn FnMut(&[f64]) -> Option<f64>,
 ) -> Option<f64> {
@@ -459,7 +512,7 @@ pub(super) fn search(
             .map(|j| x[j].clamp(ends.0[j], ends.1[j]))
             .collect()
     };
-    let mut hold = |at: &At, lp: &SimplexOptions| {
+    let mut hold = |sets: &mut Vec<Vec<usize>>, at: &At, lp: &SimplexOptions| {
         for k in 0..sets.len() {
             let (mut lo, mut hi) = (ends.0.to_vec(), ends.1.to_vec());
             let (held, own): (Vec<usize>, Vec<usize>) =
@@ -468,81 +521,107 @@ pub(super) fn search(
                 (lo[j], hi[j]) = (at.x[j], at.x[j]);
             }
             let found = flat.solve(at, (&lo, &hi), (false, 1.0), &held, lp);
-            let value = found.and_then(|(x, _)| judge(&flat.at(x)?.x));
-            if value.is_some() {
-                sets = vec![sets.swap_remove(k)]; // the one that has points
-                return value;
+            let found = found.and_then(|(x, _)| {
+                let at = flat.at(x)?;
+                judge(&at.x).map(|v| (v, at))
+            });
+            if found.is_some() {
+                *sets = vec![sets.swap_remove(k)]; // the one that has points
+                return found;
             }
         }
         None
     };
-    let mut here = flat.at(within(relaxed(&flat, &lp, false)?))?;
-    let mut best = hold(&here, &lp)?;
+    let mut here = flat.at(within(solved(&relaxation(&flat, false), &lp)?))?;
+    let mut best = hold(&mut sets, &here, &lp)?.0;
     if over() {
         return Some(best);
     }
     let time = until.saturating_duration_since(Instant::now());
     lp.deadline = Some(stage_end(Instant::now() + time.mul_f64(RELAXED)));
-    if let Some(at) = relaxed(&flat, &lp, true).and_then(|x| flat.at(within(x))) {
+    let mut whole = relaxation(&flat, true);
+    if let Some(at) = solved(&whole, &lp).and_then(|x| flat.at(within(x))) {
         here = at;
     }
     lp.deadline = Some(until);
-    best = hold(&here, &lp).map_or(best, |v| best.min(v));
+    best = hold(&mut sets, &here, &lp).map_or(best, |f| best.min(f.0));
     // What the terms are functions of, also where a slope is 0 at this point.
     let mut read: Vec<usize> = Which::all(spec).flat_map(|t| t.reads(spec)).collect();
     read.retain(|&j| !flat.lifted[j]);
     read.sort_unstable();
     read.dedup();
     let largest = spec.c.iter().fold(1.0f64, |m, c| m.max(c.abs()));
-    let (mut big, mut radius) = (PENALTY * largest, RADIUS);
-    let (mut sum, mut most) = flat.missing(&here.x);
-    let mut failed = 0;
-    let mut values = Vec::new();
-    while !over() {
-        let (mut lo, mut hi) = (ends.0.to_vec(), ends.1.to_vec());
-        for &j in &read {
-            let step = radius * (hi[j] - lo[j]).min(WIDEST);
-            (lo[j], hi[j]) = (lo[j].max(here.x[j] - step), hi[j].min(here.x[j] + step));
-        }
-        let Some((x, value)) = flat.solve(&here, (&lo, &hi), (true, big), &[], &lp) else {
-            failed += 1;
-            if failed > FAILED {
-                break;
+    loop {
+        let (mut big, mut radius) = (PENALTY * largest, RADIUS);
+        let (mut sum, mut most) = flat.missing(&here.x);
+        let mut failed = 0;
+        let mut values = Vec::new();
+        while !over() {
+            let (mut lo, mut hi) = (ends.0.to_vec(), ends.1.to_vec());
+            for &j in &read {
+                let step = radius * (hi[j] - lo[j]).min(WIDEST);
+                (lo[j], hi[j]) = (lo[j].max(here.x[j] - step), hi[j].min(here.x[j] + step));
             }
-            radius *= 0.25; // another program from the same point
-            continue;
+            let Some((x, value)) = flat.solve(&here, (&lo, &hi), (true, big), &[], &lp) else {
+                failed += 1;
+                if failed > FAILED {
+                    break;
+                }
+                radius *= 0.25; // another program from the same point
+                continue;
+            };
+            let merit = flat.cost(&here.x) + big * sum;
+            let gain = merit - big * value;
+            if gain < 1e-7 * merit.abs().max(1.0) {
+                if most <= HOLDS || big >= PENALTY_GROWTH * PENALTY * largest {
+                    break;
+                }
+                big *= 10.0; // it cannot be made better, and is no point yet
+                radius = radius.max(RADIUS);
+                continue;
+            }
+            let there = flat.at(x).map(|at| (flat.missing(&at.x), at));
+            match there {
+                Some(((s, m), at)) if flat.cost(&at.x) + big * s < merit - 1e-4 * gain => {
+                    if flat.cost(&at.x) + big * s < merit - 0.25 * gain {
+                        radius = (2.0 * radius).min(1.0);
+                    }
+                    (here, sum, most) = (at, s, m);
+                    best = hold(&mut sets, &here, &lp).map_or(best, |f| best.min(f.0));
+                    values.push(best);
+                    let before = values.len().checked_sub(LAST + 1).map(|k| values[k]);
+                    if before.is_some_and(|v| v - best < GAIN * best.abs()) {
+                        break;
+                    }
+                }
+                _ => {
+                    radius *= 0.25;
+                    if radius < RADIUS_LEAST {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(known) = known else {
+            break;
         };
-        let merit = flat.cost(&here.x) + big * sum;
-        let gain = merit - big * value;
-        if gain < 1e-7 * merit.abs().max(1.0) {
-            if most <= HOLDS || big >= PENALTY_GROWTH * PENALTY * largest {
-                break;
-            }
-            big *= 10.0; // it cannot be made better, and is no point yet
-            radius = radius.max(RADIUS);
-            continue;
-        }
-        let there = flat.at(x).map(|at| (flat.missing(&at.x), at));
-        match there {
-            Some(((s, m), at)) if flat.cost(&at.x) + big * s < merit - 1e-4 * gain => {
-                if flat.cost(&at.x) + big * s < merit - 0.25 * gain {
-                    radius = (2.0 * radius).min(1.0);
-                }
-                (here, sum, most) = (at, s, m);
-                best = hold(&here, &lp).map_or(best, |v| best.min(v));
-                values.push(best);
-                let before = values.len().checked_sub(LAST + 1).map(|k| values[k]);
-                if before.is_some_and(|v| v - best < GAIN * best.abs()) {
-                    break;
-                }
-            }
-            _ => {
-                radius *= 0.25;
-                if radius < RADIUS_LEAST {
-                    break;
-                }
-            }
-        }
+        // The same steps from an end of the held side, if that is a better point.
+        let own: Vec<usize> = (sets[0].iter().copied())
+            .filter(|&j| !flat.lifted[j])
+            .collect();
+        let mut held = |x: Vec<f64>| hold(&mut sets, &flat.at(within(x))?, &lp);
+        let end = better_end(
+            (spec, &mut whole),
+            &own,
+            better_than(known.min(best)),
+            &lp,
+            over,
+            &mut held,
+        );
+        let Some((value, at)) = end else {
+            break;
+        };
+        (best, here) = (value, at);
     }
     Some(best)
 }
@@ -682,7 +761,12 @@ mod tests {
     }
 
     /// The values of the points that the model accepts, in order, and what the search returns.
-    fn run(name: &str, looks: usize, max_iter: usize) -> (Vec<f64>, Option<f64>) {
+    fn run(
+        name: &str,
+        looks: usize,
+        max_iter: usize,
+        known: Option<f64>,
+    ) -> (Vec<f64>, Option<f64>) {
         let (m, spec) = load(name);
         let spec = spec.unwrap();
         let mut check = PointCheck::new(&m).unwrap();
@@ -705,7 +789,7 @@ mod tests {
             asked.set(asked.get() + 1);
             asked.get() > looks
         };
-        let best = search(&spec, &lp, [until; 2], &over, &mut judge);
+        let best = search(&spec, &lp, [until; 2], known, &over, &mut judge);
         (values, best)
     }
 
@@ -713,9 +797,9 @@ mod tests {
     #[test]
     fn haverly_is_solved() {
         let most = SimplexOptions::default().max_iter;
-        let (values, best) = run("haverly", usize::MAX, most);
+        let (values, best) = run("haverly", usize::MAX, most, None);
         assert!((best.unwrap() + 400.0).abs() < 1e-3, "{best:?} {values:?}");
-        assert_eq!(values, run("haverly", usize::MAX, most).0);
+        assert_eq!(values, run("haverly", usize::MAX, most, None).0);
     }
 
     /// #2981: a linear program without an answer after there is a point does not lose it, nor
@@ -726,12 +810,14 @@ mod tests {
         let ends = (0..12).map(|k| (k, most));
         let (mut with, mut without) = (0, 0);
         for (looks, max_iter) in ends.chain((0..40).map(|k| (usize::MAX, k))) {
-            let (values, best) = run("haverly", looks, max_iter);
-            let least = values.iter().copied().reduce(f64::min);
-            assert_eq!(best, least, "{looks} {max_iter}");
-            with += usize::from(best.is_some());
-            without += usize::from(best.is_none());
+            for known in [None, Some(0.0)] {
+                let (values, best) = run("haverly", looks, max_iter, known);
+                let least = values.iter().copied().reduce(f64::min);
+                assert_eq!(best, least, "{looks} {max_iter} {known:?}");
+                with += usize::from(best.is_some());
+                without += usize::from(best.is_none());
+            }
         }
-        assert!(with > 20 && without > 0, "{with} {without}");
+        assert!(with > 40 && without > 0, "{with} {without}");
     }
 }

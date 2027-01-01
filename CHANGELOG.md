@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The release procedure that produces these entries is documented in
-[`RELEASE.md`](RELEASE.md).
+[`RELEASE.md`](RELEASE.md). New entries are files in [`changelog.d/`](changelog.d/README.md) until then.
 
 ## [Unreleased]
 
@@ -74,20 +74,6 @@ The release procedure that produces these entries is documented in
 - **A budget over many things is solved by its prices.** If each variable stands alone once all rows are priced, it goes to its
   global minimum by itself, also where the rows are not linear. This proves `pricing050`, 15 % open until now, in 0.3 s. It
   belongs to the option `faces`.
-- **Models of the least time are proved with their time step divided out.** Where a variable only sets the scale of the others, the
-  Rust solver measures these in powers of it. No product with it is left, and the multipliers of the best point
-  make the bound. `lnts100`, `lnts200` and `lnts400` of MINLPLib, which no solver listed there has closed, take 1 to 5 s on one
-  thread, and 16 of 16 random flights with a free time step are proved where the search proved one in 8 s. The option
-  `timestep = 0` of the Rust solver switches it off.
-- **A choice along a reactor is proved best by dynamic programming.** Where a model is a chain of stages, each with one control,
-  and everything is linear in the states for given controls, the least cost to come is a concave function of the few numbers that
-  one stage hands to the next. The Rust solver bounds it from the last stage to the first, with room for all controls between two
-  grid values and for rounding. `catmix100`, `200`, `400` and `800` of MINLPLib, 38 to 3,000 % open until now, take 0.5 to 6 s on
-  one thread. Ends of states, budgets and fixed end values get a price. The option `stages = 0` of the Rust solver switches it off.
-- **Variables that multiply their neighbours get bounds from their ratios.** A row such as `c x1 x3 <= x1 x2 + x2 x3`, the
-  convexity of an outline, is a sum of two ratios once it is divided by `x1 x3`. The Rust solver tightens the bounds of such ratios
-  together with those of the variables. `camshape200`, `400` and `800` of MINLPLib, 8 to 20 % open until now, are proved at the root
-  in under 1 s. The option `ratios = 0` of the Rust solver switches it off.
 
 - **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
   its big-M row was refused, and is now searched case by case.
@@ -212,8 +198,17 @@ The release procedure that produces these entries is documented in
   1.3 s where it took 443 nodes and 8.6 s. A quotient without such a row is treated as before.
 - **More pooling models are closed at the root (#3013).** The first local solve of such a model can end at a poor local optimum,
   and the box is tightened with its value. The search for a point by linear programs, until now only for a model without any
-  point, runs there as well. Of 450 random pooling models 17 take more than one node, where 36 did.
-  `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
+  point, runs there as well, and it begins at the ends of the range of a quality too. Of 450 random pooling models 17 take more
+  than one node, where 36 did. `DISCOPT_SIDES_BESIDE_POINT=0` opts out.
+- **Pooling models with the quality of a pool as a variable have a stronger relaxation (#3013).** All that a pool sends out is one
+  mixture of what came in, and the relaxation did not know: each product could get a mixture of its own. It now has the flow from
+  each source to each product, with linear rows. Of 300 random models 295 are proved within 300 nodes, where 258 were, and 7 take
+  more than one node, where 53 did. `pooling_digabel16`, `18` and `19` of MINLPLib are proved at the root in about 3 s.
+  `DISCOPT_POOL_FLOWS=0` opts out.
+- **Nonconvex models with products take fewer nodes where the first splits decide (#3013).** The Rust solver split the column with
+  the largest gap, which in a pooling model is a flow, where a split of the proportions closes the gap. It now solves both child
+  problems of a column before it splits it for the first time, within a quarter of the pivots of the search. 36 pooling models that
+  need more than one node take 294 for 2,133. `DISCOPT_SPATIAL_STRONG_BRANCH=0` turns it off.
 
 ## [0.19.0] - 2026-12-30
 

@@ -23,7 +23,7 @@
 //! From the last stage to the first these give a lower bound of each `V`, and so one of the
 //! model. The errors are of the second order in both widths whatever the number of controls, where a
 //! tree splits each control. Ends of states and rows that do not give a state are left out, with a
-//! price from the best point where they hold it, which keeps the bound (`docs/dev/performance-plan.md`, section 318).
+//! price from the best point where they hold it, which keeps the bound (`docs/dev/performance/3042-stages.md`).
 
 use crate::columns;
 use crate::pounce_local::{Duals, PounceLocal};

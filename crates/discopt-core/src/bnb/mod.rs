@@ -13,6 +13,7 @@ pub mod dual_proof;
 pub mod elementary;
 pub mod feas_jump;
 pub mod fix_propagate;
+mod flows;
 pub mod highs_search;
 mod hull_cuts;
 pub mod in_tree_presolve;
