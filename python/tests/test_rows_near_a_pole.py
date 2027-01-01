@@ -270,6 +270,29 @@ def test_a_function_that_the_crate_does_not_know_stands_at_its_value(declare):
     assert r.status not in ("optimal", "feasible", "error")
 
 
+@pytest.mark.parametrize("by", [1e-16, 1e-12, 1e-9])
+def test_a_function_has_the_value_of_the_box_near_a_pole(by):
+    """A column below its bound by a rounding is no room for the row with the function: with
+    ``w = -by``, ``z + f(w) <= t`` and ``z / t >= 2`` held at ``z = 2 by, t = by``, where no
+    point of the box has ``z < t``. A solve cut off by its clock returned such a point."""
+    m = dm.Model("function")
+    z, t = _unit(m, "zt")
+    _identity_in_the_row(m, z, t)
+    m.subject_to(z / t >= 2)
+    m.minimize(z + t)
+    verdict = verify_point(m, np.array([2 * by, by, -by]))
+    assert not verdict.ok and "near a pole" in verdict.reason
+
+
+def test_a_column_off_its_bound_is_no_fault_away_from_a_pole():
+    m = dm.Model("function")
+    z, t = _unit(m, "zt")
+    _identity_in_the_row(m, z, t)
+    m.subject_to(z / t >= 0.5)
+    m.minimize(z + t)
+    assert verify_point(m, np.array([0.5, 0.5, -1e-12])).ok
+
+
 @pytest.mark.requires_jax
 def test_a_traced_function_gives_no_certificate_at_a_pole():
     """``a - 2 b >= 0`` in a ``dm.custom``, with ``z <= t``: this was ``optimal``."""
