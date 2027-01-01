@@ -2,7 +2,7 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2027-01-01. **51 models, 48 of them by discopt itself.**
+2027-01-01. **52 models, 49 of them by discopt itself.**
 
 | models | value | best listed bound | method, and its section in `performance-plan.md` or its record | time |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@ it is proved to that gap here. In every case the value is the one already listed
 | `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 2.7 s |
 | `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3045-two-term-rows.md) | 0.8 s |
 | `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3045-pairs.md) | 15.5 s |
+| `optcdeg2` | 293.8762 | 292.4171 | ends of states from the rows, and chords between them, [reach](performance/3045-reach.md) | 35 s |
 | `chain50`, `chain100`, `chain200`, `chain400` | 5.0722615, 5.0697846, 5.0689173, 5.0686217 | 0.1745, 0.0937, 0.0826, 0.0956 | table over the length so far, [running sums](performance/3045-running-sums.md) | 0.4, 0.9, 2.0, 4.3 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
@@ -58,6 +59,7 @@ How each was checked, besides the solver's own proof:
   from two rows that every step adds exactly -0.00437, 50 times.
 - `cont6-qq`: a second program (Python, double precision) from the `.gms` text, with multipliers by a linear solve at the listed
   point and the least value of each pair in closed form: 1.3119964795.
+- `optcdeg2`: a second program (Python, double precision) from the `.gms` text, with multipliers and ends of states of its own: 293.870985.
 - `chain`: a second program (numpy, double precision, without terms for the errors of its grid) for each part of the first
   slope: 5.0722036, 5.0696661, 5.0686805 and 5.0681845, and more than 6.49 for the other parts. Its formula was checked with every
   row of the `.gms` text at random points (3,790 rows).
@@ -70,7 +72,8 @@ relaxation is known to be exact for IEEE networks (Lavaei and Low 2012), and Koc
 0.01 to 0.03 % for switching on similar data. For the others no earlier proof is known to us, which is not a claim that
 there is none.
 
-`ex6_2_13` is a close call: the best listed bound is off by 1.01e-4.
+`ex6_2_13` is a close call: the best listed bound is off by 1.01e-4. The best listed bound of `optcdeg2` is the value of another
+listed point, which misses rows by 1e-6: to that tolerance Gurobi had closed it.
 
 Not counted: `powerflow0300r` has no feasible point, by the second program, but its twin in polar coordinates is listed as
 infeasible already. Looked at and not proved: `ex8_3_*`, section 313.

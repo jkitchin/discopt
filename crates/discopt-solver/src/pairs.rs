@@ -12,24 +12,43 @@
 //! sum takes 1 s. A tree has to split pairs, and two children of a box of 39,601 pairs are
 //! as open as it was (`docs/dev/performance/3045-pairs.md`).
 //!
+//! A square with a negative price costs that price times up to the width of its variable squared, so
+//! a gap is left where the ends of a state are far or open. Then the rows give the states ends
+//! ([`crate::reach`]), and a relaxation is solved in which each such square is its chord between
+//! them. That is one more local solve, of a model as large as the first. Its multipliers balance the
+//! two ends, where those of the model itself see only the point. They are priced on the model as it
+//! was given, so nothing of the proof rests on the chords. `optcdeg2`, with 150,002 variables, is
+//! proved like that (`docs/dev/performance/3045-reach.md`).
+//!
 //! [`crate::linked`] has the same idea for blocks of any kind in a model of at most 200 variables,
 //! where each block is a search of its own.
 
-use crate::certificate::{Convexified, Sum};
+use crate::certificate::{near, Convexified, Sum};
 use crate::linear::gap_closed;
+use crate::model::{scaled, sum_of};
 use crate::poly::{exact, Poly};
 use crate::{PounceLocal, Solution, SolveOptions, SolveStatus};
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::spatial_solve::{LocalSolver, SolveMethod};
 use discopt_core::clock::{self, Instant};
 use discopt_core::debug::within;
-use discopt_core::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarInfo, VarType};
+use discopt_core::expr::{
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, ObjectiveSense,
+    VarInfo, VarType,
+};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Of the time, the part that this may take.
 const SHARE: u32 = 2;
+/// Most relaxations that are solved.
+const ROUNDS: usize = 4;
+/// Part of the gap that one has to close for the next to be tried.
+const WORTH: f64 = 0.1;
+/// What the ends of a relaxation are moved out by, for each 1 of their size.
+const ROOM: f64 = 1e-7;
 
 /// Bodies of `model` as polynomials, the objective first and negated if it is to be maximised;
 /// `None` if one is not quadratic, if none is, or if a product joins a third variable to two.
@@ -98,14 +117,15 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     let mut check = PointCheck::new(model).ok()?;
     let mut out = crate::unstarted(model, opts);
     (out.method, out.status) = (SolveMethod::Decomposition, SolveStatus::Unresolved);
+    let left = || time.map_or(Duration::MAX, |t| t.saturating_sub(started.elapsed()));
+    let mut best: Option<Priced> = None;
     // The middle first: from a start that is nearly a point of the model the way was longer.
     for from in std::iter::once(middle).chain(opts.start.clone()) {
         if clock::over(deadline) {
             break;
         }
-        let left = time.map_or(Duration::MAX, |t| t.saturating_sub(started.elapsed()));
         out.local_calls += 1;
-        let Some((x, k)) = local.solve_dual(&from, &lo, &hi, left) else {
+        let Some((x, k)) = local.solve_dual(&from, &lo, &hi, left()) else {
             continue;
         };
         let Ok(point) = check.check(&x) else { continue };
@@ -115,22 +135,36 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
             out.solutions += 1;
         }
         let Some(k) = k else { continue };
-        let gap = (opts.rel_gap * value.abs()).max(opts.abs_gap);
-        let Some((bound, missed)) = priced(model, &bodies, &k, &point.x, (&lo, &hi)) else {
-            continue;
+        let now = Priced {
+            x: point.x,
+            value,
+            k,
         };
-        // A point that misses a row by the tolerance can be better than all that do not. By more than
-        // the gap, it says nothing of them.
-        if missed > gap || bound > value + missed + gap {
-            continue;
+        let bound = now.bound(model, &bodies, (&lo, &hi), opts);
+        if let Some(bound) = bound {
+            if out.bound.is_none_or(|b| bound > sign * b) {
+                out.bound = Some(sign * bound);
+            }
+            if gap_closed(value, bound, opts) {
+                out.status = SolveStatus::Optimal;
+                break;
+            }
         }
-        let bound = bound.min(value);
-        if out.bound.is_none_or(|b| bound > sign * b) {
+        if best.as_ref().is_none_or(|b| value < b.value) {
+            best = Some(now);
+        }
+    }
+    if let (Some(at), true) = (best, out.status != SolveStatus::Optimal) {
+        let value = at.value;
+        let found = at.by_chords(model, &bodies, (&lo, &hi), opts, &mut |_| {
+            out.local_calls += 1;
+            left()
+        });
+        if let Some(bound) = found.filter(|b| out.bound.is_none_or(|o| *b > sign * o)) {
             out.bound = Some(sign * bound);
-        }
-        if gap_closed(value, bound, opts) {
-            out.status = SolveStatus::Optimal;
-            break;
+            if gap_closed(value, bound, opts) {
+                out.status = SolveStatus::Optimal;
+            }
         }
     }
     out.local_iterations = local.iterations();
@@ -141,6 +175,178 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
         ));
     }
     out.x.is_some().then_some(out)
+}
+
+/// A point of a model, and multipliers of its rows.
+struct Priced {
+    x: Vec<f64>,
+    /// Of the objective as it is minimised.
+    value: f64,
+    k: Vec<f64>,
+}
+
+impl Priced {
+    /// A bound of the model within `ends`, `None` if the multipliers give none.
+    fn bound(
+        &self,
+        model: &ModelRepr,
+        bodies: &[Poly],
+        ends: (&[f64], &[f64]),
+        opts: &SolveOptions,
+    ) -> Option<f64> {
+        let (bound, missed) = priced(model, bodies, &self.k, &self.x, ends)?;
+        let gap = (opts.rel_gap * self.value.abs()).max(opts.abs_gap);
+        // A point that misses a row by the tolerance can be better than all that do not. By more than
+        // the gap, it says nothing of them.
+        (missed <= gap && bound <= self.value + missed + gap).then(|| bound.min(self.value))
+    }
+
+    /// The best bound of the multipliers of relaxations, in which the squares that the last
+    /// multipliers bend downwards are chords between the ends that the rows give. `time` is what is
+    /// left for the next of them.
+    fn by_chords(
+        mut self,
+        model: &ModelRepr,
+        bodies: &[Poly],
+        (lo, hi): (&[f64], &[f64]),
+        opts: &SolveOptions,
+        time: &mut dyn FnMut(usize) -> Duration,
+    ) -> Option<f64> {
+        let rows: Vec<_> = (model.constraints.iter().zip(&bodies[1..]))
+            .map(|(c, p)| (p, c.sense, c.rhs))
+            .collect();
+        let (lo, hi) = crate::reach::tightened(&rows, (lo, hi), None)?;
+        let mut best = self.bound(model, bodies, (&lo, &hi), opts);
+        let mut from = self.x.clone();
+        for round in 0..ROUNDS {
+            if best.is_some_and(|b| gap_closed(self.value, b, opts)) {
+                break;
+            }
+            let bent = bent_down(model, bodies, &self.k, (&lo, &hi));
+            let chords = with_chords(model, bodies, &bent, (&lo, &hi))?;
+            let next = PounceLocal::new(&chords).ok();
+            let Some(mut local) = next.and_then(|l| l.with_options(&opts.local_options).ok())
+            else {
+                break;
+            };
+            let ends = |end: fn(&VarInfo) -> f64| -> Vec<f64> {
+                chords.variables.iter().map(end).collect()
+            };
+            let (l, u) = (ends(|v| v.lb[0]), ends(|v| v.ub[0]));
+            for ((x, l), u) in from.iter_mut().zip(&l).zip(&u) {
+                *x = x.max(*l).min(*u);
+            }
+            let Some((x, Some(k))) = local.solve_dual(&from, &l, &u, time(round)) else {
+                break;
+            };
+            (from, self.k) = (x, k);
+            let Some(now) = self.bound(model, bodies, (&lo, &hi), opts) else {
+                break;
+            };
+            let worth = best.is_none_or(|b| now - b > WORTH * (self.value - b));
+            best = Some(best.map_or(now, |b| b.max(now)));
+            if !worth {
+                break;
+            }
+        }
+        best
+    }
+}
+
+/// The variables whose squares add up to less than nothing at the multipliers `k`, and that have ends.
+fn bent_down(
+    model: &ModelRepr,
+    bodies: &[Poly],
+    k: &[f64],
+    (lo, hi): (&[f64], &[f64]),
+) -> Vec<bool> {
+    let mut by = vec![0.0; model.n_vars];
+    for (p, k) in bodies.iter().zip(std::iter::once(&1.0).chain(k)) {
+        for (m, c) in &p.0 {
+            if let [(j, 2)] = m[..] {
+                by[j] += k * near(c);
+            }
+        }
+    }
+    let ends = lo.iter().zip(hi).map(|(l, u)| (u - l).is_finite());
+    by.iter().zip(ends).map(|(b, e)| *b < 0.0 && e).collect()
+}
+
+/// `model` within the box, as a minimum, with `(l + u) x - l u` for `x^2` where `x` is `bent`. Its
+/// numbers are rounded: it is for a local solver.
+fn with_chords(
+    model: &ModelRepr,
+    bodies: &[Poly],
+    bent: &[bool],
+    (lo, hi): (&[f64], &[f64]),
+) -> Option<ModelRepr> {
+    let mut arena = ExprArena::new();
+    let mut variables = model.variables.clone();
+    let mut nodes = Vec::with_capacity(variables.len());
+    for (j, v) in variables.iter_mut().enumerate() {
+        // An interior-point method has no room between two ends that are almost one.
+        let room = |v: f64| ROOM * v.abs().max(1.0);
+        v.lb = vec![lo[j] - room(lo[j])];
+        v.ub = vec![hi[j] + room(hi[j])];
+        nodes.push(arena.add(ExprNode::Variable {
+            name: v.name.clone(),
+            index: j,
+            size: 1,
+            shape: vec![],
+        }));
+    }
+    let mut written = |p: &Poly| -> Option<ExprId> {
+        let (mut constant, mut terms) = (0.0, Vec::with_capacity(p.0.len()));
+        let mut slopes: BTreeMap<usize, f64> = BTreeMap::new();
+        for (m, c) in &p.0 {
+            let c = near(c);
+            let (i, j) = match m[..] {
+                [] => {
+                    constant += c;
+                    continue;
+                }
+                [(j, 1)] => {
+                    *slopes.entry(j).or_default() += c;
+                    continue;
+                }
+                [(j, 2)] if bent[j] => {
+                    *slopes.entry(j).or_default() += c * (lo[j] + hi[j]);
+                    constant -= c * lo[j] * hi[j];
+                    continue;
+                }
+                [(j, 2)] => (j, j),
+                [(i, 1), (j, 1)] => (i, j),
+                _ => return None,
+            };
+            let product = arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: nodes[i],
+                right: nodes[j],
+            });
+            terms.push(scaled(&mut arena, c, product));
+        }
+        for (j, c) in slopes {
+            terms.push(scaled(&mut arena, c, nodes[j]));
+        }
+        terms.push(arena.add(ExprNode::Constant(constant)));
+        Some(sum_of(&mut arena, terms))
+    };
+    let objective = written(&bodies[0])?;
+    let mut constraints = Vec::with_capacity(model.constraints.len());
+    for (c, p) in model.constraints.iter().zip(&bodies[1..]) {
+        constraints.push(ConstraintRepr {
+            body: written(p)?,
+            ..c.clone()
+        });
+    }
+    Some(ModelRepr {
+        arena,
+        objective,
+        objective_sense: ObjectiveSense::Minimize,
+        constraints,
+        variables,
+        n_vars: model.n_vars,
+    })
 }
 
 /// The least value over the box of the Lagrangian with the multipliers `k`, for a minimum, and what
@@ -275,6 +481,71 @@ mod tests {
             }
         }
         assert!(open > 0 && points > 1000, "{open} {points}");
+    }
+
+    /// `n` steps of a spring with friction, `v_(k+1) = v_k + h (u_k - s y_k - c v_k^2)` and
+    /// `y_(k+1) = y_k + h v_k`, from rest at `y_0`, with the squares of the way as its cost. Only the
+    /// controls have two ends. First all `y`, then all `v`, then all `u`.
+    fn spring(n: usize, r: &mut Random) -> (Model, f64, [f64; 3]) {
+        let c = VarType::Continuous;
+        let mut m = Model::new();
+        let start = r.within(3.0, 8.0);
+        let (h, s, f) = (4.0 / n as f64, r.within(0.02, 0.06), r.within(0.1, 0.3));
+        let mut state = |first: f64, least: f64| -> Vec<Var> {
+            (0..=n)
+                .map(|k| match k {
+                    0 => m.add_var(c, first, first).unwrap(),
+                    _ => m.add_var(c, least, f64::INFINITY).unwrap(),
+                })
+                .collect()
+        };
+        let (y, v) = (state(start, f64::NEG_INFINITY), state(0.0, -2.0));
+        let u: Vec<Var> = (0..n).map(|_| m.add_var(c, -0.5, 0.5).unwrap()).collect();
+        let mut cost = Expr::from(0.0);
+        for k in 0..n {
+            m.add_constraint(0.0, y[k + 1] - y[k] - h * v[k], 0.0)
+                .unwrap();
+            let force = u[k] - s * y[k] - f * v[k].pow(2.0);
+            m.add_constraint(0.0, v[k + 1] - v[k] - h * force, 0.0)
+                .unwrap();
+            cost = cost + h * y[k + 1].pow(2.0);
+        }
+        m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+        (m, start, [h, s, f])
+    }
+
+    /// The multipliers of the model leave a gap where a square has a negative one. With ends from
+    /// the rows and chords between them it is closed in most cases, and no way of the spring costs
+    /// less than the bound in any.
+    #[test]
+    fn chords_between_the_ends_of_states() {
+        let (mut r, mut closed, mut late) = (Random(2_463_534_242), 0, 0);
+        for case in 0..24 {
+            let n = 4 + case % 9;
+            let (m, start, [h, s, f]) = spring(n, &mut r);
+            let model = repr(&m);
+            let found = solve(&model, &opts(true)).expect("of this kind");
+            let value = found.objective.unwrap();
+            let Some(bound) = found.bound else { continue };
+            closed += usize::from(found.status == SolveStatus::Optimal);
+            late += usize::from(found.status == SolveStatus::Optimal && found.local_calls > 1);
+            assert!(bound <= value);
+            for way in 0..300 {
+                let (mut y, mut v, mut cost, mut fits) = (start, 0.0, 0.0, true);
+                for k in 0..n {
+                    let u = match way % 3 {
+                        0 => r.within(-0.5, 0.5),
+                        1 => [-0.5, 0.5][usize::from(k > way % n)],
+                        _ => [-0.5, 0.5][usize::from(r.within(0.0, 1.0) < 0.5)],
+                    };
+                    (y, v) = (y + h * v, v + h * (u - s * y - f * v * v));
+                    cost += h * y * y;
+                    fits &= v >= -2.0;
+                }
+                assert!(!fits || cost >= bound - 1e-7, "{cost} {bound}");
+            }
+        }
+        assert!(closed >= 12 && late >= 6, "{closed} {late}");
     }
 
     /// A pair that is bent downwards, and one with an open side: each least value is exact.
