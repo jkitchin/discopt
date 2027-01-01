@@ -9,9 +9,8 @@ rows of a model that it has a form of. Two kinds of model have more than that:
 * rows inside a disjunction or an indicator constraint. They come after the other rows here,
   and the caller says which of them hold at its point;
 * a Python function (``dm.custom``, ``dm.external``) and the other nodes in :func:`_has_form`.
-  Each stands as a column with the value it has at the point, moved into the box. What a row
-  with one is missed by moves the other columns of the row, as anywhere else; the function
-  itself does not move.
+  Each stands as a column with the value it has at the point. What a row with one is missed
+  by moves the other columns of the row, as anywhere else; the function itself does not move.
 
 Where that cannot be done for a model that can come near a pole (:class:`NotJudged`), as with an
 extension older than this package, a point is kept and ``Model.solve`` gives it no certificate.
@@ -59,10 +58,7 @@ class JointRows:
         """Why the rows say nothing together at ``x``, or ``None``; ``on`` has a flag per row."""
         x, lb, ub = (np.array(v, dtype=np.float64).ravel() for v in (x, lb, ub))
         if self._held:
-            # Of the point of the box: a column may be off its bound by a rounding, which the crate
-            # makes up for in a column that it has, and the value of a function cannot show.
-            inside = np.clip(x, lb, ub)
-            held = [np.asarray(f(inside), dtype=np.float64).ravel() for f in self._held]
+            held = [np.asarray(f(x), dtype=np.float64).ravel() for f in self._held]
             x, lb, ub = (np.concatenate([v, *held]) for v in (x, lb, ub))
         if x.size != self._check.shape[1] or not np.all(np.isfinite(x)):
             return None

@@ -47,11 +47,6 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
-- **A point near a pole could pass through the rounding of a column in a Python function.** In
-  a model with `dm.external` or `dm.custom` in a row and a quotient in another, a column 1e-16
-  below its bound gave the function a value that no point of the box has, and a model without a
-  solution could return a point with the status `time_limit`. The check of the rows together now
-  takes the function's value inside the box.
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.
