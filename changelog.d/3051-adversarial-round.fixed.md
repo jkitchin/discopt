@@ -25,3 +25,6 @@
   `6 y - 9 x >= 1`, had the same bound after 86,943 nodes. Both close at the root.
 - **Bounds past the largest number are no error.** Tightening could leave a variable with an upper bound of `-inf`, as in
   `2 log(1 + exp(x)) + 2 y^2 <= 0`, or with a lower bound above 1e20, as in `x >= 3 + 2 exp(x)`. The solve then raised `ValueError`.
+- **More equations than variables keep their proof in two newer methods too.** With a gap of 1e-8, `solver="rust"` could end as
+  `feasible` at a point that misses the equations by 1e-6, because the search that goes on from the point on the equations gave the
+  first point again.

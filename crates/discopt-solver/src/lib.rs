@@ -2342,6 +2342,43 @@ mod tests {
         }
     }
 
+    /// Three equations of two variables leave one point, and a local solve keeps them to their
+    /// tolerance only. What answers first has to answer again from the point on the rows.
+    #[test]
+    fn a_value_that_no_point_on_the_rows_has_is_not_the_answer() {
+        for (k, quartic) in [0.0, 0.1, -0.1].into_iter().enumerate() {
+            for lean in [-2.0, -1.0, 1.0, 2.0, 3.0] {
+                for (sense, curve) in [
+                    (ObjectiveSense::Minimize, 1.0),
+                    (ObjectiveSense::Maximize, 1.0),
+                    (ObjectiveSense::Maximize, -1.0),
+                ] {
+                    let mut m = Model::new();
+                    let x = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+                    let y = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+                    for (a, b, c) in [(2.0, -3.0, 2.0), (-1.0, 2.0, -1.0), (-1.0, 3.0, -1.0)] {
+                        m.add_constraint(c, a * x + b * y, c).unwrap(); // at (1, 0) alone
+                    }
+                    let far = curve * ((x - 1.5).pow(2.0) + (y - 1.5).pow(2.0));
+                    m.set_objective(sense, lean * x + y + far + quartic * x.pow(4.0))
+                        .unwrap();
+                    let want = lean + 2.5 * curve + quartic;
+                    let opts = SolveOptions {
+                        rel_gap: 1e-8,
+                        ..SolveOptions::default()
+                    };
+                    let model = crate::kept::Kept::of(&m, None).split().0;
+                    let s = solve(&model, &opts).unwrap();
+                    assert_eq!(s.status, SolveStatus::Optimal, "{k} {lean} {curve}");
+                    let off = (s.objective.unwrap() - want).abs();
+                    // A move that costs less than the tolerance of the rows is not made.
+                    let most = 1.01e-6 * want.abs().max(1.0);
+                    assert!(off < most, "{k} {lean} {curve} {sense:?}: {off}");
+                }
+            }
+        }
+    }
+
     /// Every method says when it knew the bound of its root, and none after its end.
     #[test]
     fn a_bound_without_a_branch_is_the_one_of_the_root() {
