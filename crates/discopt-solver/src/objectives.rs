@@ -1,9 +1,13 @@
 //! Several objectives, taken in the order of their priorities (#3020).
 
 use crate::kept::Part;
-use crate::{Expr, Model, ModelError, ObjectiveSense, Outcome, SolveStatus};
+use crate::{Constr, Expr, Model, ModelError, ObjectiveSense, Outcome, SolveStatus};
 use discopt_core::clock::Instant;
 use std::cmp::Reverse;
+
+/// The room that an objective at its best value is given where a proof fails without it, as a
+/// share of the value, or of 1 if that is less. A point may miss any constraint by as much.
+const ROOM: f64 = 1e-6;
 
 /// One of several objectives, for [`Model::solve_objectives`].
 #[derive(Clone, Debug)]
@@ -57,6 +61,11 @@ impl Model {
     /// There is an outcome per priority, in that order; the last one has the solution, and
     /// [`Outcome::evaluate`] gives the value of each objective there. The list ends early at the
     /// first solve that is not `Optimal`; that outcome is its last entry.
+    ///
+    /// Without a tolerance a nonlinear objective leaves a set without an inside, and a point
+    /// that is in it up to the tolerance of a constraint can be better than any that is exactly
+    /// in it. A solve that ends without a proof there is repeated with the objectives before it
+    /// allowed to be worse by a millionth of their values, or of 1 if that is more.
     ///
     /// The model is as before afterwards. The option `time_limit` holds for all of the solves
     /// together, `max_nodes` for each.
@@ -127,10 +136,38 @@ impl Model {
         let begun = Instant::now();
         let time = self.options.time_limit;
         let mut out: Vec<Outcome> = Vec::new();
+        // The levels held so far: their best values and what they may lose.
+        let mut held: Vec<(Constr, f64, f64)> = Vec::new();
+        let sides = |best: f64, give: f64| match sense {
+            ObjectiveSense::Minimize => (f64::NEG_INFINITY, best + give),
+            ObjectiveSense::Maximize => (best - give, f64::INFINITY),
+        };
         for (k, (body, absolute, relative)) in levels.iter().enumerate() {
             self.set_objective(sense, body.clone())?;
             self.options.time_limit = time.map(|t| t.saturating_sub(begun.elapsed()));
-            let found = self.solve()?;
+            let mut found = self.solve()?;
+            if found.status == SolveStatus::Unresolved {
+                let mut wider = false;
+                for (row, best, give) in &mut held {
+                    let room = ROOM * best.abs().max(1.0);
+                    if *give < room {
+                        (*give, wider) = (room, true);
+                        let (lower, upper) = sides(*best, room);
+                        self.set_sides(*row, lower, upper)?;
+                    }
+                }
+                let left = time.map(|t| t.saturating_sub(begun.elapsed()));
+                if wider && left.is_none_or(|t| !t.is_zero()) {
+                    self.options.time_limit = left;
+                    let again = self.solve()?;
+                    let (nodes, time) = (found.nodes + again.nodes, found.time + again.time);
+                    // One without a point says less than the first, unless it is a proof.
+                    if again.values.is_some() || again.status != SolveStatus::Unresolved {
+                        found = again;
+                    }
+                    (found.nodes, found.time) = (nodes, time);
+                }
+            }
             let best = (found.objective).filter(|_| found.status == SolveStatus::Optimal);
             let values = found.values.clone();
             out.push(found);
@@ -145,11 +182,8 @@ impl Model {
                 false => f64::INFINITY,
             });
             if give.is_finite() {
-                let (lower, upper) = match sense {
-                    ObjectiveSense::Minimize => (f64::NEG_INFINITY, best + give),
-                    ObjectiveSense::Maximize => (best - give, f64::INFINITY),
-                };
-                self.add_constraint(lower, body.clone(), upper)?;
+                let (lower, upper) = sides(best, give);
+                held.push((self.add_constraint(lower, body.clone(), upper)?, best, give));
             }
             let known = values.into_iter().enumerate();
             self.start = known.filter_map(|(slot, v)| Some((slot, v?))).collect();

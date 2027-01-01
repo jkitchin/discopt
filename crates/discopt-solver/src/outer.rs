@@ -1,6 +1,7 @@
 //! Outer approximation over several trees (#2610): the models it takes and what it asks of
 //! its options. The rounds are in [`discopt_core::bnb::outer_approx`].
 
+use crate::cases::Way;
 use crate::kept::Places;
 use crate::{convex_only, linear, unstarted, Model, ModelError, Outcome, Point, Rows, Var};
 use discopt_core::bnb::outer_approx::{OaHook, OaOptions, OaReply};
@@ -111,21 +112,28 @@ impl Model {
 
     /// [`solve_outer_approximation`](Self::solve_outer_approximation), with `hook` called
     /// after the MILP of every round. An error of the hook ends the solve with it. A linear
-    /// model has no rounds.
+    /// model has no rounds. Where conditions have no finite bounds, the rounds are those of
+    /// one case after the other, and the bounds and the best point shown are of that case.
     pub fn solve_outer_approximation_with(
         &self,
         how: &OaOptions,
         hook: &mut dyn FnMut(&OaEvent) -> Result<OaAnswer, ModelError>,
     ) -> Result<Outcome, ModelError> {
         check(how)?;
-        let mut failed = None;
-        let found = self.solve_placed(|model, opts, places| {
+        let (mut failed, mut stopped) = (None, false);
+        let found = self.solve_placed(Way::Bound, |model, opts, places| {
             let (id, column) = (self.id, &places.column[..]);
             solve(
                 model,
                 opts,
                 how,
                 Some(&mut |round| {
+                    if stopped {
+                        return OaReply {
+                            stop: true,
+                            ..OaReply::default()
+                        };
+                    }
                     let event = OaEvent {
                         round: round.round,
                         bound: round.bound,
@@ -138,13 +146,15 @@ impl Model {
                             .collect(),
                     };
                     let answer = hook(&event).and_then(|a| a.read(self, places));
-                    answer.unwrap_or_else(|why| {
+                    let reply = answer.unwrap_or_else(|why| {
                         failed = Some(why);
                         OaReply {
                             stop: true,
                             ..OaReply::default()
                         }
-                    })
+                    });
+                    stopped = reply.stop;
+                    reply
                 }),
             )
         });
