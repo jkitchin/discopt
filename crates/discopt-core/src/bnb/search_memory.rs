@@ -703,6 +703,8 @@ pub struct RootBasis {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// By [`SearchMemory::of_trees`].
+    trees_only: bool,
     basis: Option<RootBasis>,
     last: Vec<KeptTree>,
     next: Vec<KeptTree>,
@@ -717,6 +719,19 @@ struct Inner {
 pub struct SearchMemory(Arc<Mutex<Inner>>);
 
 impl SearchMemory {
+    /// A memory for the searches of one solve. It has nothing for a linear model, whose solve
+    /// is then as without one.
+    pub fn of_trees() -> Self {
+        let memory = SearchMemory::default();
+        memory.inner().trees_only = true;
+        memory
+    }
+
+    /// Whether the basis of a linear root is kept too.
+    pub fn keeps_bases(&self) -> bool {
+        !self.inner().trees_only
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

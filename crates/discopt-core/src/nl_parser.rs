@@ -31,6 +31,9 @@ use crate::expr::{
     BinOp, ComplementarityRepr, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
     MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
+use crate::nl_conditions::{Conditions, Is, LogicOp, NlCondition, Value};
+use crate::operator::OperatorId;
+use std::collections::BTreeMap;
 use std::fmt;
 
 // ─────────────────────────────────────────────────────────────
@@ -119,6 +122,7 @@ struct NlHeader {
     // Line 7: sparsity
     n_nonzeros_jacobian: usize,
     n_nonzeros_obj_gradient: usize,
+    n_logical: usize,
     // Line 9: common expressions
     n_common_exprs_b_c: usize,
     n_common_exprs_c1: usize,
@@ -278,10 +282,7 @@ fn parse_header(reader: &mut LineReader<'_>) -> Result<NlHeader, NlParseError> {
     let n_objectives = parse_usize(t1[2])?;
     let n_ranges = parse_usize(t1[3])?;
     let n_eqns = parse_usize(t1[4])?;
-    // Never read past: without them it is another model.
-    if t1.get(5).map_or(Ok(0), |n| parse_usize(n))? > 0 {
-        return Err(logical_constraint());
-    }
+    let n_logical = t1.get(5).map_or(Ok(0), |n| parse_usize(n))?;
 
     // Line 2: n_nonlinear_constraints n_nonlinear_objectives
     let l2 = reader.next_line()?;
@@ -415,6 +416,7 @@ fn parse_header(reader: &mut LineReader<'_>) -> Result<NlHeader, NlParseError> {
         n_nl_integer_vars_in_both,
         n_nonzeros_jacobian,
         n_nonzeros_obj_gradient,
+        n_logical,
         n_common_exprs_b_c,
         n_common_exprs_c1,
         n_common_exprs_o1,
@@ -439,9 +441,8 @@ enum Operator {
     /// tree of them that leans left.
     Fold(MathFunc),
     Sum,
-    /// Its condition, and then the value where it holds and the one where it does not. The IR
-    /// has no such node: the condition is a number, or the file is refused.
-    If,
+    /// One that the IR has no node for. See [`Conditions`].
+    Logic(LogicOp),
 }
 
 impl Operator {
@@ -450,7 +451,7 @@ impl Operator {
         match self {
             Operator::Unary(_) | Operator::Square | Operator::Call(_) => Some(1),
             Operator::Binary(_) => Some(2),
-            Operator::If => Some(3),
+            Operator::Logic(op) => op.operands(),
             Operator::Fold(_) | Operator::Sum => None,
         }
     }
@@ -458,7 +459,11 @@ impl Operator {
     /// Opcodes from Gay, "Writing .nl Files", 2005, Table 4; o76 to o78 as in Couenne's
     /// nl2e.cpp (OP1POW, OP2POW, OPCPOW).
     fn of(opcode: i32) -> Result<Operator, NlParseError> {
-        use Operator::{Binary, Call, Fold, If, Square, Sum, Unary};
+        use Operator::{Binary, Call, Fold, Logic, Square, Sum, Unary};
+        if let Some(op) = LogicOp::of(opcode) {
+            return Ok(Logic(op));
+        }
+        let refused = |name| Err(NlParseError::UnsupportedOpcode { name, opcode });
         // No sound form in the IR: refused, and not replaced by another operator.
         Ok(match opcode {
             0 => Binary(BinOp::Add),
@@ -468,21 +473,10 @@ impl Operator {
             5 | 76 | 78 => Binary(BinOp::Pow),
             11 => Fold(MathFunc::Min),
             12 => Fold(MathFunc::Max),
-            13 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "floor",
-                    opcode,
-                })
-            }
-            14 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "ceil",
-                    opcode,
-                })
-            }
+            13 => return refused("floor"),
+            14 => return refused("ceil"),
             15 => Call(MathFunc::Abs),
             16 => Unary(UnOp::Neg),
-            35 => If,
             37 => Call(MathFunc::Tanh),
             38 => Call(MathFunc::Tan),
             39 => Call(MathFunc::Sqrt),
@@ -494,36 +488,19 @@ impl Operator {
             45 => Call(MathFunc::Cosh),
             46 => Call(MathFunc::Cos),
             47 => Call(MathFunc::Atanh),
-            48 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "atan2",
-                    opcode,
-                })
-            }
+            48 => return refused("atan2"),
             49 => Call(MathFunc::Atan),
             50 => Call(MathFunc::Asinh),
             51 => Call(MathFunc::Asin),
             52 => Call(MathFunc::Acosh),
             53 => Call(MathFunc::Acos),
             54 => Sum,
-            55 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "intdiv",
-                    opcode,
-                })
-            }
-            57 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "round",
-                    opcode,
-                })
-            }
-            58 => {
-                return Err(NlParseError::UnsupportedOpcode {
-                    name: "trunc",
-                    opcode,
-                })
-            }
+            55 => return refused("intdiv"),
+            57 => return refused("round"),
+            58 => return refused("trunc"),
+            61 => return refused("numberof of strings"),
+            64 => return refused("piecewise-linear term"),
+            65 => return refused("if of strings"),
             77 => Square,
             _ => return Err(NlParseError::UnknownOpcode(opcode)),
         })
@@ -548,12 +525,46 @@ impl Operator {
             Operator::Call(func) => ExprNode::FunctionCall { func, args },
             Operator::Fold(_) => return args[0],
             Operator::Sum => ExprNode::SumOver { terms: args },
-            Operator::If => {
-                let holds = matches!(arena.get(args[0]), ExprNode::Constant(v) if *v != 0.0);
-                return args[if holds { 1 } else { 2 }];
-            }
+            Operator::Logic(_) => unreachable!("built by `Conditions`"),
         };
         arena.intern(node)
+    }
+}
+
+/// What the expressions of a file are built of, besides the arena.
+struct Names<'a> {
+    /// The value of each `v`: the variables and then the defined ones.
+    vars: Vec<Value>,
+    /// The functions of the `F` segments.
+    functions: BTreeMap<usize, String>,
+    /// Those that the caller has.
+    known: &'a [(&'a str, OperatorId)],
+    conditions: Conditions,
+}
+
+impl Names<'_> {
+    /// The operator of a call `f<index> <count>`.
+    fn call(&self, line: &str) -> Result<Operator, NlParseError> {
+        let [index, count] = split_ws(&line[1..])[..] else {
+            return Err(malformed("call of a function", line));
+        };
+        let (index, count) = (parse_usize(index)?, parse_usize(count)?);
+        let Some(name) = self.functions.get(&index) else {
+            return Err(NlParseError::Parse(format!(
+                "a call of function {index}, which no `F` segment before it names"
+            )));
+        };
+        let known = self.known.iter().find(|(known, _)| known == name);
+        let why = match known {
+            Some((_, id)) if count == 1 => return Ok(Operator::Call(MathFunc::Custom(*id))),
+            Some(_) => format!("it is called with {count} arguments, and only 1 is supported"),
+            None => {
+                "a .nl file has only its name, so the values must come from the caller".to_string()
+            }
+        };
+        Err(NlParseError::Parse(format!(
+            "the file calls the imported function '{name}': {why}"
+        )))
     }
 }
 
@@ -563,40 +574,28 @@ impl Operator {
 fn parse_expr(
     reader: &mut LineReader<'_>,
     arena: &mut ExprArena,
-    var_nodes: &[ExprId],
-) -> Result<ExprId, NlParseError> {
+    names: &mut Names<'_>,
+) -> Result<Value, NlParseError> {
     // Each with the number of operands to come and those read.
-    let mut open: Vec<(Operator, usize, Vec<ExprId>)> = Vec::new();
-    let refused = || NlParseError::UnsupportedOpcode {
-        name: "if",
-        opcode: 35,
-    };
+    let mut open: Vec<(Operator, usize, Vec<Value>)> = Vec::new();
     loop {
         let line = reader.next_line()?.trim();
         let mut value = if let Some(rest) = line.strip_prefix('n') {
-            arena.intern(ExprNode::Constant(parse_finite(rest)?))
+            Value::number(arena.intern(ExprNode::Constant(parse_finite(rest)?)))
         } else if let Some(rest) = line.strip_prefix(['s', 'l']) {
             // An integer constant of 16 or 32 bits, which the ASL reads in a text file too.
             let v = parse_i32(rest)?;
             if line.starts_with('s') && i16::try_from(v).is_err() {
                 return Err(NlParseError::Parse(format!("'{line}' is not 16 bits")));
             }
-            arena.intern(ExprNode::Constant(f64::from(v)))
+            Value::number(arena.intern(ExprNode::Constant(f64::from(v))))
         } else if let Some(rest) = line.strip_prefix('v') {
-            var_nodes[parse_index(rest, var_nodes.len(), "a variable of an expression")?]
-        } else if let Some(rest) = line.strip_prefix('o') {
-            let opcode = parse_i32(rest)?;
-            let operator = Operator::of(opcode).map_err(|e| {
-                // Such as the `<` of a condition: it is the `if` that the message is about.
-                let condition = |(op, _, args): &(Operator, usize, Vec<ExprId>)| {
-                    matches!(op, Operator::If) && args.is_empty()
-                };
-                if open.iter().any(condition) {
-                    refused()
-                } else {
-                    e
-                }
-            })?;
+            names.vars[parse_index(rest, names.vars.len(), "a variable of an expression")?].clone()
+        } else if line.starts_with(['o', 'f']) {
+            let operator = match line.strip_prefix('o') {
+                Some(opcode) => Operator::of(parse_i32(opcode)?)?,
+                None => names.call(line)?,
+            };
             let count = match operator.operands() {
                 Some(count) => count,
                 None => {
@@ -610,10 +609,10 @@ fn parse_expr(
             }
             if !matches!(operator, Operator::Sum) {
                 return Err(NlParseError::Parse(format!(
-                    "min/max list (o{opcode}) with zero arguments"
+                    "a list ({line}) with zero arguments"
                 )));
             }
-            operator.build(Vec::new(), arena)
+            Value::number(operator.build(Vec::new(), arena))
         } else {
             return Err(NlParseError::Parse(format!(
                 "unexpected expression line: '{line}'"
@@ -626,13 +625,10 @@ fn parse_expr(
             };
             match (operator, &mut args[..]) {
                 (&mut Operator::Fold(func), [acc]) => {
-                    *acc = arena.intern(ExprNode::FunctionCall {
-                        func,
-                        args: vec![*acc, value],
-                    });
-                }
-                (Operator::If, []) if !matches!(arena.get(value), ExprNode::Constant(_)) => {
-                    return Err(refused());
+                    let both = [acc.clone(), value];
+                    *acc = numeric(both, arena, &mut names.conditions, |args, arena| {
+                        arena.intern(ExprNode::FunctionCall { func, args })
+                    })?;
                 }
                 _ => args.push(value),
             }
@@ -641,15 +637,40 @@ fn parse_expr(
                 break;
             }
             let (operator, _, args) = open.pop().expect("just seen");
-            value = operator.build(args, arena);
+            value = match operator {
+                Operator::Logic(op) => names.conditions.build(op, args, arena)?,
+                _ => numeric(args, arena, &mut names.conditions, |args, arena| {
+                    operator.build(args, arena)
+                })?,
+            };
         }
     }
 }
 
+/// What `build` makes of `args` as numbers.
+fn numeric(
+    args: impl IntoIterator<Item = Value>,
+    arena: &mut ExprArena,
+    conditions: &mut Conditions,
+    build: impl FnOnce(Vec<ExprId>, &mut ExprArena) -> ExprId,
+) -> Result<Value, NlParseError> {
+    let mut numbers = Vec::new();
+    let mut defs = Vec::new();
+    for arg in args {
+        let (number, of_arg) = conditions.number(arena, arg)?;
+        numbers.push(number);
+        defs.extend(of_arg);
+    }
+    Ok(Value {
+        is: Is::Number(build(numbers, arena)),
+        defs,
+    })
+}
+
 fn logical_constraint() -> NlParseError {
     NlParseError::Parse(
-        "the file has logical constraints (`L` segments), which are not supported; without \
-         them it would be another model"
+        "the file has logical constraints (`L` segments), which this reader does not support; \
+         without them it would be another model"
             .to_string(),
     )
 }
@@ -664,7 +685,7 @@ fn logical_constraint() -> NlParseError {
 /// Complementarity (type-5) rows are recovered but discarded here; use
 /// [`parse_nl_with_complementarity`] to also receive the recovered pairs.
 pub fn parse_nl(content: &str) -> Result<ModelRepr, NlParseError> {
-    parse_nl_full(content).map(|parsed| parsed.model)
+    parse_nl_full(content)?.plain().map(|parsed| parsed.model)
 }
 
 /// Everything a text-mode `.nl` file carries, including the parts that are
@@ -696,6 +717,28 @@ pub struct ParsedNl {
     /// model's meaning but that it does not interpret (e.g. SOS sets), rather
     /// than reading past them.
     pub suffixes: Vec<NlSuffix>,
+    /// The conditions of the file, each after those it is made of.
+    pub conditions: Vec<NlCondition>,
+    /// The places in `conditions` of those that must hold: the logical constraints (`L`
+    /// segments), and what ties the columns past `own_vars` to what they stand for.
+    /// `model` without them is a relaxation of the file.
+    pub hold: Vec<usize>,
+    /// The number of variables of the file. Further columns of `model` are the values of
+    /// expressions with a condition.
+    pub own_vars: usize,
+    /// Why [`ParsedNl::plain`] refuses it.
+    refusal: Option<NlParseError>,
+}
+
+impl ParsedNl {
+    /// The file, if `model` says all of it but the complementarities and suffixes: an error
+    /// that names what does not, where it has conditions.
+    pub fn plain(self) -> Result<ParsedNl, NlParseError> {
+        match self.refusal {
+            Some(why) => Err(why),
+            None => Ok(self),
+        }
+    }
 }
 
 /// One `.nl` suffix segment: `S<kind> <count> <name>` followed by `count`
@@ -722,18 +765,19 @@ pub struct NlSuffix {
 pub fn parse_nl_with_complementarity(
     content: &str,
 ) -> Result<(ModelRepr, Vec<ComplementarityRepr>), NlParseError> {
-    parse_nl_full(content).map(|parsed| (parsed.model, parsed.complementarities))
+    let parsed = parse_nl_full(content)?.plain()?;
+    Ok((parsed.model, parsed.complementarities))
 }
 
-/// The sum of `coeff * var_nodes[index]`, `None` where nothing is left of it.
+/// The sum of `coeff * node(index)`, `None` where nothing is left of it.
 fn build_linear(
     terms: &[(usize, f64)],
     arena: &mut ExprArena,
-    var_nodes: &[ExprId],
+    node: impl Fn(usize) -> ExprId,
 ) -> Option<ExprId> {
     let mut lin_terms: Vec<ExprId> = Vec::with_capacity(terms.len());
     for &(vi, coeff) in terms.iter().filter(|term| term.1 != 0.0) {
-        let var = var_nodes[vi];
+        let var = node(vi);
         lin_terms.push(if coeff == 1.0 {
             var
         } else if coeff == -1.0 {
@@ -786,6 +830,15 @@ impl Bounds {
 /// Parse a text-mode .nl file into a [`ParsedNl`] — the model plus the
 /// column-indexed and relation data that does not belong inside `ModelRepr`.
 pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
+    parse_nl_with(content, &[])
+}
+
+/// [`parse_nl_full`] of a file that may call the imported `functions`, each of one argument,
+/// by their names in the file.
+pub fn parse_nl_with(
+    content: &str,
+    functions: &[(&str, OperatorId)],
+) -> Result<ParsedNl, NlParseError> {
     let mut reader = LineReader::new(content);
     let header = parse_header(&mut reader)?;
 
@@ -835,6 +888,8 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     // Storage for parsed nonlinear constraint/objective expressions.
     // Initialize to None; filled when C/O segments appear.
     let mut nl_con_exprs: Vec<Option<ExprId>> = vec![None; n_constraints];
+    let mut logical: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut hold: Vec<usize> = Vec::new();
     let mut nl_obj_exprs: Vec<Option<ExprId>> = vec![None; n_objectives.max(1)];
     let mut obj_sense = ObjectiveSense::Minimize; // default
 
@@ -990,6 +1045,13 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
         }
     }
 
+    let mut names = Names {
+        vars: var_nodes.iter().copied().map(Value::number).collect(),
+        functions: BTreeMap::new(),
+        known: functions,
+        conditions: Conditions::new(var_types.clone()),
+    };
+
     // Nonzeros of the `J` and `G` segments, for the counts of the header.
     let mut nonzeros = [0usize; 2];
     let mut bounds_seen = [false; 2];
@@ -1017,9 +1079,20 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                 if at.is_some() {
                     return Err(malformed("second expression of a constraint", line));
                 }
-                *at = Some(parse_expr(&mut reader, &mut arena, &var_nodes)?);
+                let value = parse_expr(&mut reader, &mut arena, &mut names)?;
+                let (body, defs) = names.conditions.number(&mut arena, value)?;
+                *at = Some(body);
+                hold.extend(defs);
             }
-            b'L' => return Err(logical_constraint()),
+            b'L' => {
+                // Logical constraint: L<index>
+                let index = parse_index(part(0)?, header.n_logical, "`L` segment")?;
+                let value = parse_expr(&mut reader, &mut arena, &mut names)?;
+                let condition = names.conditions.condition(&mut arena, value);
+                if logical.insert(index, condition).is_some() {
+                    return Err(malformed("second expression of a logical constraint", line));
+                }
+            }
             b'O' => {
                 // Objective expression: O<index> <sense>
                 // sense: 0 = minimize, 1 = maximize
@@ -1036,7 +1109,12 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                 if nl_obj_exprs[index].is_some() {
                     return Err(malformed("second expression of an objective", line));
                 }
-                nl_obj_exprs[index] = Some(parse_expr(&mut reader, &mut arena, &var_nodes)?);
+                let value = parse_expr(&mut reader, &mut arena, &mut names)?;
+                let (body, defs) = names.conditions.number(&mut arena, value)?;
+                nl_obj_exprs[index] = Some(body);
+                if index == 0 {
+                    hold.extend(defs);
+                }
             }
             b'x' => {
                 // Initial point: x<count>. An out-of-range column cannot be represented;
@@ -1113,28 +1191,44 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                 // .nl numbers defined vars sequentially from n_vars, matching
                 // var_nodes' next slot. Any other index would silently mis-map
                 // later references.
-                if vi != var_nodes.len() {
+                if vi != names.vars.len() {
                     return Err(NlParseError::Parse(format!(
                         "defined variable V{vi} is out of sequence (expected index {})",
-                        var_nodes.len()
+                        names.vars.len()
                     )));
                 }
                 let n_linear = reader.count(part(1)?)?;
-                let linear = reader.pairs(n_linear, var_nodes.len(), "`V` segment")?;
+                let linear = reader.pairs(n_linear, names.vars.len(), "`V` segment")?;
                 // The nonlinear body may reference earlier defined vars.
-                let body = parse_expr(&mut reader, &mut arena, &var_nodes)?;
-                let lin_part = build_linear(&linear, &mut arena, &var_nodes);
+                let body = parse_expr(&mut reader, &mut arena, &mut names)?;
+                if linear.iter().all(|&(_, coeff)| coeff == 0.0) {
+                    names.vars.push(body);
+                    continue;
+                }
+                let (body, mut defs) = names.conditions.number(&mut arena, body)?;
+                let mut nodes = BTreeMap::new();
+                for &(vi, _) in &linear {
+                    let (node, of_node) =
+                        (names.conditions).number(&mut arena, names.vars[vi].clone())?;
+                    nodes.insert(vi, node);
+                    defs.extend(of_node);
+                }
+                let linear = build_linear(&linear, &mut arena, |vi| nodes[&vi])
+                    .expect("a coefficient that is not zero");
                 // Dropping a zero-constant body keeps a purely-linear defined var clean.
-                let defined_expr = match lin_part {
-                    Some(lin) if is_zero_constant(&arena, body) => lin,
-                    Some(lin) => arena.intern(ExprNode::BinaryOp {
+                let defined = if is_zero_constant(&arena, body) {
+                    linear
+                } else {
+                    arena.intern(ExprNode::BinaryOp {
                         op: BinOp::Add,
                         left: body,
-                        right: lin,
-                    }),
-                    None => body,
+                        right: linear,
+                    })
                 };
-                var_nodes.push(defined_expr);
+                names.vars.push(Value {
+                    is: Is::Number(defined),
+                    defs,
+                });
             }
             b'S' => {
                 // Suffix: S<kind> <count> <name>, then `count` lines `<index> <value>`.
@@ -1164,8 +1258,11 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                     reader.next_line()?;
                 }
             }
-            // A function that an expression may call: such an expression is refused.
-            b'F' => {}
+            b'F' => {
+                // Imported function: F<index> <type> <number of arguments> <name>
+                let index = parse_usize(part(0)?)?;
+                names.functions.insert(index, part(3)?.to_string());
+            }
             _ => {
                 return Err(NlParseError::Parse(format!(
                     "unknown segment, or an entry past the count of one: '{line}'"
@@ -1189,6 +1286,7 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
             given(&nl_obj_exprs),
             "nonlinear objectives",
         ),
+        (header.n_logical, logical.len(), "logical constraints"),
     ] {
         if read < said {
             return Err(NlParseError::Parse(format!(
@@ -1213,7 +1311,7 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     // Build objective expression: nonlinear + linear parts.
     let obj_expr = {
         let nl_part = nl_obj_exprs[0];
-        let lin_part = build_linear(&g_terms[0], &mut arena, &var_nodes);
+        let lin_part = build_linear(&g_terms[0], &mut arena, |vi| var_nodes[vi]);
 
         match (nl_part, lin_part) {
             (Some(nl), Some(lin)) => {
@@ -1239,7 +1337,7 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
     let mut complementarities: Vec<ComplementarityRepr> = Vec::new();
     for ci in 0..n_constraints {
         let nl_part = nl_con_exprs[ci];
-        let lin_part = build_linear(&j_terms[ci], &mut arena, &var_nodes);
+        let lin_part = build_linear(&j_terms[ci], &mut arena, |vi| var_nodes[vi]);
 
         let body_expr = match (nl_part, lin_part) {
             (Some(nl), Some(lin)) => {
@@ -1351,6 +1449,31 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
         });
     }
 
+    let Names { conditions, .. } = names;
+    conditions.check_depth()?;
+    for (index, &kind) in conditions.kinds.iter().enumerate().skip(n_vars) {
+        let (lb, ub) = match kind {
+            VarType::Binary => (0.0, 1.0),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        variables.push(VarInfo {
+            name: format!("x{index}"),
+            var_type: kind,
+            offset: index,
+            size: 1,
+            shape: vec![],
+            lb: vec![lb],
+            ub: vec![ub],
+        });
+    }
+    let refusal = match logical.is_empty() {
+        true => conditions.refusal,
+        false => Some(logical_constraint()),
+    };
+    hold.extend(logical.into_values());
+    hold.sort_unstable();
+    hold.dedup();
+
     // Construction is complete: drop the intern table so downstream passes that
     // append nodes via `arena.add` (presolve, reformulation) see plain, unshared
     // append semantics — no lingering hash-consing behavior.
@@ -1361,8 +1484,8 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
         objective: obj_expr,
         objective_sense: obj_sense,
         constraints,
+        n_vars: variables.len(),
         variables,
-        n_vars,
     };
     // One entry per column, ordered. The segment is a write sequence, so a
     // repeated column takes its LAST value; `sort_by_key` is stable, which keeps
@@ -1381,6 +1504,10 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
         complementarities,
         initial_point: unique,
         suffixes,
+        conditions: conditions.nodes,
+        hold,
+        own_vars: n_vars,
+        refusal,
     })
 }
 
@@ -1453,6 +1580,26 @@ impl<'a> BinCursor<'a> {
         Ok(b)
     }
 
+    fn read_i16(&mut self) -> Result<i16, NlParseError> {
+        Ok(i16::from_le_bytes([self.read_byte()?, self.read_byte()?]))
+    }
+
+    /// A text with its length before it.
+    fn read_text(&mut self) -> Result<String, NlParseError> {
+        let length = usize::try_from(self.read_i32()?).unwrap_or(usize::MAX);
+        let end = self.pos.checked_add(length);
+        let Some(bytes) = end.and_then(|end| self.bytes.get(self.pos..end)) else {
+            return Err(NlParseError::UnexpectedEof);
+        };
+        self.pos += length;
+        match std::str::from_utf8(bytes) {
+            Ok(text) if !text.contains(['\n', '\r']) => Ok(text.to_string()),
+            _ => Err(NlParseError::Parse(
+                "a name that is not one line of text".to_string(),
+            )),
+        }
+    }
+
     fn read_i32(&mut self) -> Result<i32, NlParseError> {
         if self.pos + 4 > self.bytes.len() {
             return Err(NlParseError::UnexpectedEof);
@@ -1484,6 +1631,11 @@ fn fmt_f64(v: f64) -> String {
     }
 }
 
+fn operand_count(count: i32, of: &str) -> Result<usize, NlParseError> {
+    usize::try_from(count)
+        .map_err(|_| NlParseError::Parse(format!("negative operand count {count} for {of}")))
+}
+
 /// Transcode one binary expression into text lines appended to `out`.
 fn transcode_expr(cur: &mut BinCursor<'_>, out: &mut String) -> Result<(), NlParseError> {
     // Operands to come of all the operators that are open.
@@ -1494,6 +1646,17 @@ fn transcode_expr(cur: &mut BinCursor<'_>, out: &mut String) -> Result<(), NlPar
         out.push(marker as char);
         match marker {
             b'n' => out.push_str(&fmt_f64(cur.read_f64()?)),
+            b's' => out.push_str(&cur.read_i16()?.to_string()),
+            b'l' => out.push_str(&cur.read_i32()?.to_string()),
+            b'h' => {
+                let text = cur.read_text()?;
+                out.push_str(&format!("{}:{text}", text.len()));
+            }
+            b'f' => {
+                let (index, count) = (cur.read_i32()?, cur.read_i32()?);
+                out.push_str(&format!("{index} {count}"));
+                left += operand_count(count, "a function")?;
+            }
             b'v' => out.push_str(&cur.read_i32()?.to_string()),
             b'o' => {
                 let opcode = cur.read_i32()?;
@@ -1504,16 +1667,10 @@ fn transcode_expr(cur: &mut BinCursor<'_>, out: &mut String) -> Result<(), NlPar
                         // n-ary: count then that many operands.
                         let count = cur.read_i32()?;
                         out.push_str(&format!("\n{count}"));
-                        usize::try_from(count).map_err(|_| {
-                            NlParseError::Parse(format!(
-                                "negative operand count {count} for o{opcode}"
-                            ))
-                        })?
+                        operand_count(count, &format!("o{opcode}"))?
                     }
                 };
             }
-            // 'f' = defined-function call (o-style): fN k args — not currently emitted
-            // by the models we target; refuse loudly rather than mis-walk the stream.
             other => {
                 return Err(NlParseError::Parse(format!(
                     "unexpected binary expression marker 0x{other:02x} ('{}')",
@@ -1562,6 +1719,16 @@ fn transcode_binary_body(
                 let idx = cur.read_i32()?;
                 out.push_str(&format!("C{idx}\n"));
                 transcode_expr(&mut cur, out)?;
+            }
+            b'L' => {
+                let idx = cur.read_i32()?;
+                out.push_str(&format!("L{idx}\n"));
+                transcode_expr(&mut cur, out)?;
+            }
+            b'F' => {
+                let [idx, kind, args] = [cur.read_i32()?, cur.read_i32()?, cur.read_i32()?];
+                let name = cur.read_text()?;
+                out.push_str(&format!("F{idx} {kind} {args} {name}\n"));
             }
             b'O' => {
                 let idx = cur.read_i32()?;
@@ -1767,7 +1934,7 @@ fn transcode_binary_nl(bytes: &[u8]) -> Result<String, NlParseError> {
 /// than a confusing UTF-8 decode error, since binary bodies embed raw IEEE-754
 /// doubles that are not valid UTF-8).
 pub fn parse_nl_file(path: &str) -> Result<ModelRepr, NlParseError> {
-    parse_nl_file_full(path).map(|parsed| parsed.model)
+    parse_nl_file_full(path)?.plain().map(|parsed| parsed.model)
 }
 
 /// Parse a .nl file, returning the model together with any complementarity
@@ -1776,7 +1943,8 @@ pub fn parse_nl_file(path: &str) -> Result<ModelRepr, NlParseError> {
 pub fn parse_nl_file_with_complementarity(
     path: &str,
 ) -> Result<(ModelRepr, Vec<ComplementarityRepr>), NlParseError> {
-    parse_nl_file_full(path).map(|parsed| (parsed.model, parsed.complementarities))
+    let parsed = parse_nl_file_full(path)?.plain()?;
+    Ok((parsed.model, parsed.complementarities))
 }
 
 /// Parse a `.nl` file (text or binary) into a [`ParsedNl`]. Binary input is
@@ -1790,18 +1958,26 @@ pub fn parse_nl_file_full(path: &str) -> Result<ParsedNl, NlParseError> {
 
 /// [`parse_nl_file_full`] on the contents of a file.
 pub fn parse_nl_bytes(bytes: &[u8]) -> Result<ParsedNl, NlParseError> {
+    parse_nl_bytes_with(bytes, &[])
+}
+
+/// [`parse_nl_with`] on the contents of a file, text or binary.
+pub fn parse_nl_bytes_with(
+    bytes: &[u8],
+    functions: &[(&str, OperatorId)],
+) -> Result<ParsedNl, NlParseError> {
     // Detect the format from the first non-whitespace byte: 'b' = binary (David
     // Gay's binary .nl encoding), 'g' = text/ASCII. Binary is transcoded into the
     // equivalent text token stream and then parsed by the same text parser, so the
     // two encodings of one model build byte-identical `ModelRepr`s.
     if let Some(b'b') = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
         let text = transcode_binary_nl(bytes)?;
-        return parse_nl_full(&text);
+        return parse_nl_with(&text, functions);
     }
 
     let content = std::str::from_utf8(bytes)
         .map_err(|e| NlParseError::Parse(format!("not valid UTF-8 text .nl ({e})")))?;
-    parse_nl_full(content)
+    parse_nl_with(content, functions)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -2840,7 +3016,7 @@ mod tests {
         // `x >= 5 or x <= 2`, with and without the count in the header.
         let rows = "J0 1\n0 1\nL0\no20\no28\nv0\nn5\no23\nv0\nn2\n";
         let text = SMALL.replace("J0 1\n0 1\n", rows);
-        assert!(refused(&text).contains("logical constraints"));
+        assert!(refused(&text).contains("`L` segment"));
         let text = text.replace(" 1 1 1 0 0\n", " 1 1 1 0 0 1\n");
         assert!(refused(&text).contains("logical constraints"));
     }

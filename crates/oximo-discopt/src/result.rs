@@ -1,7 +1,7 @@
 //! Outcomes of the solver as a result of oximo.
 
 use crate::expression::rounding;
-use crate::solve::{Clock, Engine, Solved};
+use crate::solve::{Clock, Engine};
 use crate::translate::{Problem, Resident};
 use crate::{backend, Discopt, DiscoptOptions};
 use discopt_solver::{ModelError, Outcome, SolveStatus};
@@ -15,20 +15,19 @@ use oximo_solver::{
 /// Below this a norm has no direction.
 const APEX: f64 = 1e-9;
 
-/// The result of `solved`, which `engine` found for `model`. `result` holds the parameters the
+/// The result of `outcomes`, which `engine` found for `model`. `result` holds the parameters the
 /// model was read with.
 pub(crate) fn collect(
     model: &ModelCore,
     engine: &mut Engine,
-    mut solved: Solved,
+    outcomes: Vec<Outcome>,
     mut result: SolverResult,
     opts: &DiscoptOptions,
     clock: Clock,
 ) -> Result<SolverResult, SolverError> {
     use TerminationStatus as T;
-    let mut notes: Vec<String> = solved.note.take().into_iter().collect();
-    let outcomes = solved.outcomes.clone();
-    let (problem, resident) = engine.model_of(&mut solved);
+    let mut notes: Vec<String> = Vec::new();
+    let (problem, resident) = engine.last();
     let best = &outcomes[0];
     result.termination = termination(best);
     result.raw_status = Some(best.status.name().into());

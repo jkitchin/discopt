@@ -23,6 +23,7 @@ mod cases;
 mod certificate;
 mod columns;
 mod complementarity;
+mod conditions;
 mod cones;
 mod cut_proofs;
 mod cuts;
@@ -156,6 +157,7 @@ use discopt_core::bnb::outer_approx::{OaHook, OaRound};
 use discopt_core::bnb::pattern_bounds::{self, PatternBounds};
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::root_cuts;
+use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_solve::LocalSolver as _;
 use discopt_core::bnb::spatial_solve::{
     box_centre, check_nesting, first_point, root_box, solve_spatial_with,
@@ -666,9 +668,15 @@ fn without_value(model: &ModelRepr, opts: &SolveOptions) -> bool {
 
 fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let mut answer = by_method(model, opts)?;
+    // The search from the moved point goes on from the tree of the first one.
+    let memory = opts.memory.clone();
+    let own = SolveOptions {
+        memory: memory.or_else(|| (!linear::is_linear(model)).then(SearchMemory::of_trees)),
+        ..opts.clone()
+    };
+    let mut answer = by_method(model, &own)?;
     if let Some(p) = point_on_rows(model, &answer, opts) {
-        answer = again_from(p, model, answer, &remaining(opts, started));
+        answer = again_from(p, model, answer, &remaining(&own, started));
     }
     let open = answer.status == SolveStatus::Unresolved && answer.x.is_none();
     if open && without_value(model, opts) {
@@ -712,6 +720,9 @@ fn point_on_rows(model: &ModelRepr, s: &Solution, opts: &SolveOptions) -> Option
 /// The cutoff of `first` was a value that no point on the rows has, and it cut them off. The
 /// tree keeps its rows to a tolerance as well and may never come near the value of `p`, so the
 /// search has a number of nodes and `first` stands where they do not do.
+///
+/// It begins with the leaves of the tree of `first` where [`SolveOptions::memory`] has them: a
+/// bound that closes the gap on `p` too is not proved twice (#2610).
 fn again_from(
     p: CheckedPoint,
     model: &ModelRepr,
@@ -724,9 +735,11 @@ fn again_from(
         start: Some(p.x),
         on_the_way: true,
         first_point: None,
-        memory: None,
         ..opts.clone()
     };
+    if let Some(memory) = &own.memory {
+        memory.turn();
+    }
     if own.max_nodes == 0 || own.time_limit.is_some_and(|t| t.is_zero()) {
         return first;
     }

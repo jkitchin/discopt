@@ -92,8 +92,8 @@ impl Solver for DiscoptPersistent {
         }
         self.of = Some(model.id());
         let count = opts.solutions.unwrap_or(1);
-        let solved = self.engine.solve(problem, opts, clock, count)?;
-        let collected = collect(model, &mut self.engine, solved, result, opts, clock);
+        let outcomes = self.engine.solve(problem, opts, clock, count)?;
+        let collected = collect(model, &mut self.engine, outcomes, result, opts, clock);
         if collected.is_err() {
             self.reset();
         }

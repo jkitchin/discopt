@@ -49,7 +49,7 @@ A model with something else in it is an error that names it, before any solve:
 - **Semi-variables** are 0 or in `[max(threshold, lower), upper]`. A fixed one has its value,
   0 included.
 - **Indicators and ordered sets** need no big-M from you. Where a row has no finite bound
-  the solver looks at the cases one by one, which is slower.
+  the solver branches on the switch or the set instead, which is slower.
 - **The value of a function** is that of its exact argument. `log 0` and `1 / 0` have none, so
   a point with one is not feasible.
 

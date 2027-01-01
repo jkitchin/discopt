@@ -305,10 +305,7 @@ fn choices_without_finite_bounds() {
     variable!(m, x >= 0.0);
     indicator_constraint!(m, off, b == 0 => x <= 1.0);
     objective!(m, Max, x - x * x * 0.01 - 30.0 * b);
-    let r = solve(&m);
-    assert_eq!(r.termination, T::Optimal);
-    close(r.objective().unwrap(), 0.99);
-    assert!(r.raw_log.unwrap().contains("cases"));
+    close(best(&m), 0.99);
 
     let m = Model::untyped("open set");
     variable!(m, x >= 0.0);

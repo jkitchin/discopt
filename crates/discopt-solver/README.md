@@ -64,7 +64,9 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   tangent plane criterion: the balances are priced at the multipliers of the best point, and
   each phase is searched on the faces of its box only.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
-  as they are (`solve_nl`), with complementarity constraints and SOS sets.
+  as they are (`solve_nl`), with complementarity constraints, SOS sets, logical constraints
+  (and, or, not, implication, counts, all different), `if` and the remainder. Functions that a
+  `.nl` file imports are given by the caller (`ModelFile::read_with`).
 
 Models written with the modeling library [oximo](https://crates.io/crates/oximo) go through
 [`oximo-discopt`](https://github.com/jkitchin/discopt/tree/main/crates/oximo-discopt).

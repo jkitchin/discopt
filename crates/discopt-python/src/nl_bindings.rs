@@ -18,6 +18,7 @@ use crate::expr_bindings::PyModelRepr;
 #[pyfunction]
 pub fn parse_nl_file(path: &str) -> PyResult<PyModelRepr> {
     let parsed = nl_parser::parse_nl_file_full(path)
+        .and_then(nl_parser::ParsedNl::plain)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e}")))?;
     Ok(PyModelRepr::from_parsed_nl(parsed))
 }
@@ -32,6 +33,7 @@ pub fn parse_nl_file(path: &str) -> PyResult<PyModelRepr> {
 #[pyfunction]
 pub fn parse_nl_string(content: &str) -> PyResult<PyModelRepr> {
     let parsed = nl_parser::parse_nl_full(content)
+        .and_then(nl_parser::ParsedNl::plain)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyValueError, _>(format!("{e}")))?;
     Ok(PyModelRepr::from_parsed_nl(parsed))
 }
