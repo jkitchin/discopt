@@ -723,6 +723,10 @@ pub struct Extra {
     /// these narrower ends of their own (`docs/dev/performance/3042-ratios.md`). Read by the
     /// solver crate.
     pub ratios: bool,
+    /// A continuous quadratic model in which no product joins more than two variables is tried with
+    /// one local solve and the exact least value of its Lagrangian
+    /// (`docs/dev/performance/3045-pairs.md`). Read by the solver crate.
+    pub pairs: bool,
 }
 
 impl Default for Extra {
@@ -745,13 +749,14 @@ impl Default for Extra {
             timestep: true,
             stages: true,
             ratios: true,
+            pairs: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 18] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -769,6 +774,7 @@ impl Extra {
         "timestep",
         "stages",
         "ratios",
+        "pairs",
     ];
 
     /// The switch of the method called `name`.
@@ -791,6 +797,7 @@ impl Extra {
             "timestep" => Some(&mut self.timestep),
             "stages" => Some(&mut self.stages),
             "ratios" => Some(&mut self.ratios),
+            "pairs" => Some(&mut self.pairs),
             _ => None,
         }
     }

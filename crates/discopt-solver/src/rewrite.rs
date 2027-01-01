@@ -21,6 +21,7 @@
 //!   per side ([`crate::complementarity`]).
 //! - A product `x_i t^-q` of a term of the sum `t` with a pole at `t = 0`, over the share
 //!   `x_i / t` ([`crate::shares`]).
+//! - A term that an equation of two terms makes shorter ([`crate::twins`]).
 //!
 //! The arithmetic is exact but for two things in the terms with logarithms: `log k` of a
 //! number is a floating-point value, and what decimal data leave where they should cancel
@@ -148,6 +149,8 @@ pub(crate) struct Rewritten {
     zeros: Vec<Zero>,
     /// The shares that no row defines.
     loose: Vec<usize>,
+    /// The same without rows written shorter by others, if there are such.
+    plain: Option<ModelRepr>,
 }
 
 impl Rewritten {
@@ -162,11 +165,33 @@ impl Rewritten {
     }
 
     fn written(model: &ModelRepr, deadline: Option<Instant>, all: bool) -> Option<Rewritten> {
+        let less = crate::twins::shorter(model);
+        let plain = Self::with_rows(model, None, deadline, all);
+        if less.is_none() {
+            return plain;
+        }
+        let mut out = Self::with_rows(model, less, deadline, all)?;
+        let plain = plain.map_or_else(|| model.clone(), |p| p.model().clone());
+        let same = plain.n_vars == out.model().n_vars
+            && plain.constraints.len() == out.model().constraints.len();
+        out.plain = same.then_some(plain);
+        Some(out)
+    }
+
+    /// `model` with the rules of this module, its rows written shorter as in `less` first.
+    fn with_rows(
+        model: &ModelRepr,
+        less: Option<ModelRepr>,
+        deadline: Option<Instant>,
+        all: bool,
+    ) -> Option<Rewritten> {
         if model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
-        let (mut whole, mut more) = as_pairs(model).unwrap_or_else(|| (model.clone(), Vec::new()));
-        let mut paired = whole.arena.len() > model.arena.len();
+        let shorter = less.is_some();
+        let own = less.as_ref().unwrap_or(model);
+        let (mut whole, mut more) = as_pairs(own).unwrap_or_else(|| (own.clone(), Vec::new()));
+        let mut paired = shorter || whole.arena.len() > own.arena.len();
         let sides = more.len();
         let (mut zeros, mut loose) = (Vec::new(), Vec::new());
         if let Some(shared) = as_shares(&whole, deadline) {
@@ -254,11 +279,18 @@ impl Rewritten {
             shares,
             zeros,
             loose,
+            plain: None,
         })
     }
 
     pub(crate) fn model(&self) -> &ModelRepr {
         self.lowered.model()
+    }
+
+    /// What the local solver is to read for [`Self::model`]. Rows that others make shorter are for
+    /// the bound: it may converge on those as they were and not on these (`gancns`).
+    pub(crate) fn for_local(&self) -> Option<&ModelRepr> {
+        self.plain.as_ref()
     }
 
     /// `opts` for [`Self::model`]: the caller's points with the columns it does not have.
@@ -643,12 +675,12 @@ fn factors(arena: &ExprArena, root: ExprId) -> (Q, Vec<ExprId>) {
 }
 
 /// `q` as a number, if it has one that is not zero for a `q` that is not.
-fn written(q: &Q) -> Option<f64> {
+pub(crate) fn written(q: &Q) -> Option<f64> {
     let v = q.to_f64()?;
     (v.is_finite() && (v != 0.0 || q.is_zero())).then_some(v)
 }
 
-fn scaled(arena: &mut ExprArena, by: f64, id: ExprId) -> ExprId {
+pub(crate) fn scaled(arena: &mut ExprArena, by: f64, id: ExprId) -> ExprId {
     crate::model::scaled(arena, by, id)
 }
 

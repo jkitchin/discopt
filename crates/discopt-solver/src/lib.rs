@@ -33,6 +33,7 @@ mod cuts_tests;
 mod debug_tests;
 mod direct;
 mod disjunct;
+mod dyadic;
 mod eliminate;
 mod exact_sums;
 #[cfg(test)]
@@ -66,6 +67,7 @@ mod once;
 mod one_sided;
 mod outer;
 mod outer_point;
+mod pairs;
 mod pieces;
 mod piecewise;
 mod polar;
@@ -96,6 +98,7 @@ mod tasks;
 mod thin;
 mod through;
 mod timestep;
+mod twins;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -1280,6 +1283,18 @@ fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
 
 fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    // Before anything that reads all of a large model again.
+    if let Some(first) = pairs::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.pairs = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
     if let Some(first) = made_smaller(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -1514,10 +1529,21 @@ fn search_as_is(
     opts: &SolveOptions,
     rewrite: bool,
 ) -> Result<Solution, BuildRefusal> {
+    search_with(model, None, opts, rewrite)
+}
+
+/// [`search_as_is`], with a form of `model` that the local solver is to read, if that is another:
+/// with the same variables and a row for each of its rows.
+fn search_with(
+    model: &ModelRepr,
+    for_local: Option<&ModelRepr>,
+    opts: &SolveOptions,
+    rewrite: bool,
+) -> Result<Solution, BuildRefusal> {
     check_nesting(model)?;
     let started = Instant::now();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
-    let mut local = PounceLocal::new(model)
+    let mut local = PounceLocal::new(for_local.unwrap_or(model))
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
         .map_err(refusal(RefusalKind::Option))?;
@@ -1726,8 +1752,14 @@ fn then_search(
         first.status = SolveStatus::NodeLimit;
         return first;
     }
-    let Ok(second) = second(&rest) else {
-        return first;
+    let second = match second(&rest) {
+        Ok(second) => second,
+        Err(why) => {
+            if why.kind == RefusalKind::Deadline && first.status == SolveStatus::Unresolved {
+                first.status = SolveStatus::TimeLimit;
+            }
+            return first;
+        }
     };
     let mut both = combine(first, second, sense);
     // The bound of the one may meet the point of the other.
@@ -1778,9 +1810,21 @@ fn by_the_tree(
         return spatial(model, &remaining(opts, started), local);
     };
     // A number of the rewritten model may be too large for the search.
-    let rest = other.with_points(remaining(opts, started));
+    let mut rest = other.with_points(remaining(opts, started));
     let part = (within("rewritten"), other.stands_for(model));
-    let found = search_as_is(other.model(), &rest, false);
+    // Rows as they were can close a side that the shorter ones leave open.
+    let wide = other.for_local();
+    let closed = wide.and_then(|w| closed_sides(w, &rest));
+    let narrow = closed.map(|found| {
+        let (own, moved) = on_box(other.model(), found, rest.clone());
+        rest = SolveOptions {
+            time_limit: remaining(opts, started).time_limit,
+            ..moved
+        };
+        own
+    });
+    let _form = (narrow.as_ref()).map(|own| stands_as_it_is(own, other.model()));
+    let found = search_with(narrow.as_ref().unwrap_or(other.model()), wide, &rest, false);
     drop(part);
     match found {
         Ok(found) => Ok(other.judge(found, opts, deadline)),

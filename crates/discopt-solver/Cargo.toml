@@ -25,6 +25,7 @@ pounce-rs = { version = "0.25.0", features = ["convex"] }
 pounce-solve-report = "0.25.0"
 # Exact arithmetic for the ray behind an "unbounded" answer; discopt-core's versions.
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std"] }
+num-bigint = "0.4"
 num-traits = "0.2"
 # `erf`, which the standard library lacks; the version discopt-core evaluates it with.
 libm = "0.2"

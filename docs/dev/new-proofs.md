@@ -2,7 +2,7 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2027-01-01. **45 models, 42 of them by discopt itself.**
+2027-01-01. **47 models, 44 of them by discopt itself.**
 
 | models | value | best listed bound | method, and its section in `performance-plan.md` or its record | time |
 |---|---|---|---|---|
@@ -24,6 +24,8 @@ it is proved to that gap here. In every case the value is the one already listed
 | `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, [stages](performance/3042-stages.md) | 0.5, 0.9, 1.6, 6.2 s |
 | `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, [ratios](performance/3042-ratios.md) | 0.15, 0.25, 0.50 s |
 | `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 2.7 s |
+| `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3045-two-term-rows.md) | 0.8 s |
+| `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3045-pairs.md) | 15.5 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
@@ -51,6 +53,10 @@ How each was checked, besides the solver's own proof:
 - `camshape`: a recursion in exact rationals from the `.gms` text, one step for each radius: -4.278500232993, -4.275688478926
   and -4.274274141954. The values listed for `400` and `800` are lower than these by 2e-6 and 8e-6 (relative), as their points
   miss some rows by the tolerance.
+- `hvycrash`: the point in arithmetic with 40 digits from the text of the model (no row off by more than 3.3e-14), and by hand
+  from two rows that every step adds exactly -0.00437, 50 times.
+- `cont6-qq`: a second program (Python, double precision) from the `.gms` text, with multipliers by a linear solve at the listed
+  point and the least value of each pair in closed form: 1.3119964795.
 - `hadamard`: one program; the values agree with the maximal determinants in OEIS A003432.
 
 Not new to mathematics: the maximal determinants are known. That a planner's problem with concave production is convex,

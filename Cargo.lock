@@ -201,6 +201,7 @@ dependencies = [
  "discopt-core",
  "libc",
  "libm",
+ "num-bigint",
  "num-rational",
  "num-traits",
  "pounce-nl",
