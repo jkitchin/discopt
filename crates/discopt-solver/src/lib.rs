@@ -93,6 +93,7 @@ mod tables;
 mod tasks;
 mod thin;
 mod through;
+mod timestep;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -1572,6 +1573,7 @@ fn search_as_is(
         let first = switched::solve(model, &rest, &mut local)
             .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
             .or_else(|| linked::solve(model, &rest, &mut local, look))
+            .or_else(|| timestep::solve(model, &remaining(opts, started), &mut local))
             .or_else(|| one_sided::solve(model, &remaining(opts, started), &mut local));
         let Some(first) = first else {
             return by_the_tree(model, &remaining(opts, started), &mut local);

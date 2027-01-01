@@ -713,6 +713,10 @@ pub struct Extra {
     /// presses on, is tried with a bound from the multipliers of its best point
     /// (`docs/dev/performance-plan.md`, section 315). Read by the solver crate.
     pub one_sided: bool,
+    /// A continuous model in which one variable only sets the scale of others, such as a time step,
+    /// is tried without it, with a bound from the multipliers of its best point
+    /// (`docs/dev/performance-plan.md`, section 317). Read by the solver crate.
+    pub timestep: bool,
 }
 
 impl Default for Extra {
@@ -732,13 +736,14 @@ impl Default for Extra {
             faces: true,
             semidefinite: true,
             one_sided: true,
+            timestep: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 14] = [
+    pub const NAMES: [&'static str; 15] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -753,6 +758,7 @@ impl Extra {
         "faces",
         "semidefinite",
         "one_sided",
+        "timestep",
     ];
 
     /// The switch of the method called `name`.
@@ -772,6 +778,7 @@ impl Extra {
             "faces" => Some(&mut self.faces),
             "semidefinite" => Some(&mut self.semidefinite),
             "one_sided" => Some(&mut self.one_sided),
+            "timestep" => Some(&mut self.timestep),
             _ => None,
         }
     }

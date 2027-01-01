@@ -1804,6 +1804,7 @@ impl Model {
     /// | `faces` | 1 | 0 searches the box of a nonconvex model with at most 8 continuous variables also where all of it grows with a power of a factor on them, and so the faces of the box would do |
     /// | `semidefinite` | 1 | 0 tries no semidefinite relaxations on a quadratic model that is given in polar coordinates, as `v w cos(s - t)`, or has quadratic parts that 0/1 variables switch on |
     /// | `one_sided` | 1 | 0 tries no bound from the convex sides of the rows alone, at the multipliers of the best point, on a model whose equations have one each |
+    /// | `timestep` | 1 | 0 does not divide out a variable that only sets the scale of others, such as the step in a model of the least time |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

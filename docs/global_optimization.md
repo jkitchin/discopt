@@ -376,6 +376,14 @@ fraction of the allowed gap. Production functions count as concave with their ex
 printed, with 15 digits, and the bound has room for what those add up to above 1. The option
 `one_sided` of the Rust solver switches the step off.
 
+In a model of the least time the length `h` of a step is a variable, and it multiplies every rate:
+`v[k+1] == v[k] + h*a*cos(u[k])`. If each row keeps its form when the other variables are measured in powers of
+`h`, as speeds in `h` and positions in `h**2`, then `h` can be divided out, and only the ends of the path still
+read it. Where every term reads one variable after that, the rows are priced at the multipliers of the best point
+and each variable goes to its least value by itself. This often is the whole proof
+(`without h as a factor, at the multipliers of the best point: bound ..`), for 400 steps too. That `h` cannot
+be close to 0 is shown first. The option `timestep` of the Rust solver switches the step off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

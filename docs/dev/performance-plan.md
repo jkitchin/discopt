@@ -34234,7 +34234,40 @@ A panel before the search from the root was added had 503 and 507 optimal. Three
 
 *Looked at next*: the hanging chains `chain50` to `chain400` (97 % open) are linked stage by stage by one number, the height, and by one row over all, the length. With that row priced, dynamic programming over the height gives at most 4.69 for `chain50` with the best price of several, and 4.41 at the multipliers of the best point, for 5.0723: another path is better once the length costs the same everywhere. So the length has to be a second state. Not built.
 
-Two entry experiments outside the solver show a way for two other groups of chains in time. Neither is built, and none of these models is counted as proved.
+Two entry experiments outside the solver show a way for two other groups of chains in time. The second is built since (section 317), the first is not, and `catmix` is not counted as proved.
 
 - `catmix100` to `catmix800` (listed bounds 38 % to 3,000 % from the best point): for given controls the two states follow linear dynamics, so the least cost to come from a state is a minimum of linear functions: concave, homogeneous, and with that a function of one ratio. Chords of it on a grid lie below it, and dynamic programming gives -0.0480708, -0.0480604, -0.0480579 and -0.0480577 in 3, 8, 10 and 13 s, for best known values of -0.0480694, -0.0480591, -0.0480565 and -0.0480558: 2.6e-5 to 3.8e-5 apart. The control was sampled at 101 to 401 values, so these are estimates until the values in between are covered.
 - `lnts50` to `lnts400` (0.3 to 0.5 % open for all but the first): minimal time with a free step `h`. Speeds over `h` and heights over `h^2` have linear dynamics in the cosines and sines of the angles, and three end conditions in `s = 1/h` remain: `100 sum w_k cos u_k = 45 s`, `100 sum w_k sin u_k = 0`, `100 sum W_k sin u_k = 5 s^2`. At given prices each angle is chosen by itself, and the bound on `s` is the root of a quadratic. It is within 1e-8 of the best known time on all four.
+
+## 317. A time step that multiplies everything: divide it out (2027-01-01)
+
+*Question*: `lnts50` to `lnts400` ask for the least time `N h` in which a push in a free direction brings a body to a given height and speed. A local solver has the answer at once. The search splits `h` and every state, 2 `N` products `h v` and `h cos u` each keep a gap, and after 15 s `lnts50` is still at 0.453 for 0.5547. Listed bounds are 0.3 to 0.5 % away for the three larger ones.
+
+*Structure*: give every variable a degree, `h` the degree 1. If all terms of each row have one degree, `x_j = (h/H)^d_j z_j` turns the row into a power of `h/H` times the same row at `h = H`. Speeds have the degree 1, heights 2, angles 0. No product with `h` is left, and the ends of variables become rows: `v_N = 45` is `z = 45 H/h`. Every term then reads one variable.
+
+*Entry experiment*: the bound in closed form is within 1e-8 of the best known value on all four (section 316, at the end). How many models have this form: of 1,609 in the library, 1,392 could be looked at, and 15 in about ten families fall apart into single variables when one is divided out and did not before. Most are small and long solved.
+
+*Built* (`discopt-solver/src/timestep.rs`, option `timestep`), for continuous models:
+
+1. *Degrees*: products are multiplied out, and each row gives linear equations in the degrees. They are solved by what follows from `h`, with one open number at a time where nothing does. Where it stays open it takes the value that leaves most ends of variables as they are. Degrees are multiples of 1/4, so that nothing in them is rounded, and no coefficient of a row is rounded either.
+2. *`h` is not 0*: below half of its value at the best point (or a quarter, and so on to 2^-12) bound tightening has to find the model empty. Without that there is no bound.
+3. *Prices*: from a local solve of the new model in a neighbourhood of the best point, and by least squares if that does not converge. For a linear variable between its ends, the slope has to be 0: one row each takes up what is left of it, as in section 315.
+4. *Bound*: first the look at 400 points of every function from section 316. If that is 5 % away the step ends. Then each variable goes to its least value in a small search, within what can still be better than the best point.
+
+*Measured*, one thread, 30 s: `lnts50` 0.6 s, `lnts100` 1.2 s, `lnts200` 2.2 s, `lnts400` 4.6 s, all proved with 833 to 6,791 nodes in the searches over one variable. Of the 1,593 models of the library that were read within 10 s (45 s for the largest), six reach the step, these four and `st_e01` and `st_e08`, which are solved before it. So the library says little about it, and 48 random models were written: 8 to 40 steps by the trapezoid or the backward Euler rule, 8 s, one thread, with the step off and on.
+
+| kind | off | on |
+|---|---|---|
+| flight with a push in any direction against a weight | 1 of 16, 125 s | 16 of 16, 3.6 s |
+| car that drives, brakes and has drag `c v^2` (degree -1) | 16 of 16, 2.5 s | 16 of 16, 3.5 s |
+| cart with a linear push and a speed limit | 16 of 16, 0.5 s | 16 of 16, 0.4 s |
+
+No bound is beyond the point of the other version (96 comparisons). For the car this bound has a real gap, as `h` enters with the wrong curvature, and the look at 400 points ends the step there.
+
+*What the random models showed*: the first version proved all four `lnts` and none of the 16 flights.
+
+- Presolve gives every state an end of 1e5 or so. Each became a row that reads `h`, and a multiplier of 1e-9 on it is a slope of 1e-4 for `h`. Only ends that hold the best point are rows now.
+- The local solver, free to go where it liked, ended at another point with a longer time. It now stays within 10 % of the best one.
+- `h` had no upper end, and its function no lower bound. What is not better than the best point is left out.
+
+*Verdict*: on by default. Three new proofs.

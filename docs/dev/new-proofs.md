@@ -2,7 +2,7 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2027-01-01. **34 models, 31 of them by discopt itself.**
+2027-01-01. **37 models, 34 of them by discopt itself.**
 
 | models | value | best listed bound | method (`performance-plan.md`) | time |
 |---|---|---|---|---|
@@ -20,6 +20,7 @@ it is proved to that gap here. In every case the value is the one already listed
 | `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 315 | 4, 13 s with four threads |
 | `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 315 | 17 to 20 s with four threads |
 | `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 316 | 0.3 s |
+| `lnts100`, `lnts200`, `lnts400` | 0.5545954, 0.5545770, 0.5545724 | 0.5529904, 0.5521987, 0.5520440 | time step divided out, 317 | 1.2, 2.2, 4.6 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
@@ -37,6 +38,9 @@ How each was checked, besides the solver's own proof:
   rationals: 5.38967211918.
 - `pricing050`: a second program from the `.gms` text, with multipliers by least squares and each variable over 400,000 cells,
   on which the second derivative bounds how far a function can go below its ends: at most -1813.82907843.
+- `lnts`: a bound in closed form. With speeds over `h` and heights over `h^2` the ends of the path are three sums of cosines
+  and sines of the angles, and at two multipliers each angle is chosen by itself. It is within 1e-8 of the value. That
+  this formula is the model was checked with every row of the `.gms` text at random points (8,400 rows).
 - `hadamard`: one program; the values agree with the maximal determinants in OEIS A003432.
 
 Not new to mathematics: the maximal determinants are known. That a planner's problem with concave production is convex,

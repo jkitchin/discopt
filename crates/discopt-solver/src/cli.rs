@@ -80,6 +80,7 @@ before discopt_options.
   faces=1             0 searches the whole box also where the model has no scale of its own
   semidefinite=1      0 leaves out the semidefinite relaxations for power flow and the like
   one_sided=1         0 leaves out the bound from the convex sides of equations
+  timestep=1          0 divides out no variable that only scales others, as a time step does
   near_points=1       0 starts no local search from a point that is nearly feasible
   plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500

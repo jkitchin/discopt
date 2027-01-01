@@ -74,6 +74,11 @@ The release procedure that produces these entries is documented in
 - **A budget over many things is solved by its prices.** If each variable stands alone once all rows are priced, it goes to its
   global minimum by itself, also where the rows are not linear. This proves `pricing050`, 15 % open until now, in 0.3 s. It
   belongs to the option `faces`.
+- **Models of the least time are proved with their time step divided out.** Where a variable only sets the scale of the others, the
+  Rust solver measures these in powers of it. No product with it is left, and the multipliers of the best point
+  make the bound. `lnts100`, `lnts200` and `lnts400` of MINLPLib, which no solver listed there has closed, take 1 to 5 s on one
+  thread, and 16 of 16 random flights with a free time step are proved where the search proved one in 8 s. The option
+  `timestep = 0` of the Rust solver switches it off.
 
 - **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
   its big-M row was refused, and is now searched case by case.
