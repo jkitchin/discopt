@@ -321,10 +321,19 @@ impl Model {
     /// remain. The list ends early at the first solve that is not `Optimal`; that outcome
     /// is its last entry (`Infeasible` when there are no more).
     ///
-    /// An integer variable needs finite bounds, given or implied. The model is as before
-    /// afterwards. The option `time_limit` holds for all of the solves together, `max_nodes`
+    /// An integer variable without finite bounds, given or implied, is slower. The model is as
+    /// before afterwards. The option `time_limit` holds for all of the solves together, `max_nodes`
     /// for each.
     pub fn solve_pool(&mut self, count: usize) -> Result<Vec<Outcome>, ModelError> {
+        self.pool_by(count, Model::solve)
+    }
+
+    /// [`solve_pool`](Self::solve_pool) with `by` for each solve.
+    fn pool_by(
+        &mut self,
+        count: usize,
+        mut by: impl FnMut(&Model) -> Result<Outcome, ModelError>,
+    ) -> Result<Vec<Outcome>, ModelError> {
         let first_added = self.constraints.len();
         let edits = self.edits;
         let begun = Instant::now();
@@ -335,7 +344,7 @@ impl Model {
                 break Ok(());
             }
             self.options.time_limit = time.map(|t| t.saturating_sub(begun.elapsed()));
-            match self.solve() {
+            match by(self) {
                 Ok(found) => out.push(found),
                 Err(why) => break Err(why),
             }
@@ -358,7 +367,32 @@ impl Model {
         }
         self.edits = edits;
         self.options.time_limit = time;
-        answer.map(|()| out)
+        if let Err(why) = answer {
+            let Some(best) = out.first() else {
+                return Err(why);
+            };
+            if let Some(log) = &self.options.log {
+                let found = out.len();
+                log.line(&format!("no more solutions after {found}: {why}"));
+            }
+            out.push(Outcome {
+                status: SolveStatus::Unresolved,
+                objective: None,
+                bound: None,
+                nodes: 0,
+                local_solves: 0,
+                nlp_iterations: 0,
+                solutions: 0,
+                time: Duration::ZERO,
+                values: None,
+                full: None,
+                steered: Vec::new(),
+                warning: None,
+                ..best.clone()
+            });
+        }
+
+        Ok(out)
     }
 
     /// Leave out every point with the integers of `values`.
@@ -702,4 +736,48 @@ fn sampled(model: &ModelRepr, opts: &SolveOptions, how: &How) -> Result<Solution
         bound_contradicted: false,
         warning: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_leaves_the_solutions_before_it() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Integer, 0.0, 9.0).unwrap();
+        m.set_objective(ObjectiveSense::Maximize, 2.0 * x).unwrap();
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let log = crate::Log::new(move |line: &str| sink.lock().unwrap().push(line.into()));
+        m.set_log(Some(log));
+        for good in 0..3 {
+            let mut calls = 0;
+            let found = m.pool_by(5, |m| {
+                calls += 1;
+                match calls > good {
+                    true => Err(ModelError::NoFiniteBound("a test".into())),
+                    false => m.solve(),
+                }
+            });
+            if good == 0 {
+                assert!(matches!(found, Err(ModelError::NoFiniteBound(_))));
+                continue;
+            }
+
+            let found = found.unwrap();
+            let values: Vec<_> = found.iter().map(|o| o.objective).collect();
+            let all = [Some(18.0), Some(16.0)];
+            assert_eq!(values, [&all[..good], &[None]].concat());
+
+            let last = &found[good];
+            assert_eq!((last.status, last.bound), (SolveStatus::Unresolved, None));
+            assert!(last.value(x).is_err());
+
+            let said = format!("no more solutions after {good}: no finite bound for a test");
+            assert!(lines.lock().unwrap().contains(&said));
+            assert_eq!(m.solve().unwrap().objective, Some(18.0));
+            assert!(m.multipliers(&found[0]).is_ok());
+        }
+    }
 }

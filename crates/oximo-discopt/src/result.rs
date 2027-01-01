@@ -55,6 +55,15 @@ pub(crate) fn collect(
             result.add_solution(primal, Some(objective));
         }
     }
+    let end = outcomes.last().expect("at least one").status;
+    if outcomes.len() > 1 && !matches!(end, SolveStatus::Optimal | SolveStatus::Infeasible) {
+        notes.push(format!(
+            "there may be more or better solutions after the first {}: the next solve ended as {}",
+            outcomes.len() - 1,
+            end.name()
+        ));
+    }
+
     result.primal_status = PrimalStatus::infer(&result.termination, result.result_count() > 0);
     result.best_bound = best.bound.filter(|b| b.is_finite()).map(|b| {
         // The objective is evaluated here, and may differ from the solver's in the last digit.
