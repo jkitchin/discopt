@@ -356,10 +356,8 @@ impl Program<'_> {
         let (basis, dual) = match known.filter(all) {
             Some((basis, dual)) => (basis.clone(), dual),
             None => {
+                // Also where it is too large to be decided: most often nothing ties.
                 let part = self.part(&ways);
-                if part.program().least_work() > WORK {
-                    return Some(End::Open);
-                }
                 let r = part.solved_in_the_unit_box(deadline);
                 if r.status != LpStatus::Optimal {
                     return Some(End::Open);
@@ -615,13 +613,11 @@ mod tests {
     }
 
     /// An exact proof takes seconds for some hundred rows, and most programs of that size need
-    /// none. Where it is too much work, [`Program::exact_bound`] says so.
+    /// none. Where it is too much work, [`Program::exact_bound`] says so, and
+    /// [`Program::end_of_ties`] only if there is a tie.
     #[test]
     fn exact_work_is_for_what_ties() {
-        for (m, ties, bound) in [
-            (200, None, None),
-            (2300, Some(End::Open), Some(Err(NoBound::TooMuchWork))),
-        ] {
+        for (m, bound) in [(200, None), (2300, Some(Err(NoBound::TooMuchWork)))] {
             // `x_i + 0.7 x_(i-1) - s_i = 1`, all of them positive.
             let (mut col_ptr, mut row_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
             for j in 0..m {
@@ -646,9 +642,34 @@ mod tests {
                 u: &vec![EDGE; 2 * m],
                 b: &vec![1.0; m],
             };
-            assert_eq!(program.end_of_ties(None, None), ties);
+            assert_eq!(program.end_of_ties(None, None), None);
             if let Some(bound) = bound {
                 assert_eq!(program.exact_bound(&slack_basis(2 * m), None), bound);
+            }
+        }
+    }
+
+    /// As many small ties as there are rows: `c z - 0.1 x` over `x - 3 z + s = 0`, which has an
+    /// end for `0.1 + 0.2` and none for `0.3`.
+    #[test]
+    fn too_many_ties_are_left_open() {
+        for (m, c_z, falls) in [(40, 0.1 + 0.2, false), (40, 0.3, true), (2300, 0.3, true)] {
+            let n = 3 * m;
+            let rows = (0..m).flat_map(|i| [i; 3]).collect();
+            let entries = [1.0, -3.0, 1.0].repeat(m);
+            let program = Program {
+                a: &SparseCols::from_csc((0..=n).collect(), rows, entries),
+                m,
+                n,
+                c: &[-0.1, c_z, 0.0].repeat(m),
+                l: &vec![0.0; n],
+                u: &vec![EDGE; n],
+                b: &vec![0.0; m],
+            };
+            match program.end_of_ties(None, None) {
+                Some(End::Ray(_)) => assert!(falls && m == 40),
+                end if m == 40 => assert!(!falls && end == Some(End::Bounded), "{end:?}"),
+                end => assert_eq!(end, Some(End::Open)),
             }
         }
     }

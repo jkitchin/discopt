@@ -42199,6 +42199,11 @@ def _rust_result(
         if excess > 0.0:
             bound = objective  # the two evaluations round differently: weaken the bound
     proved = status == "optimal" and not contradicted
+    if proved and raw.get("warning"):
+        import warnings
+
+        stats["rust/warning"] = raw["warning"]
+        warnings.warn(raw["warning"], UserWarning, stacklevel=2)
     return SolveResult(
         status="optimal" if proved else limit or "feasible",
         objective=objective,

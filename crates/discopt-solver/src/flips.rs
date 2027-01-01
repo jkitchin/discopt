@@ -156,6 +156,9 @@ impl Flips {
     /// it has looked much longer than the best point took.
     pub(crate) fn good_point(&self, most: u64, deadline: Option<Instant>) -> (i64, Vec<usize>) {
         let n = self.vars.len();
+        if n == 0 {
+            return (0, Vec::new()); // no work is ever done on it, and that is what ends a search
+        }
         let mut random = Random(0x9e37_79b9_7f4a_7c15);
         let mut work = Work {
             done: 0,
@@ -395,6 +398,13 @@ mod tests {
             .filter(|(m, _)| !m.is_empty() && m.iter().all(|v| ones.contains(v)))
             .map(|(_, c)| c)
             .sum()
+    }
+
+    #[test]
+    fn a_constant_has_one_point() {
+        for terms in [Terms::new(), Terms::from([(Vec::new(), 7)])] {
+            assert_eq!(Flips::of(&terms).good_point(1, None), (0, Vec::new()));
+        }
     }
 
     #[test]

@@ -978,6 +978,7 @@ fn as_dict<'py>(py: Python<'py>, s: Solution, times: &Times) -> PyResult<Bound<'
     out.set_item("infeasible_how", s.infeasible_how)?;
     out.set_item("refuted", s.refuted.map(|m| m.name()))?;
     out.set_item("bound_contradicted", s.bound_contradicted)?;
+    out.set_item("warning", s.warning)?;
     out.set_item("nodes", s.nodes)?;
     out.set_item("local_calls", s.local_calls)?;
     out.set_item("local_improvements", s.local_improvements)?;

@@ -29,6 +29,7 @@ pub(crate) fn collect(
     let mut notes: Vec<String> = Vec::new();
     let (problem, resident) = engine.last();
     let best = &outcomes[0];
+    notes.extend(best.warning.map(String::from));
     result.termination = termination(best);
     result.raw_status = Some(best.status.name().into());
     result.solver_name = Some(Discopt::NAME.into());

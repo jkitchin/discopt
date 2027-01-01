@@ -63,6 +63,10 @@ const FRONTIER_BYTES: usize = 2048 << 20;
 const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
 pub(crate) const INT_TOL: f64 = 1e-5;
+/// The warning with an optimum where that was [not decided](Far::Unknown).
+const UNCHECKED_END: &str = "optimal up to rounding: some costs match the constraints to the last \
+     digits, and checking exactly that the objective does not improve without end was too much \
+     work. Bounds on both sides of the variables rule it out";
 /// Nodes, and share of the time limit, for completing a start.
 const START_NODES: usize = 1000;
 const START_SHARE: f64 = 0.1;
@@ -276,6 +280,16 @@ pub struct Vertex {
     pub reduced: Vec<f64>,
     /// Simplex pivots.
     pub pivots: usize,
+}
+
+/// What becomes of the objective where the variables are open, in exact arithmetic.
+enum Far {
+    /// It has an end.
+    Ends,
+    /// It goes down for ever along this direction.
+    Falls(Vec<BigRational>),
+    /// Costs and rows tie in more places than could be decided.
+    Unknown,
 }
 
 /// What the simplex method ended on beside its [`Vertex`], by variable and by constraint of the
@@ -840,7 +854,7 @@ impl Milp {
                 answer.x = Some(point.x);
                 answer.solutions = 1;
                 // The simplex method takes a cost of rounding for 0, and the last digit decides.
-                if let Some(ray) = self.falls(Some((&r.basis, &r.dual)), deadline) {
+                if let Far::Falls(ray) = self.far(Some((&r.basis, &r.dual)), deadline) {
                     answer.status = SolveStatus::Unbounded;
                     ending.ray = rounded(&ray);
                     return Some((found, ending));
@@ -905,6 +919,7 @@ impl Milp {
             infeasible_how: None,
             refuted: None,
             bound_contradicted: false,
+            warning: None,
             solutions: 0,
         }
     }
@@ -1110,13 +1125,16 @@ impl Milp {
             };
         }
         // As for a vertex: a cost of rounding is one.
-        if answer.status == SolveStatus::Optimal
-            && hooks.points.is_none()
-            && self.falls(None, deadline).is_some()
-        {
-            answer.status = SolveStatus::Unbounded;
-            bound = f64::NEG_INFINITY;
-            answer.root_bound = None;
+        if answer.status == SolveStatus::Optimal && hooks.points.is_none() {
+            match self.far(None, deadline) {
+                Far::Falls(_) => {
+                    answer.status = SolveStatus::Unbounded;
+                    bound = f64::NEG_INFINITY;
+                    answer.root_bound = None;
+                }
+                Far::Unknown => answer.warning = Some(UNCHECKED_END),
+                Far::Ends => {}
+            }
         }
         answer.objective = best.as_ref().map(|p| p.objective);
         answer.x = best.map(|p| p.x);
@@ -1388,18 +1406,18 @@ impl Milp {
         })
     }
 
-    /// The direction along which the objective of a problem that has an optimum in floating
-    /// point goes down for ever. `known` is as in [`Program::end_of_ties`].
-    fn falls(
-        &self,
-        known: Option<(&Basis, &[f64])>,
-        deadline: Option<Instant>,
-    ) -> Option<Vec<BigRational>> {
-        let Some(End::Ray(ray)) = self.program().end_of_ties(known, deadline) else {
-            return None;
-        };
-        let (l, u) = self.open_sides();
-        self.of_the_columns(&ray, &l, &u)
+    /// What becomes of the objective of a problem that has an optimum in floating point. `known`
+    /// is as in [`Program::end_of_ties`].
+    fn far(&self, known: Option<(&Basis, &[f64])>, deadline: Option<Instant>) -> Far {
+        match self.program().end_of_ties(known, deadline) {
+            None | Some(End::Bounded) => Far::Ends,
+            Some(End::Open) => Far::Unknown,
+            Some(End::Ray(ray)) => {
+                let (l, u) = self.open_sides();
+                let ray = self.of_the_columns(&ray, &l, &u);
+                ray.map_or(Far::Unknown, Far::Falls)
+            }
+        }
     }
 
     /// -1 and 1 for the sides that are open, and 0 for the others.
