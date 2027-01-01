@@ -7,7 +7,10 @@ the sources. From the quality of the pool they do if they begin at an end of its
 
 A larger model by the quality has a weak relaxation with any point: nothing in it says that all
 the pool sends out is one mixture of what came in. The flows from the sources to the products do
-(`crates/discopt-core/src/bnb/flows.rs`)."""
+(`crates/discopt-core/src/bnb/flows.rs`).
+
+What is left open at the root is split where it helps: the proportions of a pool, and not its flows,
+which have the larger gaps. The first splits know that from the child problems of both."""
 
 import discopt.modeling as dm
 import pytest
@@ -129,3 +132,36 @@ def test_the_flows_through_a_pool_close_the_root(whole, monkeypatch):
     monkeypatch.setenv("DISCOPT_POOL_FLOWS", "0")
     old = solve()
     assert old.status == "node_limit" and old.root_bound > 200
+
+
+def _two_qualities():
+    """One pool with two sources, each product with a second supply, by the proportions."""
+    quality, cost = [(0.8, 0.7), (2.6, 1.5)], [15.8, 8.3]
+    second, second_cost = (2.4, 1.8), 9.6
+    limit = [(2.3, 2.5), (2.5, 2.4), (2.7, 2.3)]
+    price, demand = [12.5, 10.1, 13.2], [100.0, 100.0, 200.0]
+    m = dm.Model("two_qualities")
+    y = [m.continuous(f"y{j}", lb=0, ub=d) for j, d in enumerate(demand)]
+    z = [m.continuous(f"z{j}", lb=0, ub=d) for j, d in enumerate(demand)]
+    share = [m.continuous(f"q{i}", lb=0, ub=1) for i in range(2)]
+    m.subject_to(sum(share) == 1)
+    for j, d in enumerate(demand):
+        m.subject_to(y[j] + z[j] <= d)
+        for k in range(2):
+            mixed = sum(quality[i][k] * share[i] * y[j] for i in range(2))
+            m.subject_to(mixed + second[k] * z[j] <= limit[j][k] * (y[j] + z[j]))
+    income = sum(p * (a + b) - second_cost * b for p, a, b in zip(price, y, z))
+    m.maximize(income - sum(cost[i] * share[i] * a for i in range(2) for a in y))
+    return m
+
+
+def test_the_first_splits_are_of_the_proportions(monkeypatch):
+    def solve():
+        return _two_qualities().solve(time_limit=60, max_nodes=200, deterministic=True)
+
+    r = solve()
+    assert r.status == "optimal" and r.objective == pytest.approx(1095, abs=1e-3)
+    assert r.node_count <= 25
+    monkeypatch.setenv("DISCOPT_SPATIAL_STRONG_BRANCH", "0")
+    old = solve()
+    assert old.status == "node_limit" and old.objective == pytest.approx(1095, abs=1e-3)

@@ -84,6 +84,10 @@ The release procedure that produces these entries is documented in
   each source to each product, with linear rows. Of 300 random models 295 are proved within 300 nodes, where 258 were, and 7 take
   more than one node, where 53 did. `pooling_digabel16`, `18` and `19` of MINLPLib are proved at the root in about 3 s.
   `DISCOPT_POOL_FLOWS=0` opts out.
+- **Nonconvex models with products take fewer nodes where the first splits decide (#3013).** The Rust solver split the column with
+  the largest gap, which in a pooling model is a flow, where a split of the proportions closes the gap. It now solves both child
+  problems of a column before it splits it for the first time, within a quarter of the pivots of the search. 36 pooling models that
+  need more than one node take 296 for 2,133. `DISCOPT_SPATIAL_STRONG_BRANCH=0` turns it off.
 
 ## [0.19.0] - 2026-12-30
 

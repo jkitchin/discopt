@@ -556,6 +556,11 @@ pub struct SpatialTreeConfig {
     /// #1970: weight of the pseudocost component under [`Self::spatial_score`]
     /// (the violation component has weight 1). `0` scores by violation alone.
     pub spatial_pscost_weight: f64,
+    /// #3013: a column that was split fewer times than this on either side is strong-branched
+    /// before [`Self::spatial_score`] picks (`spatial_strong_branch_init`), as
+    /// [`Self::pseudocost_reliability`] says for integer columns. `0` leaves the first splits
+    /// to the gaps alone. Branching order only.
+    pub spatial_reliability: usize,
     /// #1970: spatial split point. `0` (the default) splits at the LP value
     /// (pulled to the midpoint only within ~1e-9 of a bound); `m in (0, 1]` takes
     /// `m * mid + (1 - m) * lp` (SCIP's `branching/midpull`), which keeps the
@@ -780,6 +785,7 @@ impl Default for SpatialTreeConfig {
             int_fix_probe: false,
             spatial_score: false,
             spatial_pscost_weight: 0.0,
+            spatial_reliability: 0,
             spatial_midpull: 0.0,
             no_side: f64::INFINITY,
             undecided_unpropagated_retry: false,
@@ -1744,6 +1750,8 @@ fn solve_tree(
         config.pseudocost_branching && config.run_propagation && config.inference_weight > 0.0;
     let mut inference = InferenceHistory::new(if use_inference { spec.n_cols } else { 0 });
     let mut sb_undecided = vec![0usize; spec.n_cols];
+    let mut spatial_undecided = vec![0usize; spec.n_cols];
+    let mut spatial_probe_pivots = 0usize;
     // #1970: spatial pseudocosts, the same layout, per unit of width cut off.
     let mut spc_sum = [vec![0.0f64; spec.n_cols], vec![0.0f64; spec.n_cols]];
     let mut spc_cnt = [vec![0usize; spec.n_cols], vec![0usize; spec.n_cols]];
@@ -2828,14 +2836,14 @@ fn solve_tree(
                 break;
             }
         }
-        if config.pseudocost_branching && frac_int.is_some() {
-            let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
-            // Strong branching amortises only over a long tree: see
-            // `strong_branching_affordable`. Under `clock::determine` it is affordable in
-            // every tree, the short ones a search runs near its best point included, whose
-            // configs do not set `deterministic` (#2610: a clock 40x as slow changed
-            // tspn08's objective in its last bits through such a tree).
-            let affordable = config.deterministic
+        let search_time = || t_tree_start.elapsed().saturating_sub(mip_cut_time);
+        // Strong branching amortises only over a long tree: see
+        // `strong_branching_affordable`. Under `clock::determine` it is affordable in
+        // every tree, the short ones a search runs near its best point included, whose
+        // configs do not set `deterministic` (#2610: a clock 40x as slow changed
+        // tspn08's objective in its last bits through such a tree).
+        let affordable = || {
+            config.deterministic
                 || crate::clock::is_deterministic()
                 || deadline.is_none_or(|d| {
                     strong_branching_affordable(
@@ -2844,7 +2852,13 @@ fn solve_tree(
                         node_time,
                         d.saturating_duration_since(Instant::now()),
                     )
-                });
+                })
+        };
+        // `n_node_pivots` counts the cut loop's pivots too (added at node 1).
+        let tree_pivots = n_node_pivots.saturating_sub(n_mip_cut_pivots);
+        let strong_branch_iter = (2 * tree_pivots / node_count.max(1))
+            .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER);
+        if config.pseudocost_branching && frac_int.is_some() {
             if use_inference {
                 inference_init(
                     spec,
@@ -2856,15 +2870,12 @@ fn solve_tree(
                     &mut inference,
                 );
             }
-            if config.pseudocost_reliability > 0 && bound.is_finite() && affordable {
-                // `n_node_pivots` counts the cut loop's pivots too (added at node 1).
-                let tree_pivots = n_node_pivots.saturating_sub(n_mip_cut_pivots);
+            if config.pseudocost_reliability > 0 && bound.is_finite() && affordable() {
                 #[cfg(test)]
                 strong_branch_probe::record(tree_pivots, search_time(), node_time);
                 let warm = config.strong_branch_warm.then(|| StrongBranchStart {
                     basis: &node.basis,
-                    max_iter: (2 * tree_pivots / node_count.max(1))
-                        .clamp(STRONG_BRANCH_MIN_ITER, STRONG_BRANCH_MAX_ITER),
+                    max_iter: strong_branch_iter,
                     undecided: &mut sb_undecided,
                 });
                 n_lp_solves += strong_branch_init(
@@ -3424,6 +3435,32 @@ fn solve_tree(
             // split, which the legacy column above is not.
             let col = if config.spatial_score {
                 n_spatial_score_picks += 1;
+                let budget = (tree_pivots / SPATIAL_PROBE_SHARE + SPATIAL_PROBE_FREE)
+                    .saturating_sub(spatial_probe_pivots);
+                if config.spatial_reliability > 0 && bound.is_finite() && budget > 0 && affordable()
+                {
+                    let mut opts = node_opts.clone();
+                    opts.max_iter = opts.max_iter.min(strong_branch_iter);
+                    let mut probe = Probe {
+                        spec,
+                        lo: &lo,
+                        hi: &hi,
+                        bound,
+                        incumbent,
+                        config,
+                        opts,
+                        basis: Some(&node.basis),
+                        cuts: &node_cuts,
+                        slack_retry: false,
+                        n_lp: 0,
+                        pivots: 0,
+                    };
+                    let history = (&mut spc_sum, &mut spc_cnt);
+                    let undecided = &mut spatial_undecided;
+                    spatial_strong_branch_init(&mut probe, x, &root_w, history, undecided, budget);
+                    n_lp_solves += probe.n_lp;
+                    spatial_probe_pivots += probe.pivots;
+                }
                 spatial_score_pick(spec, x, (&lo, &hi), &root_w, config, (&spc_sum, &spc_cnt))
                     .unwrap_or(col)
             } else {
@@ -4249,67 +4286,15 @@ fn branch_through_uni(
     col
 }
 
-/// #1970: the spatial branching column under `config.spatial_score`, after SCIP's
-/// nonlinear-handler rule (Bestuzheva et al. 2023, `constraints/nonlinear/branching`):
-/// every operand of a term with a nonzero McCormick gap is a candidate, its
-/// violation score the sum of those terms' gaps split evenly over their operands.
-/// With `spatial_pscost_weight > 0`, the product of the two children's estimated
-/// gains (spatial pseudocost per unit of width cut off, times the width each side
-/// cuts; a column not yet observed on a side takes the mean over observed columns)
-/// is added, each component divided by its maximum over the candidates. Columns
-/// no wider than `min_box_width` are not candidates. `None` when none remains.
-/// Under `config.scale_free_branching` each gap is divided by its aux column's
-/// root width, as the legacy rule does, so the pick does not depend on units (the
-/// pseudocost estimate, a gain, already does not).
-/// #2472: how much column `c` widens a held term's argument over the box:
-/// `|coeff| * width`, summed over the argument's entries for `c`.
-fn held_operand_reach(t: &UniTerm, c: usize, lo: &[f64], hi: &[f64]) -> f64 {
-    let a: f64 = t
-        .cols
-        .iter()
-        .zip(&t.coeffs)
-        .filter(|(&k, _)| k == c)
-        .map(|(_, v)| v.abs())
-        .sum();
-    a * (hi[c] - lo[c])
-}
-
-/// #2472: how much column `c` widens an affine-form product `w = A * B` over the
-/// box: `(|a_c| * width(B) + |b_c| * width(A)) * width(c)`, the first-order change
-/// in the McCormick gap `width(A) * width(B)` (and, for a square, the secant gap
-/// `width(A)^2 / 4`) per unit of `c`'s width, times that width. `width(F)` is
-/// `sum |coeff| * width` over the form's columns.
-fn blf_operand_reach(
-    t: &crate::bnb::spatial_kernel::BlfTerm,
-    c: usize,
-    lo: &[f64],
-    hi: &[f64],
-) -> f64 {
-    let width = |cols: &[usize], coeffs: &[f64]| -> f64 {
-        cols.iter()
-            .zip(coeffs)
-            .map(|(&k, a)| a.abs() * (hi[k] - lo[k]))
-            .sum()
-    };
-    let coeff = |cols: &[usize], coeffs: &[f64]| -> f64 {
-        cols.iter()
-            .zip(coeffs)
-            .filter(|(&k, _)| k == c)
-            .map(|(_, a)| a.abs())
-            .sum()
-    };
-    let (wa, wb) = (width(&t.a_cols, &t.a_coeffs), width(&t.b_cols, &t.b_coeffs));
-    (coeff(&t.a_cols, &t.a_coeffs) * wb + coeff(&t.b_cols, &t.b_coeffs) * wa) * (hi[c] - lo[c])
-}
-
-fn spatial_score_pick(
+/// The gaps of the terms at `x`, shared over the columns that a split can narrow. The second
+/// is of the held [`UniTerm`]s alone ([`uni_branch_gap`]), which go first.
+fn spatial_violations(
     spec: &SpatialKernelSpec,
     x: &[f64],
     (lo, hi): (&[f64], &[f64]),
     root_w: &[f64],
     config: &SpatialTreeConfig,
-    (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
-) -> Option<usize> {
+) -> (Vec<f64>, Vec<f64>) {
     let mut viol = vec![0.0f64; spec.n_cols];
     // #2472: gaps shared by operand reach (`blf_width_share`, `uni_width_share`), merged into
     // `viol` once `add`, which holds it, is done.
@@ -4422,6 +4407,71 @@ fn spatial_score_pick(
     for (v, b) in viol.iter_mut().zip(&by_reach) {
         *v += b;
     }
+    (viol, held_viol)
+}
+
+/// #1970: the spatial branching column under `config.spatial_score`, after SCIP's
+/// nonlinear-handler rule (Bestuzheva et al. 2023, `constraints/nonlinear/branching`):
+/// every operand of a term with a nonzero McCormick gap is a candidate, its
+/// violation score the sum of those terms' gaps split evenly over their operands.
+/// With `spatial_pscost_weight > 0`, the product of the two children's estimated
+/// gains (spatial pseudocost per unit of width cut off, times the width each side
+/// cuts; a column not yet observed on a side takes the mean over observed columns)
+/// is added, each component divided by its maximum over the candidates. Columns
+/// no wider than `min_box_width` are not candidates. `None` when none remains.
+/// Under `config.scale_free_branching` each gap is divided by its aux column's
+/// root width, as the legacy rule does, so the pick does not depend on units (the
+/// pseudocost estimate, a gain, already does not).
+/// #2472: how much column `c` widens a held term's argument over the box:
+/// `|coeff| * width`, summed over the argument's entries for `c`.
+fn held_operand_reach(t: &UniTerm, c: usize, lo: &[f64], hi: &[f64]) -> f64 {
+    let a: f64 = t
+        .cols
+        .iter()
+        .zip(&t.coeffs)
+        .filter(|(&k, _)| k == c)
+        .map(|(_, v)| v.abs())
+        .sum();
+    a * (hi[c] - lo[c])
+}
+
+/// #2472: how much column `c` widens an affine-form product `w = A * B` over the
+/// box: `(|a_c| * width(B) + |b_c| * width(A)) * width(c)`, the first-order change
+/// in the McCormick gap `width(A) * width(B)` (and, for a square, the secant gap
+/// `width(A)^2 / 4`) per unit of `c`'s width, times that width. `width(F)` is
+/// `sum |coeff| * width` over the form's columns.
+fn blf_operand_reach(
+    t: &crate::bnb::spatial_kernel::BlfTerm,
+    c: usize,
+    lo: &[f64],
+    hi: &[f64],
+) -> f64 {
+    let width = |cols: &[usize], coeffs: &[f64]| -> f64 {
+        cols.iter()
+            .zip(coeffs)
+            .map(|(&k, a)| a.abs() * (hi[k] - lo[k]))
+            .sum()
+    };
+    let coeff = |cols: &[usize], coeffs: &[f64]| -> f64 {
+        cols.iter()
+            .zip(coeffs)
+            .filter(|(&k, _)| k == c)
+            .map(|(_, a)| a.abs())
+            .sum()
+    };
+    let (wa, wb) = (width(&t.a_cols, &t.a_coeffs), width(&t.b_cols, &t.b_coeffs));
+    (coeff(&t.a_cols, &t.a_coeffs) * wb + coeff(&t.b_cols, &t.b_coeffs) * wa) * (hi[c] - lo[c])
+}
+
+fn spatial_score_pick(
+    spec: &SpatialKernelSpec,
+    x: &[f64],
+    (lo, hi): (&[f64], &[f64]),
+    root_w: &[f64],
+    config: &SpatialTreeConfig,
+    (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
+) -> Option<usize> {
+    let (viol, held_viol) = spatial_violations(spec, x, (lo, hi), root_w, config);
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
     if cands.is_empty() {
         return None;
@@ -4787,6 +4837,14 @@ fn strong_branching_affordable(
 const STRONG_BRANCH_MIN_ITER: usize = 100;
 const STRONG_BRANCH_MAX_ITER: usize = 500;
 
+/// The child LPs of [`spatial_strong_branch_init`] have together at most one in this many of
+/// the tree's pivots, and so many more. Without an end to it `st_e35` and `casctanks` had half
+/// the nodes in the same time. SCIP gives its strong branching half the pivots and 100,000.
+/// Without the free ones the first splits, which decide a small tree, have no probe: 1,341
+/// nodes for 823 on 41 pooling models.
+const SPATIAL_PROBE_SHARE: usize = 4;
+const SPATIAL_PROBE_FREE: usize = 100;
+
 /// What a warm strong-branching LP starts from, and how long it may run.
 struct StrongBranchStart<'a> {
     basis: &'a Basis,
@@ -4816,7 +4874,7 @@ fn strong_branch_init(
     opts: &SimplexOptions,
     (pc_sum, pc_cnt): (&mut [Vec<f64>; 2], &mut [Vec<usize>; 2]),
     inference: &InferenceHistory,
-    mut warm: Option<StrongBranchStart<'_>>,
+    warm: Option<StrongBranchStart<'_>>,
     cuts: &[FixedRow],
 ) -> usize {
     let rel = config.pseudocost_reliability;
@@ -4850,50 +4908,92 @@ fn strong_branch_init(
     if let Some(w) = &warm {
         capped.max_iter = capped.max_iter.min(w.max_iter);
     }
-    let slack_retry = config.node_lp_slack_retry && warm.is_none();
-    let basis = warm.as_ref().map(|w| w.basis);
-    let pruned_gain = incumbent.map_or(bound.abs().max(1.0), |inc| (inc - bound).max(0.0));
-    let mut n_lp = 0usize;
+    let mut probe = Probe {
+        spec,
+        lo,
+        hi,
+        bound,
+        incumbent,
+        config,
+        opts: capped,
+        basis: warm.as_ref().map(|w| w.basis),
+        cuts,
+        slack_retry: config.node_lp_slack_retry && warm.is_none(),
+        n_lp: 0,
+        pivots: 0,
+    };
+    let mut undecided = warm.map(|w| w.undecided);
     for &(_, j) in cands.iter().take(STRONG_BRANCH_CANDIDATES) {
         let f = x[j] - x[j].floor();
+        let halves = [(lo[j], x[j].floor(), f), (x[j].ceil(), hi[j], 1.0 - f)];
+        let Some(decided) = probe.halves(j, halves, &mut *pc_sum, &mut *pc_cnt) else {
+            break;
+        };
+        if let (false, Some(undecided)) = (decided, undecided.as_mut()) {
+            undecided[j] += 1;
+        }
+    }
+    probe.n_lp
+}
+
+/// The child LPs of a node that are solved only to score a branching column.
+struct Probe<'a> {
+    spec: &'a SpatialKernelSpec,
+    lo: &'a [f64],
+    hi: &'a [f64],
+    bound: f64,
+    incumbent: Option<f64>,
+    config: &'a SpatialTreeConfig,
+    opts: SimplexOptions,
+    basis: Option<&'a Basis>,
+    cuts: &'a [FixedRow],
+    slack_retry: bool,
+    /// The LPs solved so far, and their pivots.
+    n_lp: usize,
+    pivots: usize,
+}
+
+impl Probe<'_> {
+    /// Solve the node with column `j` in each of `halves`, a range and what it takes from the
+    /// column, and add the gain of the bound per unit to `sum`. Whether both were decided, or
+    /// `None` once the time is over. An empty half gains what is left to the incumbent.
+    fn halves(
+        &mut self,
+        j: usize,
+        halves: [(f64, f64, f64); 2],
+        sum: &mut [Vec<f64>; 2],
+        cnt: &mut [Vec<usize>; 2],
+    ) -> Option<bool> {
+        let (spec, config, bound) = (self.spec, self.config, self.bound);
+        let pruned = (self.incumbent).map_or(bound.abs().max(1.0), |inc| (inc - bound).max(0.0));
         let mut decided = true;
-        for up in [false, true] {
-            if crate::clock::over(opts.deadline) {
-                return n_lp;
+        for (d, (from, to, dist)) in halves.into_iter().enumerate() {
+            if crate::clock::over(self.opts.deadline) {
+                return None;
             }
-            let mut l2 = lo.to_vec();
-            let mut h2 = hi.to_vec();
-            if up {
-                l2[j] = x[j].ceil();
-            } else {
-                h2[j] = x[j].floor();
-            }
-            let dist = if up { 1.0 - f } else { f };
-            let empty = l2[j] > h2[j]
+            let (mut lo, mut hi) = (self.lo.to_vec(), self.hi.to_vec());
+            (lo[j], hi[j]) = (from, to);
+            let rounds = config.propagation_rounds;
+            let empty = from > to
                 || (config.run_propagation
-                    && !propagate_spec_fixpoint(
-                        spec,
-                        &mut l2,
-                        &mut h2,
-                        incumbent,
-                        config.propagation_rounds,
-                    ));
+                    && !propagate_spec_fixpoint(spec, &mut lo, &mut hi, self.incumbent, rounds));
             let gain = if empty {
-                Some(pruned_gain)
+                Some(pruned)
             } else {
                 let child = solve_spatial_node_with_cuts(
                     spec,
-                    &l2,
-                    &h2,
+                    &lo,
+                    &hi,
                     false,
-                    &capped,
-                    basis,
-                    cuts,
-                    slack_retry,
+                    &self.opts,
+                    self.basis,
+                    self.cuts,
+                    self.slack_retry,
                 );
-                n_lp += child.n_lp_solves;
+                self.n_lp += child.n_lp_solves;
+                self.pivots += child.n_pivots;
                 match verdict_for(child.status) {
-                    NodeVerdict::EmptyRegion => Some(pruned_gain),
+                    NodeVerdict::EmptyRegion => Some(pruned),
                     NodeVerdict::Bound if child.bound.is_finite() => {
                         Some((child.bound - bound).max(0.0))
                     }
@@ -4901,18 +5001,59 @@ fn strong_branch_init(
                 }
             };
             if let Some(g) = gain {
-                let d = usize::from(up);
-                pc_sum[d][j] += g / dist.max(1e-9);
-                pc_cnt[d][j] += 1;
+                sum[d][j] += g / dist.max(1e-9);
+                cnt[d][j] += 1;
             } else {
                 decided = false;
             }
         }
-        if let (false, Some(w)) = (decided, warm.as_mut()) {
-            w.undecided[j] += 1;
+        Some(decided)
+    }
+}
+
+/// [`strong_branch_init`] for the columns of the terms that a node's point does not keep
+/// (#3013): for the [`STRONG_BRANCH_CANDIDATES`] with the largest gaps that were split fewer
+/// than `config.spatial_reliability` times on either side, solve the two child LPs at the
+/// point where [`spatial_score_pick`] would split, from the node's basis.
+///
+/// The gaps alone do not say which factor of a product to split. In a pooling model all else
+/// is linear once the proportions are known, so splitting those raises the bound, and splitting
+/// the flows hardly does. But a wrong mixture shows in all products of one flow, which so has
+/// the largest share of the gaps, and each proportion has a part of it. Pseudocosts would know,
+/// but not of a column that was never split.
+///
+/// It ends where `budget` pivots are spent.
+fn spatial_strong_branch_init(
+    probe: &mut Probe<'_>,
+    x: &[f64],
+    root_w: &[f64],
+    (sum, cnt): (&mut [Vec<f64>; 2], &mut [Vec<usize>; 2]),
+    undecided: &mut [usize],
+    budget: usize,
+) {
+    let (spec, config, lo, hi) = (probe.spec, probe.config, probe.lo, probe.hi);
+    let (viol, held) = spatial_violations(spec, x, (lo, hi), root_w, config);
+    // These go first whatever a split gives.
+    if held.iter().any(|&v| v > 0.0) || viol.iter().any(|v| v.is_infinite()) {
+        return;
+    }
+    let known = |c: usize| cnt[0][c].min(cnt[1][c]) + undecided[c];
+    let mut cands: Vec<usize> = (0..spec.n_cols)
+        .filter(|&c| viol[c] > 0.0 && known(c) < config.spatial_reliability)
+        .collect();
+    cands.sort_by(|&a, &b| viol[b].total_cmp(&viol[a]).then(a.cmp(&b)));
+    for &c in cands.iter().take(STRONG_BRANCH_CANDIDATES) {
+        if probe.pivots >= budget {
+            return;
+        }
+        let p = column_split_point(spec, c, x, lo, hi, config);
+        let (above, below) = cut_off(p, lo[c], hi[c], config.no_side);
+        let halves = [(lo[c], p, above), (p, hi[c], below)];
+        match probe.halves(c, halves, &mut *sum, &mut *cnt) {
+            Some(decided) => undecided[c] += usize::from(!decided),
+            None => return,
         }
     }
-    n_lp
 }
 
 /// What [`separation_loop`] returns: the node's cuts and the kept rounds and
@@ -7196,6 +7337,181 @@ mod tests {
             obbt_candidates: vec![],
             obj_floor: None,
         }
+    }
+
+    /// A pool with the proportions `x0`, `x1` of its two sources and the flows `x2`, `x3` to two
+    /// products: `x4..x8` are the flows of a source to a product.
+    fn pool_spec(c: [f64; 8], most: [f64; 3]) -> SpatialKernelSpec {
+        let row = |cols: [usize; 2], rhs: f64| FixedRow {
+            cols: cols.to_vec(),
+            coeffs: vec![1.0, 1.0],
+            rhs,
+        };
+        let product = |i: usize, j: usize| EnvTerm::Bilinear {
+            i,
+            j,
+            w: 2 + 2 * i + j,
+        };
+        SpatialKernelSpec {
+            n_cols: 8,
+            n_orig: 4,
+            c: c.to_vec(),
+            integrality: vec![false; 8],
+            global_lo: vec![0.0, 0.0, 0.0, 0.0, -1e20, -1e20, -1e20, -1e20],
+            global_hi: vec![1.0, 1.0, most[0], most[1], 1e20, 1e20, 1e20, 1e20],
+            fixed_rows: vec![row([0, 1], 1.0), row([2, 3], most[2])],
+            terms: vec![product(0, 2), product(0, 3), product(1, 2), product(1, 3)],
+            norm_terms: vec![],
+            complements: vec![],
+            zeros: vec![],
+            uni_terms: vec![],
+            blf_terms: vec![],
+            obbt_candidates: vec![],
+            obj_floor: None,
+        }
+    }
+
+    /// #3013: with the columns of the products strong-branched the search proves the same
+    /// value in fewer nodes, and no point of the model is below its bound.
+    #[test]
+    fn strong_branching_a_product_changes_the_order_alone_3013() {
+        let mut dice = 7u64;
+        let mut roll = |lo: f64, hi: f64| {
+            dice = dice
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + (hi - lo) * ((dice >> 33) as f64 / (1u64 << 31) as f64)
+        };
+        let (mut nodes, mut branched, mut probed, mut points) = ([0usize; 2], 0, 0, 0);
+        for _ in 0..400 {
+            let c = std::array::from_fn(|j| roll(-9.0, 9.0) * if j < 2 { 9.0 } else { 1.0 });
+            let mut spec = pool_spec(c, [roll(1.0, 9.0), roll(1.0, 9.0), roll(4.0, 12.0)]);
+            // Of two qualities each product has at most so much.
+            for (y, w) in [(2, [4, 6]), (3, [5, 7])].repeat(2) {
+                spec.fixed_rows.push(FixedRow {
+                    cols: vec![w[0], w[1], y],
+                    coeffs: vec![roll(1.0, 4.0), roll(1.0, 4.0), -roll(0.5, 2.0)],
+                    rhs: 0.0,
+                });
+            }
+            let runs = [0, 1].map(|spatial_reliability| {
+                let config = SpatialTreeConfig {
+                    spatial_score: true,
+                    spatial_pscost_weight: 0.9,
+                    spatial_reliability,
+                    ..SpatialTreeConfig::default()
+                };
+                solve_spatial_tree(&spec, &config, &SimplexOptions::default())
+            });
+            let value = runs[0].incumbent.unwrap();
+            let slack = 2e-4 * value.abs().max(1.0);
+            for r in &runs {
+                assert_eq!(r.status, TreeStatus::Optimal);
+                assert!((r.incumbent.unwrap() - value).abs() <= slack, "{runs:?}");
+                for _ in 0..50 {
+                    let mut x = vec![0.0; 4];
+                    x[0] = roll(0.0, 1.0);
+                    x[1] = roll(0.0, 1.0 - x[0]);
+                    for j in [2, 3] {
+                        x[j] = roll(0.0, spec.global_hi[j].min(spec.fixed_rows[1].rhs - x[2]));
+                    }
+                    let w = [x[0] * x[2], x[0] * x[3], x[1] * x[2], x[1] * x[3]];
+                    x.extend(w);
+                    let kept = |r: &FixedRow| dot_form(&r.cols, &r.coeffs, &x) <= r.rhs;
+                    if spec.fixed_rows.iter().all(kept) {
+                        let at: f64 = x.iter().zip(&spec.c).map(|(v, c)| v * c).sum();
+                        assert!(r.bound <= at + 1e-9, "{} above {at}", r.bound);
+                        points += 1;
+                    }
+                }
+            }
+            if runs[0].node_count > 1 {
+                branched += 1;
+                probed += usize::from(runs[1].n_lp_solves > runs[1].node_count);
+                (0..2).for_each(|k| nodes[k] += runs[k].node_count);
+            }
+        }
+        assert!(
+            branched > 50 && probed == branched,
+            "{probed} of {branched}"
+        );
+        assert!(points > 1000, "{points}");
+        assert!(nodes[1] < nodes[0], "{nodes:?}");
+    }
+
+    /// #3013: what is recorded for a column is what its two children give, and the columns
+    /// whose LPs do not end are not tried again. It ends where the pivots are spent.
+    #[test]
+    fn a_probe_records_the_gain_of_both_children_3013() {
+        let c = [40.0, -30.0, 5.0, -4.0, -8.0, 3.0, 6.0, -7.0];
+        let spec = pool_spec(c, [6.0, 7.0, 9.0]);
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        let config = SpatialTreeConfig {
+            spatial_reliability: 1,
+            run_propagation: false,
+            ..SpatialTreeConfig::default()
+        };
+        let solve = |lo: &[f64], hi: &[f64]| {
+            let opts = SimplexOptions::default();
+            solve_spatial_node_with_cuts(&spec, lo, hi, false, &opts, None, &[], false)
+        };
+        let node = solve(&lo, &hi);
+        assert_eq!(node.status, LpStatus::Optimal);
+        let root_w = [1.0; 8];
+        // No product is kept, and no column is in the middle of its range.
+        let x = [0.3, 0.2, 2.0, 1.5, 1.0, 1.0, 1.0, 1.0];
+        let (viol, _) = spatial_violations(&spec, &x, (&lo, &hi), &root_w, &config);
+        let open: Vec<usize> = (0..8).filter(|&j| viol[j] > 0.0).collect();
+        assert_eq!(open, [0, 1, 2, 3], "{viol:?}");
+        let run = |budget: usize, max_iter: usize, undecided: &mut [usize]| {
+            let mut probe = Probe {
+                spec: &spec,
+                lo: &lo,
+                hi: &hi,
+                bound: node.bound,
+                incumbent: None,
+                config: &config,
+                opts: SimplexOptions {
+                    max_iter,
+                    ..SimplexOptions::default()
+                },
+                basis: None,
+                cuts: &[],
+                slack_retry: false,
+                n_lp: 0,
+                pivots: 0,
+            };
+            let (mut sum, mut cnt) = ([vec![0.0; 8], vec![0.0; 8]], [vec![0; 8], vec![0; 8]]);
+            let history = (&mut sum, &mut cnt);
+            spatial_strong_branch_init(&mut probe, &x, &root_w, history, undecided, budget);
+            (sum, cnt, probe.n_lp)
+        };
+        let (sum, cnt, n_lp) = run(usize::MAX, 1000, &mut [0; 8]);
+        assert_eq!(n_lp, 2 * open.len());
+        for j in 0..8 {
+            let tried = usize::from(open.contains(&j));
+            assert_eq!([cnt[0][j], cnt[1][j]], [tried; 2]);
+            if tried == 1 {
+                let p = column_split_point(&spec, j, &x, &lo, &hi, &config);
+                let (mut below, mut above) = (hi.clone(), lo.clone());
+                (below[j], above[j]) = (p, p);
+                let gain = [solve(&lo, &below), solve(&above, &hi)].map(|r| r.bound - node.bound);
+                assert!((sum[0][j] * (hi[j] - p) - gain[0].max(0.0)).abs() < 1e-6);
+                assert!((sum[1][j] * (p - lo[j]) - gain[1].max(0.0)).abs() < 1e-6);
+            }
+        }
+        // The budget is asked for before each column, and the first one here has pivots.
+        assert_eq!(run(0, 1000, &mut [0; 8]).2, 0);
+        assert_eq!(run(1, 1000, &mut [0; 8]).2, 2);
+        // LPs that may not pivot decide nothing.
+        let mut undecided = [0; 8];
+        let (_, cnt, _) = run(usize::MAX, 0, &mut undecided);
+        assert!(undecided.iter().sum::<usize>() > 0);
+        for j in 0..8 {
+            assert!(undecided[j] == 0 || cnt[0][j] == 0 || cnt[1][j] == 0);
+        }
+        let left = open.iter().filter(|&&j| undecided[j] == 0).count();
+        assert_eq!(run(usize::MAX, 1000, &mut undecided).2, 2 * left);
     }
 
     /// #1970: the scored rule certifies the same optima as the legacy one, and

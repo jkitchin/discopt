@@ -1629,6 +1629,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             deadline: Some(end),
             max_nodes: NEAR_NODES,
             mip_cut_rounds_root: 0, // they would prove nothing here
+            spatial_reliability: 0, // nor would a better order of the splits
             initial_incumbent: incumbent,
             obj_offset: build.offset,
             ..default_tree_config(&build.spec)
@@ -2785,6 +2786,15 @@ fn uni_width_share_enabled() -> bool {
     })
 }
 
+/// `DISCOPT_SPATIAL_STRONG_BRANCH`: [`SpatialTreeConfig::spatial_reliability`] of the search is 1.
+/// Default ON; `0` opts out, for a comparison (performance-plan section 309).
+fn spatial_strong_branch_enabled() -> bool {
+    match std::env::var("DISCOPT_SPATIAL_STRONG_BRANCH") {
+        Err(_) => true,
+        Ok(v) => super::spatial_build::not_zero("DISCOPT_SPATIAL_STRONG_BRANCH", &v),
+    }
+}
+
 /// Rounds of tangent cuts on the Euclidean norms per node.
 pub const NORM_CUT_ROUNDS: usize = 5;
 
@@ -2810,6 +2820,7 @@ pub fn default_tree_config(spec: &SpatialKernelSpec) -> SpatialTreeConfig {
         spatial_score: true,
         uni_width_share: uni_width_share_enabled(),
         spatial_pscost_weight: 0.9,
+        spatial_reliability: usize::from(spatial_strong_branch_enabled()),
         spatial_midpull: 0.75,
         no_side: NO_SIDE,
         undecided_unpropagated_retry: true,

@@ -34008,4 +34008,38 @@ What section 304 left of the issue is the `p` form, where the quality of a pool 
 - *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
 - *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
 
-*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. Rows with a right-hand side are not used: they would need the shares as columns.
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 309 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+
+## 309. The first splits of a product: probe both children (2027-01-01, #3013)
+
+What section 308 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+
+*Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
+
+*Entry experiments*, the 36 models and 41 that branch of 1,400 new ones, 1,000 nodes:
+
+| rule | nodes, 36 models | nodes, 41 new ones |
+|---|---|---|
+| as before | 2,133 | 3,654 |
+| only the side of the proportions (the colouring of `sides.rs`) | 268 | 1,463 |
+| **both child LPs of a column that was not split yet** | 296 | 813 |
+
+On the 36 only the side of the flows is the worst of all: with 300 nodes 32 are proved, for 34 as before. So the side matters, and the probes find it without being told. They are also right where the side is wrong: with the best point inside all ranges the gap goes with the product of both widths, and one such model takes 635 nodes with the proportions alone for 175 before.
+
+**Now** (`spatial_tree.rs` `spatial_strong_branch_init`; reliability branching for nonconvex models, `Belotti2009` in `docs/references.bib`): before the score picks, the columns of the terms that the node's point does not keep, at most 8 and those with the largest gaps first, have both child LPs solved if they were not split before. The gains are their first pseudocosts. Integer columns have had this since #1913, and both now use one `Probe`. Only the order of the splits depends on it. `DISCOPT_SPATIAL_STRONG_BRANCH=0` opts out.
+
+*What it may cost.* All probes of a tree together have a quarter of its pivots and 100 more. Without a limit `st_e35` and `casctanks` had half of their nodes in 5 s. With half of the pivots the larger models were slower for no fewer nodes on the small ones, and without the 100 free ones the 41 models take 1,341 nodes for 823. The trees that only look for a point near the best one have no probes.
+
+**The panel**, `=0` and default in one build:
+
+- *Pooling*, 1,000 nodes, the models that branch: of the 900 of Haverly's shape 36, proved 36 and 36, 2,133 and 296 nodes, at most 543 and 21, fewer on 21 and more on 2 (11 and 15 both). Of the 1,400 new ones 41, proved 40 and 41, 3,654 and 823 nodes, fewer on 27 and more on 5. On 37 harder ones it is neutral: proved 22 and 20 in 1,000 nodes, and all 37 in both arms with 30 s, in 41,703 and 36,434 nodes, fewer on 16 and more on 16. All values agree.
+- *The `.nl` files of the repository* (185, 10 s): 159 and 159 proved, the same ones, with equal values, 51,622 and 49,549 nodes, 312 s each. At 5 s it is 156 and 155: `ex1252` takes 4.0 and 5.5 s for 1,931 and 1,874 nodes. Its nodes take the same time in both; the searches near its best points, which begin at other nodes, do not. `nous1` goes from 5.0 to 3.0 s.
+- *MINLPLib*: 420 of the 1,148 nonconvex models read, drawn at random, 10 s, both arms side by side. 249 take more than one node. Proved: 186 and 188, none lost; the two won ended at 9.2 and 9.7 s, which says little. No value is apart, and none of 770 bounds is past the reference. Where both are proved, 68,686 and 63,698 nodes, fewer on 32 and more on 10. Of the open ones the bound is tighter on 17 and looser on 12.
+- *The looser ones again*, twice for each arm. On `chimera_k64ising-01`, `powerflow0039r`, `faclay35` and `waterund22` the arms agree, and `transswitch0009r` differs as much between equal runs. `pindyck` (-2,103 and -2,362) and `kriging_peaks-red200` (-4.5 and -6.3) are looser each time; at 60 s they are at -1,853 and -1,959, and equal. `sfacloc1_2_95` is tighter each time, 10.8 and 13.2 at 60 s for an optimum of 18.85.
+
+*Falsified on the way.*
+
+- *The split at the best point's value.* The first run showed no effect, because the tree is given only the value of that point and the switch did nothing. With the point itself, 1,463 → 1,415 nodes on the 41 on top of the proportions alone. On top of the probes it is better on both small sets (218 and 611) and worse on 17 larger ones (6,545 for 5,482). Left out.
+- *The probes mislead where functions have tangent cuts*, which the child LPs do not get. So only the factors of products were probed: `pindyck` and `kriging_peaks-red200` are as loose as before. Not the reason.
+
+*Open.* `st_e35` and `casctanks` have a looser bound at 10 s (39,814 and 39,144; 8.71 and 8.59). At 20 s `casctanks` is within its own spread.

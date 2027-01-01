@@ -399,6 +399,7 @@ pub fn solve_spatial_tree_py<'py>(
         int_fix_probe,
         spatial_score,
         spatial_pscost_weight,
+        spatial_reliability: 0,
         spatial_midpull,
         no_side: f64::INFINITY,
         undecided_unpropagated_retry,
