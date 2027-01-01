@@ -82,6 +82,7 @@ mod ratios;
 mod relaxation;
 mod rewrite;
 mod routes;
+mod running;
 mod scale;
 mod separate;
 mod shares;
@@ -1292,6 +1293,17 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         return Ok(then_search(first, opts, started, sense, |rest| {
             let mut whole = rest.clone();
             whole.extra.pairs = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
+    if let Some(first) = running::solve(model, &remaining(opts, started)) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.running_sums = false;
             search_nonlinear(model, &whole)
         }));
     }

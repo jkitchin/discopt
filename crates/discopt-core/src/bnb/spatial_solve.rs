@@ -727,6 +727,10 @@ pub struct Extra {
     /// one local solve and the exact least value of its Lagrangian
     /// (`docs/dev/performance/3045-pairs.md`). Read by the solver crate.
     pub pairs: bool,
+    /// A model whose cost weighs a running sum by what one row adds up, such as the height of a
+    /// chain by its length, gets its bound from a table over one number
+    /// (`docs/dev/performance/3045-running-sums.md`). Read by the solver crate.
+    pub running_sums: bool,
 }
 
 impl Default for Extra {
@@ -750,13 +754,14 @@ impl Default for Extra {
             stages: true,
             ratios: true,
             pairs: true,
+            running_sums: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 18] = [
+    pub const NAMES: [&'static str; 19] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -775,6 +780,7 @@ impl Extra {
         "stages",
         "ratios",
         "pairs",
+        "running_sums",
     ];
 
     /// The switch of the method called `name`.
@@ -798,6 +804,7 @@ impl Extra {
             "stages" => Some(&mut self.stages),
             "ratios" => Some(&mut self.ratios),
             "pairs" => Some(&mut self.pairs),
+            "running_sums" => Some(&mut self.running_sums),
             _ => None,
         }
     }

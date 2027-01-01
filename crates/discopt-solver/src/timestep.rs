@@ -304,24 +304,39 @@ pub(crate) fn reads(on: &[BTreeSet<usize>]) -> BTreeSet<usize> {
     on.iter().flatten().copied().collect()
 }
 
-/// The terms of the objective and of each row, all products of sums multiplied out; `None` if
-/// there are too many or one reads an array.
-pub(crate) fn read(model: &ModelRepr) -> Option<(Vec<Read>, Vec<Vec<Read>>)> {
-    let arena = &model.arena;
-    let mut left = GROWTH * arena.len();
-    let mut read = |id: ExprId| {
-        let terms = expand(arena, id, left)?;
-        left -= terms.len();
+/// Reads terms, as long as there are not too many in all.
+pub(crate) struct Reader<'a> {
+    arena: &'a ExprArena,
+    left: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(arena: &'a ExprArena) -> Self {
+        let left = GROWTH * arena.len();
+        Reader { arena, left }
+    }
+
+    /// The terms of `id`, its products of sums multiplied out; `None` if there are too many or one
+    /// reads an array.
+    pub(crate) fn read(&mut self, id: ExprId) -> Option<Vec<Read>> {
+        let arena = self.arena;
+        let terms = expand(arena, id, self.left)?;
+        self.left -= terms.len();
         let on = |t: Term| {
             let each = t.of.iter().map(|&f| columns(arena, f));
             let all = each.collect::<Option<Vec<_>>>()?;
             Some((t, all))
         };
-        terms.into_iter().map(on).collect::<Option<Vec<_>>>()
-    };
-    let goal = read(model.objective)?;
+        terms.into_iter().map(on).collect()
+    }
+}
+
+/// The terms of the objective and of each row, by [`Reader`].
+pub(crate) fn read(model: &ModelRepr) -> Option<(Vec<Read>, Vec<Vec<Read>>)> {
+    let mut reader = Reader::new(&model.arena);
+    let goal = reader.read(model.objective)?;
     let rows = (model.constraints.iter())
-        .map(|c| read(c.body))
+        .map(|c| reader.read(c.body))
         .collect::<Option<Vec<_>>>()?;
     Some((goal, rows))
 }

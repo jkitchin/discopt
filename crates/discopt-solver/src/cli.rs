@@ -84,6 +84,7 @@ before discopt_options.
   stages=1            0 bounds no chain of stages with linear states by dynamic programming
   ratios=1            0 gets no ends of variables from the ratios of neighbours in products
   pairs=1             0 tries no proof by one local solve where no product joins a third variable
+  running_sums=1      0 makes no table over the sum that weighs the states, as in a hanging chain
   near_points=1       0 starts no local search from a point that is nearly feasible
   plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500
