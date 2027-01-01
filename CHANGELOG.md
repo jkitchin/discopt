@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 The release procedure that produces these entries is documented in
-[`RELEASE.md`](RELEASE.md).
+[`RELEASE.md`](RELEASE.md). New entries are files in [`changelog.d/`](changelog.d/README.md) until then.
 
 ## [Unreleased]
 
