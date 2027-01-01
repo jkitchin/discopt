@@ -1,4 +1,4 @@
-# Ties on open columns: bounds in exact arithmetic (#3047)
+# Ties on open columns: bounds in exact arithmetic (#3050)
 
 **The defect.** Where a cost ties with the rows on a column without a bound, the reduced cost is 0 but for rounding. A
 Neumaier-Shcherbina bound multiplies that rounding with infinity, so it is minus infinity, and neither other multipliers in

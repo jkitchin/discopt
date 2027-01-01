@@ -1,6 +1,6 @@
-# Objectives without an end along a curve, and directions along which nothing changes (#3047)
+# Objectives without an end along a curve, and directions along which nothing changes (#3050)
 
-Three classes of models that stayed open after `3047-ties-on-open-columns.md`: an objective such as `x^3`, integer models with a
+Three classes of models that stayed open after `3050-ties-on-open-columns.md`: an objective such as `x^3`, integer models with a
 flat relaxation over unbounded integers, and `(x - y)^2 + x - y`. "Before" is the commit `df2d17b60`; the release binary of the
 `discopt-solver` command, 1 thread.
 
