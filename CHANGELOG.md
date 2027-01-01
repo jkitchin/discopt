@@ -29,6 +29,13 @@ The release procedure that produces these entries is documented in
   rewrote all of these itself, by the variables' bounds alone. As the solver counts the rows too, it now takes some models with
   `atan2` or a variable exponent that it refused before.
 
+- **The Rust solver reads the logic of a `.nl` file (#2610).** Logical constraints (`and`, `or`, `not`, `==>`, `<==>`, `count`,
+  `atleast` and its relatives, `numberof`, `alldiff`), which is also how indicator constraints are written there, `if`, and the
+  remainder are read in text and binary files, by the command `discopt-solver` and by `solve_nl` and `ModelFile`. A strict
+  inequality holds strictly in the answer; where the best value is only approached, the status is `unresolved`. A function that a
+  file imports can be given by a Rust program (`ModelFile::read_with`), with one argument. Without it the file is refused by the
+  name of the function, as before. `discopt.modeling.from_nl` in Python still refuses files with conditions.
+
 ### Changed
 
 - **Polynomials over 0/1 variables are solved exactly at larger sizes.** Where no constraint holds the variables, the Rust solver
@@ -60,8 +67,17 @@ The release procedure that produces these entries is documented in
   `transswitch0030r` and `0030p`, which need more threads or time, eleven of them are models that no solver listed there has
   closed. The option `semidefinite = 0` of the Rust solver switches it off.
 
+- **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
+  its big-M row was refused, and is now searched case by case.
+
+- **Fewer local searches in a nonconvex search (#2610).** In the Rust solver a local solve that ends at the value of the best point
+  again now halves the free work of the next one, down to 1/32, and its iteration limit no longer doubles once there is a point.
+
 ### Fixed
 
+- **A search that goes on after its point is moved keeps its tree (#2610).** When the point of a nonconvex model is moved onto its
+  rows and the proof no longer closes, the Rust solver searched the model a second time from the start. It goes on from the tree
+  it has first, and begins anew only where that does not do.
 - **A point near a pole is not accepted for a bound that it misses by a rounding.** With `z + w <= t` and `z / t >= 2`, which
   exclude each other for `w >= 0`, the point `z = 2e-12, t = 1e-12, w = -1e-12` passed: each row held, one of them by the miss
   of the bound alone. A solve of such a model with a `dm.external` function could return a point, with the status `time_limit`.
@@ -122,8 +138,8 @@ The release procedure that produces these entries is documented in
   at the root took all the time it was given. Such a model is now settled at the root: `infeasible`, or `optimal` with a point
   within the tolerances. A start that is feasible only by the size of its row was dropped by the MILP engine and came back at the
   time limit as `optimal`, below the bound of the search; its value now limits the search from the beginning.
-- **The `.nl` reader takes an `if` whose condition is a number (#3021).** It is the operand that the number names. Any other
-  condition is refused as before.
+- **The `.nl` reader takes an `if` whose condition is a number (#3021).** It is the operand that the number names. In
+  Python any other condition is refused as before.
 - **`solver="direct"` and `solver="surrogate"` on a `dm.external` block without `hess` print no errors (#3000).** The local solve
   that refines their point asked for second derivatives and failed, up to 33 `ERROR` lines. It approximates them now, so the
   point is refined as well. The warning about the missing bound says that a sampling search has none, and `algorithm_route`

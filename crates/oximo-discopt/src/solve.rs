@@ -2,7 +2,7 @@
 
 use crate::translate::{Problem, Resident};
 use crate::{backend, rejection, DiscoptOptions};
-use discopt_solver::{Model as Native, ModelError, OptionValue, Outcome, RefusalKind};
+use discopt_solver::{ModelError, OptionValue, Outcome, RefusalKind};
 use oximo_solver::SolverError;
 use std::time::{Duration, Instant};
 
@@ -40,16 +40,6 @@ pub(crate) struct Engine {
     pub(crate) reuses: u64,
 }
 
-/// What a solve gave.
-pub(crate) struct Solved {
-    /// Best first, never empty.
-    pub(crate) outcomes: Vec<Outcome>,
-    /// The model that gave them, where it is not the engine's.
-    other: Option<Resident>,
-    /// What the caller should know of the way there.
-    pub(crate) note: Option<String>,
-}
-
 impl Engine {
     pub(crate) fn has_model(&self) -> bool {
         self.state.is_some()
@@ -59,14 +49,14 @@ impl Engine {
         self.state = None;
     }
 
-    /// Solve `problem` for its `count` best solutions. An error leaves no model behind.
+    /// Solve `problem` for its `count` best solutions, best first and at least one. An error leaves no model behind.
     pub(crate) fn solve(
         &mut self,
         problem: Problem,
         opts: &DiscoptOptions,
         clock: Clock,
         count: usize,
-    ) -> Result<Solved, SolverError> {
+    ) -> Result<Vec<Outcome>, SolverError> {
         let kept = self.state.take().filter(|s| {
             // An option once set cannot be taken back.
             s.params == opts.params() && !s.resident.is_spent(&s.problem, &problem)
@@ -80,7 +70,7 @@ impl Engine {
             }
             None => {
                 self.builds += 1;
-                Resident::new(&problem, false)?
+                Resident::new(&problem)?
             }
         };
         opts.apply(&mut resident.native, clock.left())?;
@@ -89,68 +79,31 @@ impl Engine {
             0 | 1 => native.solve().map(|o| vec![o]),
             _ => native.solve_pool(count),
         };
-        let solved = match found {
-            Ok(outcomes) => Solved {
-                outcomes,
-                other: None,
-                note: None,
-            },
-            Err(ModelError::NoFiniteBound(what)) if count <= 1 => {
-                by_cases(&problem, opts, clock, &what)?
-            }
-            Err(why) => return Err(refused(why).unwrap_or_else(backend)),
-        };
+        let outcomes = found.map_err(refused)?;
         self.state = Some(State {
             params: opts.params().to_vec(),
             problem,
             resident,
         });
-        Ok(solved)
+        Ok(outcomes)
     }
 
-    /// The problem and the model of the last solve, which gave `solved`.
-    pub(crate) fn model_of<'a>(
-        &'a mut self,
-        solved: &'a mut Solved,
-    ) -> (&'a Problem, &'a mut Resident) {
+    /// The problem and the model of the last solve.
+    pub(crate) fn last(&mut self) -> (&Problem, &mut Resident) {
         let state = self.state.as_mut().expect("a solve that ended well");
-        let resident = solved.other.as_mut().unwrap_or(&mut state.resident);
-        (&state.problem, resident)
+        (&state.problem, &mut state.resident)
     }
 }
 
 /// The answer for a model with a function that the solver has no method for, at least not for
-/// these ranges; `Err` hands any other error back.
-fn refused(why: ModelError) -> Result<SolverError, ModelError> {
+/// these ranges, or that of any other error.
+fn refused(why: ModelError) -> SolverError {
     match why {
         ModelError::Refused(why)
             if matches!(why.kind, RefusalKind::Function | RefusalKind::Exponent) =>
         {
-            Ok(rejection(why.to_string()))
+            rejection(why.to_string())
         }
-        why => Err(why),
+        why => backend(why),
     }
-}
-
-/// Solve a model whose choices cannot be written as rows, for want of the bound `what`, by a
-/// search over them.
-fn by_cases(
-    problem: &Problem,
-    opts: &DiscoptOptions,
-    clock: Clock,
-    what: &str,
-) -> Result<Solved, SolverError> {
-    let mut resident = Resident::new(problem, true)?;
-    opts.apply(&mut resident.native, clock.left())?;
-    let outcome = Native::solve_cases(&resident.native).map_err(|why| {
-        let both = |why| backend(format!("no finite bound for {what}, and by cases: {why}"));
-        refused(why).unwrap_or_else(both)
-    })?;
-    Ok(Solved {
-        outcomes: vec![outcome],
-        other: Some(resident),
-        note: Some(format!(
-            "solved by a search over the cases, as there is no finite bound for {what}"
-        )),
-    })
 }

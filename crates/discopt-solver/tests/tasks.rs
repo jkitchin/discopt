@@ -277,15 +277,17 @@ fn conditions_agree_with_enumeration() {
     assert!(solved > 40, "{solved} {empty}");
 }
 
-/// A row that has no value where its switch is off cannot be a big-M row.
+/// A row that has no value where its switch is off cannot be a big-M row: it is a case.
 #[test]
-fn a_condition_needs_a_value_everywhere() {
+fn a_condition_without_a_value_everywhere() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, -1.0, 5.0).unwrap();
     let z = m.add_var(Binary, 0.0, 1.0).unwrap();
     m.add_indicator(z, true, -INF, x.log(), 1.0).unwrap();
     m.set_objective(Minimize, x + 0.1 * z).unwrap();
-    assert!(matches!(m.solve(), Err(ModelError::NoFiniteBound(_))));
+    let s = m.solve().unwrap();
+    near(s.value(x).unwrap(), -1.0, 1e-6);
+    near(s.value(z).unwrap(), 0.0, 1e-6);
     m.set_bounds(x, 0.5, 5.0).unwrap();
     near(m.solve().unwrap().value(x).unwrap(), 0.5, 1e-6);
 }

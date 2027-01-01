@@ -236,7 +236,7 @@ impl Problem {
             return None;
         }
         // A model that cannot be built or written as rows is for the solve to judge.
-        let made = Resident::new(self, false).ok()?;
+        let made = Resident::new(self).ok()?;
         made.native.refusal().ok()?.map(|why| why.to_string())
     }
 
@@ -316,9 +316,6 @@ pub(crate) struct Resident {
     pub(crate) cones: Vec<Option<Constr>>,
     pub(crate) sets: Vec<Option<Constr>>,
     pub(crate) indicators: Vec<Option<Constr>>,
-    /// Write indicators and ordered sets as disjunctions, which
-    /// [`Native::solve_cases`] takes without finite bounds.
-    by_cases: bool,
     /// Constraints deleted so far; each leaves a place in the solver's model.
     deleted: usize,
 }
@@ -327,7 +324,7 @@ pub(crate) struct Resident {
 const MOST_DELETED: usize = 1000;
 
 impl Resident {
-    pub(crate) fn new(problem: &Problem, by_cases: bool) -> Result<Self, SolverError> {
+    pub(crate) fn new(problem: &Problem) -> Result<Self, SolverError> {
         let mut out = Resident {
             native: Native::new(),
             vars: Vec::new(),
@@ -336,7 +333,6 @@ impl Resident {
             cones: Vec::new(),
             sets: Vec::new(),
             indicators: Vec::new(),
-            by_cases,
             deleted: 0,
         };
         out.update(None, problem).map_err(backend)?;
@@ -509,21 +505,10 @@ impl Resident {
 
     fn ordered(&mut self, set: &Ordered) -> Result<Constr, ModelError> {
         let members: Vec<Var> = set.members.iter().map(|&k| self.vars[k]).collect();
-        if !self.by_cases {
-            return match set.most {
-                1 => self.native.add_sos1(&members),
-                _ => self.native.add_sos2(&members),
-            };
+        match set.most {
+            1 => self.native.add_sos1(&members),
+            _ => self.native.add_sos2(&members),
         }
-        // A case for each place of the neighbours that may not be 0.
-        let last = members.len().saturating_sub(set.most);
-        let cases = (0..=last).map(|k| {
-            let out = members.iter().enumerate();
-            out.filter(|(j, _)| *j < k || *j >= k + set.most)
-                .map(|(_, &x)| (0.0, x.into(), 0.0))
-                .collect()
-        });
-        self.native.add_either(cases.collect())
     }
 
     fn indicator(&mut self, i: &Indicator) -> Result<Constr, ModelError> {
@@ -534,15 +519,7 @@ impl Resident {
             true => (0.0, Expr::from(1.0), 0.0),
             false => (i.row.lower, body, i.row.upper),
         };
-        if !self.by_cases {
-            return self
-                .native
-                .add_indicator(switch, i.when, lower, body, upper);
-        }
-        let (on, off) = if i.when { (1.0, 0.0) } else { (0.0, 1.0) };
-        self.native.add_either(vec![
-            vec![(off, switch.into(), off)],
-            vec![(on, switch.into(), on), (lower, body, upper)],
-        ])
+        self.native
+            .add_indicator(switch, i.when, lower, body, upper)
     }
 }

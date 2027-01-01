@@ -22,6 +22,7 @@ pub mod lot_sizing;
 pub mod lp;
 pub mod lp_file;
 pub mod mps;
+pub mod nl_conditions;
 pub mod nl_parser;
 pub mod nl_writer;
 pub mod normal;

@@ -1,6 +1,8 @@
 //! A model built in memory, edited and solved again.
 
 use crate::again::solve_again;
+use crate::cases::Refusal;
+use crate::conditions::{solve_with, Conditions};
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
@@ -18,7 +20,7 @@ use discopt_core::expr::{
     atan2, centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
     MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
-use discopt_core::operator::{Operator, Registration};
+use discopt_core::operator::{Operator, OperatorId, Registration};
 use discopt_core::signed_power::SignedPower;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
@@ -97,7 +99,8 @@ pub enum ModelError {
     },
     /// An indicator, either-or or SOS constraint needs a finite bound that neither the
     /// declared bounds nor the other constraints imply, or a value where a function has
-    /// none. Nothing is guessed in its place.
+    /// none. Nothing is guessed in its place. [`Model::solve`] does without such a bound;
+    /// the other ways to solve do not.
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
@@ -105,6 +108,8 @@ pub enum ModelError {
     NoPart(String),
     /// Why [`Model::combine_disjunctions`] does not take these.
     NotCombined(String),
+    /// The model of a file has strict inequalities, which only [`Model::solve`] takes.
+    Strict,
     /// The solve found no point.
     NoPoint,
     /// The call is for a linear model, or for one with integers beside; this is the part of
@@ -133,6 +138,9 @@ impl fmt::Display for ModelError {
             ModelError::BadFile(why) => f.write_str(why),
             ModelError::Repeated => f.write_str(
                 "a variable appears twice in one SOS constraint, disjunction or choice of parts",
+            ),
+            ModelError::Strict => f.write_str(
+                "the model has strict inequalities or a `not equal`, which only `solve` takes",
             ),
             ModelError::NoSides => f.write_str("the constraint has no sides or coefficients"),
             ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
@@ -171,6 +179,7 @@ impl ModelError {
             ModelError::Outdated => "outdated",
             ModelError::BadFile(_) => "bad_file",
             ModelError::Repeated => "repeated",
+            ModelError::Strict => "strict",
             ModelError::NoSides => "no_sides",
             ModelError::UnknownOption(_) => "unknown_option",
             ModelError::BadOption { .. } => "bad_option",
@@ -286,6 +295,10 @@ impl Function {
     /// This function of `argument`.
     pub fn of(&self, argument: impl Into<Expr>) -> Expr {
         argument.into().then(Token::Own(self.clone()))
+    }
+
+    pub(crate) fn id(&self) -> OperatorId {
+        self.0.id()
     }
 
     fn func(&self) -> MathFunc {
@@ -1209,6 +1222,15 @@ pub(crate) struct VarData {
     pub(crate) upper: f64,
 }
 
+/// Constraints whose limits are left out, which are strict inequalities of a file.
+#[derive(Debug)]
+struct Strict {
+    /// Those with the limits in.
+    slots: Vec<usize>,
+    parts: Vec<ConstrData>,
+    reads: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ConstrData {
     /// `lower <= body <= upper`
@@ -1278,6 +1300,8 @@ pub struct Model {
     pub(crate) id: u64,
     pub(crate) vars: Vec<Option<VarData>>,
     pub(crate) constraints: Vec<Option<ConstrData>>,
+    /// Strict inequalities of a file, whose limits are in `constraints`.
+    strict: Vec<Strict>,
     /// Names by slot, where one was given.
     pub(crate) names: HashMap<usize, String>,
     pub(crate) row_names: HashMap<usize, String>,
@@ -1329,6 +1353,7 @@ impl Model {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vars: Vec::new(),
             constraints: Vec::new(),
+            strict: Vec::new(),
             names: HashMap::new(),
             row_names: HashMap::new(),
             objective: Body::default(),
@@ -1402,6 +1427,9 @@ impl Model {
                 return Err(ModelError::InUse(format!("constraint {k}")));
             }
         }
+        if self.strict.iter().any(|s| s.reads.contains(&slot)) {
+            return Err(ModelError::InUse("a strict inequality".into()));
+        }
         self.vars[slot] = None;
         self.touch(Part::Variable(slot));
         self.start.remove(&slot);
@@ -1443,7 +1471,8 @@ impl Model {
     /// It is solved as a row that a finite bound on `body` switches off. That bound comes
     /// from the variables' bounds and the model's other constraints. Where there is none,
     /// or where `body` has no value at some point of those bounds, as `log(x)` at 0,
-    /// [`solve`](Self::solve) fails with [`ModelError::NoFiniteBound`].
+    /// [`solve`](Self::solve) branches on the switch instead, which is slower, and the
+    /// other ways to solve fail with [`ModelError::NoFiniteBound`].
     pub fn add_indicator(
         &mut self,
         switch: Var,
@@ -1615,14 +1644,14 @@ impl Model {
         self.add_norm(all, u + v)
     }
 
-    /// Add "at most one of `vars` is not zero". Every one of them needs finite bounds,
-    /// as in [`add_indicator`](Self::add_indicator).
+    /// Add "at most one of `vars` is not zero". One without finite bounds is
+    /// slower, as in [`add_indicator`](Self::add_indicator).
     pub fn add_sos1(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
         self.add_sos(1, vars)
     }
 
     /// Add "at most two of `vars` are not zero, and two are neighbours in this order".
-    /// Every one of them needs finite bounds, as in
+    /// One without finite bounds is slower, as in
     /// [`add_indicator`](Self::add_indicator).
     pub fn add_sos2(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
         self.add_sos(2, vars)
@@ -1652,6 +1681,7 @@ impl Model {
                 return Err(ModelError::NoSides)
             }
         }
+        self.loosen(c.slot);
         self.touch(Part::Sides(c.slot));
         Ok(())
     }
@@ -1671,6 +1701,7 @@ impl Model {
                 return Err(ModelError::NoSides)
             }
         }
+        self.loosen(c.slot);
         self.touch(Part::Constraint(c.slot));
         Ok(())
     }
@@ -1683,6 +1714,7 @@ impl Model {
             ConstrData::Sos(..) | ConstrData::Formula(..) => false,
         };
         self.constraints[c.slot] = None;
+        self.loosen(c.slot);
         self.touch(if own {
             Part::All
         } else {
@@ -1968,7 +2000,50 @@ impl Model {
     // --- solving ---
 
     /// Solve the model to global optimality.
+    ///
+    /// A condition such as an [indicator](Self::add_indicator) becomes rows if the bounds for
+    /// that are finite, and otherwise a choice that the search branches on, which is slower.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
+        if self.strict().next().is_some() {
+            return self.solve_apart();
+        }
+        match self.solve_kept() {
+            Err(ModelError::NoFiniteBound(_)) => self.solve_apart(),
+            out => out,
+        }
+    }
+
+    /// [`solve`](Self::solve) where the conditions are not all written as rows.
+    fn solve_apart(&self) -> Result<Outcome, ModelError> {
+        let begun = Instant::now();
+        let (mut base, places) = Kept::of(self, None).split();
+        let all = (self.constraints.iter().enumerate()).filter_map(|(k, c)| Some((k, c.as_ref()?)));
+        let logic = self.conditions(all, false, &mut base.arena, &places)?.logic;
+        let strict = self.strict().flat_map(|s| &s.parts).enumerate();
+        let tight = self.conditions(strict, true, &mut base.arena, &places)?;
+        let start = (!self.start.is_empty()).then(|| {
+            let at = |slot: &usize| match self.vars[*slot] {
+                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
+                None => 0.0,
+            };
+            places.columns.iter().map(at).collect()
+        });
+        let opts = SolveOptions {
+            start,
+            time_limit: (self.options.time_limit).map(|t| t.saturating_sub(begun.elapsed())),
+            ..self.options.clone()
+        };
+        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
+        let found = solve_with(&base, &logic, tight, &opts, &search).map_err(|why| match why {
+            Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
+            Refusal::Model(why) => ModelError::Refused(why),
+        })?;
+        let mut outcome = self.outcome(&places, found, None);
+        self.ended(&mut outcome, begun);
+        Ok(outcome)
+    }
+
+    fn solve_kept(&self) -> Result<Outcome, ModelError> {
         let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
         let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = held().take();
@@ -2203,6 +2278,40 @@ impl Model {
         kept.take()
     }
 
+    /// Take the constraints from slot `from` on out again, and hold them, together with those
+    /// in `slots`, as their form without the limits of strict inequalities. `reads` are the
+    /// variables in them.
+    pub(crate) fn hold_strictly(&mut self, from: usize, slots: Vec<usize>, reads: Vec<Var>) {
+        let parts = self.constraints.split_off(from);
+        self.strict.push(Strict {
+            slots,
+            parts: parts.into_iter().flatten().collect(),
+            reads: reads.into_iter().map(|v| v.slot).collect(),
+        });
+        self.touch(Part::All);
+    }
+
+    /// Forget the strict form of the constraint in `slot`, which is another one now.
+    fn loosen(&mut self, slot: usize) {
+        self.strict.retain(|s| !s.slots.contains(&slot));
+    }
+
+    /// The strict inequalities whose constraints are all in the model.
+    fn strict(&self) -> impl Iterator<Item = &Strict> {
+        let there = |s: &usize| self.constraints[*s].is_some();
+        self.strict
+            .iter()
+            .filter(move |s| s.slots.iter().all(there))
+    }
+
+    /// Only [`solve`](Self::solve) knows strict inequalities.
+    pub(crate) fn no_strict(&self) -> Result<(), ModelError> {
+        match self.strict().next() {
+            Some(_) => Err(ModelError::Strict),
+            None => Ok(()),
+        }
+    }
+
     /// The body of a constraint, if the three make one.
     pub(crate) fn checked_body(
         &self,
@@ -2264,7 +2373,22 @@ impl Model {
         arena: &mut ExprArena,
         places: &Places,
     ) -> Result<Vec<Logic>, ModelError> {
+        self.no_strict()?;
+        let all = (self.constraints.iter().enumerate()).filter_map(|(k, c)| Some((k, c.as_ref()?)));
+        Ok(self.conditions(all, false, arena, places)?.logic)
+    }
+
+    /// `of`, with a number for each, over columns. Those that are rows are left out unless
+    /// `rows`.
+    fn conditions<'a>(
+        &self,
+        of: impl Iterator<Item = (usize, &'a ConstrData)>,
+        rows: bool,
+        arena: &mut ExprArena,
+        places: &Places,
+    ) -> Result<Conditions, ModelError> {
         let column = &places.column;
+        let mut plain = Vec::new();
         let mut row = |body: &Body, lower: f64, upper: f64| LogicRow {
             terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
             rest: {
@@ -2292,9 +2416,12 @@ impl Model {
             }
         };
         let mut out = Vec::new();
-        for (k, c) in self.constraints.iter().enumerate() {
+        for (k, c) in of {
             match c {
-                Some(ConstrData::Indicator(z, when, body, lower, upper)) => {
+                ConstrData::Row(body, lower, upper) if rows => {
+                    plain.push(row(body, *lower, *upper));
+                }
+                ConstrData::Indicator(z, when, body, lower, upper) => {
                     out.push(Logic::Indicator {
                         name: format!("indicator constraint {k}"),
                         switch: switch(*z)?,
@@ -2302,7 +2429,7 @@ impl Model {
                         row: row(body, *lower, *upper),
                     });
                 }
-                Some(ConstrData::Either(cases)) => out.push(Logic::Either {
+                ConstrData::Either(cases) => out.push(Logic::Either {
                     groups: cases.groups.clone(),
                     how: self.disjunctions,
                     name: format!("either-or constraint {k}"),
@@ -2314,11 +2441,11 @@ impl Model {
                         .collect::<Result<_, _>>()?,
                     parts: parts.clone(),
                 }),
-                Some(ConstrData::Formula(node)) => out.push(Logic::Formula {
+                ConstrData::Formula(node) => out.push(Logic::Formula {
                     name: format!("logic constraint {k}"),
                     node: node.map(&mut |&s| switch(s))?,
                 }),
-                Some(ConstrData::Sos(most, members)) if members.len() > *most => {
+                ConstrData::Sos(most, members) if members.len() > *most => {
                     out.push(Logic::Sos {
                         name: format!("SOS constraint {k}"),
                         most: *most,
@@ -2342,7 +2469,10 @@ impl Model {
                 }
             }
         }
-        Ok(out)
+        Ok(Conditions {
+            rows: plain,
+            logic: out,
+        })
     }
 }
 

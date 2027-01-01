@@ -929,7 +929,8 @@ impl Milp {
             });
         }
         // A kept basis starts the engine's root, and rows written on demand need its search.
-        if self.integer.is_empty() && hooks.points.is_none() && opts.memory.is_none() {
+        let memory = opts.memory.as_ref().filter(|m| m.keeps_bases());
+        if self.integer.is_empty() && hooks.points.is_none() && memory.is_none() {
             if let Some((found, _)) = self.vertex(&mut check, opts, deadline, None) {
                 if let (Some(_), Some(first)) = (&found.solution.x, &opts.first_point) {
                     first.note();
@@ -1001,7 +1002,7 @@ impl Milp {
                 hooks,
                 ..self.whole(self.most_nodes(opts, hooks), left(deadline))
             };
-            let search = || match &opts.memory {
+            let search = || match memory {
                 None => self.searched(run, opts, deadline),
                 Some(memory) => {
                     let start = memory.basis().map(|b| self.started(model, &b));

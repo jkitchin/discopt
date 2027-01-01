@@ -23,6 +23,7 @@ mod cases;
 mod certificate;
 mod columns;
 mod complementarity;
+mod conditions;
 mod cones;
 mod cut_proofs;
 mod cuts;
@@ -159,6 +160,7 @@ use discopt_core::bnb::outer_approx::{OaHook, OaRound};
 use discopt_core::bnb::pattern_bounds::{self, PatternBounds};
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::root_cuts;
+use discopt_core::bnb::search_memory::SearchMemory;
 use discopt_core::bnb::spatial_solve::LocalSolver as _;
 use discopt_core::bnb::spatial_solve::{
     box_centre, check_nesting, first_point, root_box, solve_spatial_with,
@@ -181,6 +183,9 @@ const RACE_MAX: Duration = Duration::from_secs(5);
 const RACE_SHARE: usize = 10;
 /// Most time for a point to fall back on ([`some_point`]), with a twentieth of the whole.
 const SPARE_MAX: Duration = Duration::from_secs(1);
+/// The part, one in so many, of the nodes of the first search that its tree gets to go on from
+/// a point moved onto its rows ([`again_from`]), beside [`AGAIN_NODES`].
+const RESUMED_SHARE: usize = 4;
 /// Nodes for a search from a point moved onto its rows ([`again_from`]), beside twice those of
 /// the search before. On 300 models with a row like `x^2 <= 0`, at gaps of 1e-4, 2e-5 and 1e-6,
 /// a search that closed the gap took 14 at most (`docs/dev/performance-plan.md`, section 301).
@@ -694,9 +699,15 @@ fn without_value(model: &ModelRepr, opts: &SolveOptions) -> bool {
 
 fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let mut answer = by_method(model, opts)?;
+    // The search from the moved point goes on from the tree of the first one.
+    let memory = opts.memory.clone();
+    let own = SolveOptions {
+        memory: memory.or_else(|| (!linear::is_linear(model)).then(SearchMemory::of_trees)),
+        ..opts.clone()
+    };
+    let mut answer = by_method(model, &own)?;
     if let Some(p) = point_on_rows(model, &answer, opts) {
-        answer = again_from(p, model, answer, &remaining(opts, started));
+        answer = again_from(p, model, answer, &remaining(&own, started));
     }
     let open = answer.status == SolveStatus::Unresolved && answer.x.is_none();
     if open && without_value(model, opts) {
@@ -740,43 +751,63 @@ fn point_on_rows(model: &ModelRepr, s: &Solution, opts: &SolveOptions) -> Option
 /// The cutoff of `first` was a value that no point on the rows has, and it cut them off. The
 /// tree keeps its rows to a tolerance as well and may never come near the value of `p`, so the
 /// search has a number of nodes and `first` stands where they do not do.
+///
+/// It begins with the leaves of the tree of `first` where [`SolveOptions::memory`] has them: a
+/// bound that closes the gap on `p` too is not proved twice (#2610). Those leaves are small
+/// boxes about a point that is off its rows, and a search from the root can need fewer nodes
+/// than they do. So they get a share of the nodes ([`RESUMED_SHARE`]) and the search from the
+/// root follows, with its own number, where they do not do.
 fn again_from(
     p: CheckedPoint,
     model: &ModelRepr,
     mut first: Solution,
     opts: &SolveOptions,
 ) -> Solution {
-    let nodes = AGAIN_NODES.saturating_add(first.nodes.saturating_mul(2));
-    let own = SolveOptions {
-        max_nodes: nodes.min(opts.max_nodes.saturating_sub(first.nodes)),
-        start: Some(p.x),
-        on_the_way: true,
-        first_point: None,
-        memory: None,
-        ..opts.clone()
-    };
-    if own.max_nodes == 0 || own.time_limit.is_some_and(|t| t.is_zero()) {
-        return first;
+    let started = Instant::now();
+    let proved = first.nodes;
+    let resumed = opts.memory.as_ref().filter(|m| m.turn());
+    let turns = [
+        resumed.map(|m| (Some(m.clone()), proved / RESUMED_SHARE)),
+        Some((None, proved.saturating_mul(2))),
+    ];
+    let mut told = false;
+    for (memory, nodes) in turns.into_iter().flatten() {
+        let left = opts.max_nodes.saturating_sub(first.nodes);
+        let own = SolveOptions {
+            max_nodes: AGAIN_NODES.saturating_add(nodes).min(left),
+            start: Some(p.x.clone()),
+            on_the_way: true,
+            first_point: None,
+            memory,
+            ..remaining(opts, started)
+        };
+        if own.max_nodes == 0 || own.time_limit.is_some_and(|t| t.is_zero()) {
+            break;
+        }
+        if let Some(log) = opts.log.as_ref().filter(|_| !told) {
+            log.line(&format!(
+                "the point is worth {} on its rows, which leaves the gap open: the search goes \
+                 on from there",
+                p.objective
+            ));
+        }
+        told = true;
+        let _part = within("from the point on its rows");
+        // An error is no news of the model: the first search had it whole.
+        let Ok(second) = by_method(model, &own) else {
+            continue;
+        };
+        if second.status == SolveStatus::Optimal && point_on_rows(model, &second, opts).is_none() {
+            return combine(first, second, model.objective_sense);
+        }
+        first.nodes += second.nodes;
+        first.rejected_points += second.rejected_points;
+        first.local_calls += second.local_calls;
+        first.local_improvements += second.local_improvements;
+        if second.status == SolveStatus::Interrupted {
+            break;
+        }
     }
-    if let Some(log) = &opts.log {
-        log.line(&format!(
-            "the point is worth {} on its rows, which leaves the gap open: the search goes on \
-             from there",
-            p.objective
-        ));
-    }
-    let _part = within("from the point on its rows");
-    // An error is no news of the model: the first search had it whole.
-    let Ok(second) = by_method(model, &own) else {
-        return first;
-    };
-    if second.status == SolveStatus::Optimal && point_on_rows(model, &second, opts).is_none() {
-        return combine(first, second, model.objective_sense);
-    }
-    first.nodes += second.nodes;
-    first.rejected_points += second.rejected_points;
-    first.local_calls += second.local_calls;
-    first.local_improvements += second.local_improvements;
     first
 }
 
@@ -1866,6 +1897,66 @@ mod tests {
         }
         let s = again_from(p, &model, once.clone(), &opts);
         assert!(s.objective > once.objective && s.nodes > once.nodes);
+    }
+
+    /// #2610: the second search goes on from the tree of the first. Where that does not do, it
+    /// begins at the root as without the tree, so no proof is lost.
+    #[test]
+    fn the_second_search_goes_on_from_the_first() {
+        let (mut fewer, mut both_proved, mut searched) = (0, 0, 0);
+        for (phase, size, gap) in [
+            (0.0, 1.0, 1e-4),
+            (8.88, 1.0, 1e-4),
+            (13.32, 1.0, 1e-4),
+            (14.8, 0.3, 1e-5),
+            (19.24, 0.3, 1e-4),
+            (21.46, 0.3, 1e-4),
+        ] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, -3.0, 3.0).unwrap();
+            let y = m.add_var(VarType::Continuous, 0.0, 3.0).unwrap();
+            let b = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+            m.add_constraint(f64::NEG_INFINITY, x * x - 9.0 * b, 0.0)
+                .unwrap();
+            m.add_constraint(f64::NEG_INFINITY, y + 3.0 * b, 3.0)
+                .unwrap();
+            // Waves beside it that take a tree.
+            let z = m.add_var(VarType::Continuous, -4.0, 4.0).unwrap();
+            let w = m.add_var(VarType::Continuous, -4.0, 4.0).unwrap();
+            let waves = (2.0 * z + w + phase).sin() * (z - 2.0 * w).cos();
+            let cost = (x - 2.0).pow(2.0) + (y - 2.0).pow(2.0) + size * waves + 0.05 * (z * w);
+            m.set_objective(ObjectiveSense::Minimize, cost + 1.0)
+                .unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let run = |memory: Option<SearchMemory>| {
+                let opts = SolveOptions {
+                    memory,
+                    deterministic: true,
+                    rel_gap: gap,
+                    ..SolveOptions::default()
+                };
+                let first = by_method(&model, &opts).unwrap();
+                let p = point_on_rows(&model, &first, &opts)?;
+                let s = again_from(p, &model, first.clone(), &opts);
+                let proved = point_on_rows(&model, &s, &opts).is_none();
+                Some((proved, s.nodes, s.objective.unwrap(), s.bound.unwrap()))
+            };
+            let Some(anew) = run(None) else { continue };
+            let on = run(Some(SearchMemory::of_trees())).unwrap();
+            searched += 1;
+            assert!(on.0 || !anew.0, "a proof is lost: {on:?} {anew:?}");
+            if on.0 && anew.0 {
+                both_proved += 1;
+                assert!((on.2 - anew.2).abs() <= 2.0 * gap * anew.2.abs().max(1.0));
+                assert!(on.3.max(anew.3) <= on.2.min(anew.2) + 1e-6);
+            }
+            fewer += usize::from(on.0 && on.1 < anew.1);
+        }
+        assert!(
+            searched >= 4 && both_proved >= 2,
+            "{searched} {both_proved}"
+        );
+        assert!(fewer >= 2, "{fewer} of {searched}");
     }
 
     /// #3017: both forms of a model of integers with functions are tried and one goes on, and

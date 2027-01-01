@@ -40,6 +40,7 @@ pub(crate) struct Program {
 impl Program {
     /// `model`, if every part of it is linear.
     pub(crate) fn of(model: &Model) -> Result<Program, ModelError> {
+        model.no_strict()?;
         let linear = |body: &Body, what: String| match model.no_row(body) {
             Some(why) => Err(ModelError::NotLinear(format!("{what} has {why}"))),
             None => Ok(()),

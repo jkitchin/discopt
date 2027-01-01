@@ -569,7 +569,12 @@ fn matched(
     column: &[usize],
 ) -> HashMap<u32, u32> {
     let mut to: HashMap<u32, u32> = (0..).zip(column.iter().map(|&j| j as u32)).collect();
-    let at: HashMap<Meaning, u32> = (meanings(new).into_iter()).map(|(w, m)| (m, w)).collect();
+    // Two columns can have one meaning. Either would do, and the first is the same in each run.
+    let mut at: HashMap<Meaning, u32> = HashMap::new();
+    for (w, m) in meanings(new) {
+        let first = at.entry(m).or_insert(w);
+        *first = w.min(*first);
+    }
     // Terms read terms, a few levels deep.
     let mut left: Vec<(&u32, &Meaning)> = old.iter().collect();
     loop {
@@ -703,6 +708,8 @@ pub struct RootBasis {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// By [`SearchMemory::of_trees`].
+    trees_only: bool,
     basis: Option<RootBasis>,
     last: Vec<KeptTree>,
     next: Vec<KeptTree>,
@@ -717,16 +724,32 @@ struct Inner {
 pub struct SearchMemory(Arc<Mutex<Inner>>);
 
 impl SearchMemory {
+    /// A memory for the searches of one solve. It has nothing for a linear model, whose solve
+    /// is then as without one.
+    pub fn of_trees() -> Self {
+        let memory = SearchMemory::default();
+        memory.inner().trees_only = true;
+        memory
+    }
+
+    /// Whether the basis of a linear root is kept too.
+    pub fn keeps_bases(&self) -> bool {
+        !self.inner().trees_only
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Begin a solve: what the one before left is now what this one may use.
-    pub fn turn(&self) {
+    /// Whether that one left a tree.
+    pub fn turn(&self) -> bool {
         let mut m = self.inner();
-        if !m.next.is_empty() {
+        let left = !m.next.is_empty();
+        if left {
             m.last = std::mem::take(&mut m.next);
         }
+        left
     }
 
     /// The tree of a model that contains `shape`'s, and the columns of its variables.
@@ -1003,6 +1026,23 @@ mod tests {
             }
         }
         assert!(kept == 2000 && left_out > 0, "{kept} {left_out}");
+    }
+
+    /// Two columns with one meaning: a split on either goes to the same one in each run. The
+    /// order of a `HashMap` is another one each time it is made.
+    #[test]
+    fn a_meaning_twice_goes_to_one_column() {
+        let model = model(["x", "y", "z"], 0.0, 1.0, false);
+        let (lo, hi) = ([0.0; 3], [1.0; 3]);
+        let mut spec = crate::bnb::spatial_build::build_spatial_spec(&model, &lo, &hi, None)
+            .unwrap()
+            .spec;
+        let product = |w| EnvTerm::Bilinear { i: 0, j: 1, w };
+        spec.terms = (3..11).map(product).collect();
+        for _ in 0..50 {
+            let to = matched(&meanings(&spec), &spec, &[0, 1, 2]);
+            assert!((3..11).all(|w| to[&w] == 3), "{to:?}");
+        }
     }
 
     #[test]

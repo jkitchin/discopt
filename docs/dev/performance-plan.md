@@ -34159,3 +34159,41 @@ No solver that minlplib.org lists has a bound within 1e-4 of the best value for 
 *Measured*, for `ex8_3_2`: five stirred tanks with any flows between them, `A -> B -> C` and `2A -> D`, as much of `B` as possible. The best known point is a chain of five tanks. Optimised by itself such a chain gives 0.412330, the listed value; one tank gives 0.331327, ten give 0.424547, fifty 0.434554, and plug flow 0.437078.
 
 *Verdict*: the balances add up to a bound for any number of tanks (mixing and reaction, the attainable region), so it cannot be below 0.4371 and leaves 6 % open. What closes the rest has to know that there are five, with recycles between all of them, and that is a theorem about this one kind of model. Not built.
+
+## 314. A heat exchanger model of #2610: local searches that find nothing new, and the last of the gap (2026-12-31)
+
+*Question*: the model posted in #2610 took 3 s at the default gap and 22 s, 85,416 nodes, at `rel_gap=1e-6`. SCIP closes it in 1.4 s and 2,141 nodes. Where does the time go?
+
+*Measured*: about 44 % of the samples of a profile are in the local solver, although a point that is the best but for rounding is there after 0.1 s. And at the tight gap the search ran twice: the best point was moved onto its rows, the proof no longer closed, and the second search began at the root.
+
+*Built*, in the Rust solver:
+
+- The second search goes on from the tree of the first, with a quarter of its nodes. Where that does not do, a search from the root follows, with the number of nodes it had before. Without this second step a proof was lost now and then: the leaves are small boxes about a point that is off its rows, and a search from the root can need fewer nodes.
+- A local solve that ends at the value of the best point again (within 1e-6) halves the free work of the next one, down to 1/32. A better point puts it back.
+- The iteration limit of a local solve no longer stays doubled once there is a point.
+
+Medians of three interleaved runs, deterministic, equal objectives:
+
+| `rel_gap` | before | after |
+|---|---|---|
+| 1e-4 | 2.5 s, 4,907 nodes | 1.4 s, 4,907 nodes |
+| 1e-6 | 20 s, 85,416 nodes | 10 s, 48,341 nodes |
+
+The splits of the first tree are carried over by the meaning of their columns. Where two columns have one meaning, the choice followed the order of a `HashMap`, and the same run took 47,034 or 48,341 nodes. It is now the first column: 16 of 16 runs agree.
+
+60 random models with waves and a row like `x^2 <= 9 b`, at two gaps, of which 108 runs needed the second search: 21 are proved by it, 17 before, and none is lost. All of those searches together take 142,428 nodes, 119,800 before, as most of them prove nothing either way and now do so twice.
+
+*Corpus*: 578 models of MINLPLib, 10 s, five at a time: 512 and 511 optimal, 5 and 5 infeasible, shifted geometric means 0.874 and 0.873 s; 1,122 bounds and all objectives agree with the reference values. 4 points are better and 10 worse. So it is neutral there, and helps where a search is long and its point is early. The two models that lost their proof (`crudeoil_lee1_07`, `gastrans582_warm31_95`) and four with worse points were run again, four times each, interleaved, 20 s: both sides give the same there but for the spread between runs.
+
+A panel before the search from the root was added had 503 and 507 optimal. Three models lost their proof in it (`crudeoil_lee1_07`, `crudeoil_lee2_05`, `gastrans582_cold17`). They need about 10 s: in six interleaved repeats with 30 s both sides prove all of them each time, in 9.2 and 9.2, 9.0 and 8.9, 9.8 and 10.1 s. Of five others, `clay0305hfsg` is proved 4 and 6 times of 6, and `tspn10` takes 14.0 and 16.3 s (standard deviations 1.6 and 1.0).
+
+300 models with a singular row (`x^p <= 3^p b`, known optimum), two gaps: the same status before and after in all, no bound past the optimum. In 60 of 438 proofs the objective is below the exact optimum by more than the gap, before and after alike, and always by no more than the row's tolerance of 1e-6 allows, as `x^2 <= 1e-6` lets `x` be 1e-3.
+
+*Not taken*:
+
+- **No local solve at all after a few without a gain.** Worse points on `heatexch_gen2`, `pointpack08` and `clay0205hfsg`.
+- **A column of its own for the concave mean temperature difference (Chen), with tangents.** Written by hand into the model: time limit at 60 s instead of 3 s.
+- **Other branching.** Reliability 2 and more needs 24,042 nodes at 1e-6, a split halfway between the LP value and the middle (`spatial_midpull` 0.5 for 0.75) 39,651, and both together 10,787 and 2.5 s. But at 1e-4 a reliability of 4 is worse (6,561 nodes), `spatial_midpull` 0.25 and a reliability of 4 are each better than both together (32,171, 24,042 and 36,445), and a pseudocost weight of 3 does not end in 90 s. On the corpus, same setup, 505 models are optimal with the defaults, 508 with reliability 4, 507 with `spatial_midpull` 0.5 and 506 with both, for 2.8, 1.3 and 1.5 % more time. The defaults alone differ by two between two panels. Luck on one model, so the defaults stay.
+- Root cuts, `log_space`, `pattern_bounds`, `near_points` and `lp_dive` change nothing here.
+
+*Open*: SCIP's tree is still 20 times smaller at the tight gap.

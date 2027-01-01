@@ -57,7 +57,7 @@ impl Discopt {
     /// # Errors
     /// For a model with something that the solver has no words for.
     pub fn translate(&self, model: &ModelCore) -> Result<Translation, SolverError> {
-        let made = translate::Resident::new(&translate::Problem::of(model)?, false)?;
+        let made = translate::Resident::new(&translate::Problem::of(model)?)?;
         Ok(Translation {
             model: made.native,
             variables: made.vars,

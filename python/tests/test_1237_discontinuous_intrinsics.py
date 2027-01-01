@@ -44,7 +44,6 @@ with it.
 from __future__ import annotations
 
 import math
-import re
 import tempfile
 from pathlib import Path
 
@@ -158,23 +157,32 @@ def test_functioncall_refuses_at_construction(name):
         core.FunctionCall(name, x)
 
 
-def test_registry_and_nl_parser_refusals_agree():
+def test_registry_and_nl_parser_refusals_agree(tmp_path):
     """The Python registry must not drift from the ``.nl`` parser's C-5 list.
 
-    ``nl_parser.rs`` refuses o13/o14/o55/o57/o58 -- floor, ceil, intdiv, round,
+    The parser refuses o13/o14/o55/o57/o58 -- floor, ceil, intdiv, round,
     trunc. A name refused on one import path and accepted on another is exactly
     the inconsistency this issue is about.
     """
-    src = Path(__file__).resolve().parents[2] / "crates/discopt-core/src/nl_parser.rs"
-    text = src.read_text()
-    refused = set(re.findall(r'UnsupportedOpcode\s*\{\s*name:\s*"([a-z0-9]+)"', text))
-    assert refused, "probe found no UnsupportedOpcode arms -- the pattern went stale"
-    # atan2/if are refused there for a different reason (C-8, arity), so the
-    # discontinuous registry is a subset, not an equality.
-    assert set(core._UNREPRESENTABLE_INTRINSICS) <= refused, (
-        f"Python registry {sorted(core._UNREPRESENTABLE_INTRINSICS)} is not covered "
-        f"by the .nl parser's refusals {sorted(refused)}"
-    )
+    opcodes = {"floor": 13, "ceil": 14, "intdiv": 55, "round": 57, "trunc": 58}
+    assert set(opcodes) == set(core._UNREPRESENTABLE_INTRINSICS)
+    path = tmp_path / "m.nl"
+
+    def read(opcode, operands):
+        """min opcode(x, ...) over 0.5 <= x <= 3.5."""
+        path.write_text(
+            "g3 1 1 0\n 1 0 1 0 0\n 0 1\n 0 0\n 0 1 0\n 0 0 0 1\n 0 0 0 0 0\n"
+            " 0 1\n 0 0\n 0 0 0 0 0\n"
+            f"O0 0\no{opcode}\n" + "v0\n" * operands + "b\n0 0.5 3.5\nk0\nG0 1\n0 0\n"
+        )
+        return dm.from_nl(str(path))
+
+    # The control: the same file with an operator of the IR is a model.
+    assert "abs" in str(read(15, 1)._objective.expression)
+    assert read(3, 2)._objective is not None
+    for name, opcode in opcodes.items():
+        with pytest.raises(ValueError, match=rf"\b{name}\b"):
+            read(opcode, 2 if name == "intdiv" else 1)
 
 
 # ─────────────────────────────────────────────────────────────

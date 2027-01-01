@@ -201,17 +201,14 @@ fn sos_constraints() {
 }
 
 #[test]
-fn a_missing_bound_is_derived_or_refused() {
+fn a_missing_bound_is_derived_or_a_case() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, 0.0, INF).unwrap();
     let z = m.add_var(Binary, 0.0, 1.0).unwrap();
     m.add_indicator(z, true, -INF, x, 1.0).unwrap();
     m.set_objective(Maximize, x + 10.0 * z).unwrap();
-    let why = m.solve().unwrap_err();
-    assert!(
-        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("indicator")),
-        "{why}"
-    );
+    // With z at 0 nothing holds x.
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Unbounded);
     // Another constraint bounds x by 6.
     m.add_constraint(-INF, 2.0 * x + z, 12.0).unwrap();
     let s = optimal(&m, 11.0);
@@ -221,11 +218,8 @@ fn a_missing_bound_is_derived_or_refused() {
     let x = m.add_var(Continuous, 0.0, INF).unwrap();
     let y = m.add_var(Continuous, 0.0, 2.0).unwrap();
     m.add_sos1(&[y, x]).unwrap();
-    let why = m.solve().unwrap_err();
-    assert!(
-        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("member 1")),
-        "{why}"
-    );
+    m.set_objective(Minimize, (x - 3.0).pow(2.0) - y).unwrap();
+    near(&optimal(&m, 0.0), x, 3.0);
 }
 
 #[test]
