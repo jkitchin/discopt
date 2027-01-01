@@ -124,12 +124,7 @@ The release procedure that produces these entries is documented in
   of a linear model with an open side is now checked for such a direction, in exact arithmetic where costs tie. The command and
   the Rust library give the point as before; `Model.solve()` in Python gives none with `unbounded`. HiGHS and other solvers take
   the cost for 0 and say `optimal`. A bound on the variables, or costs that do not tie by accident, make the model one with an
-  optimum. Where thousands of rows tie, that can be too much work, and the answer stays `optimal` with a warning (see below).
-- **An `optimal` that was not checked to the last digit says so.** Where the costs of a linear model tie with its rows in too
-  many places to decide in exact arithmetic whether the objective has an end, the answer is right up to rounding only, and
-  nothing told you. Now `Model.solve()` warns, `discopt-solver` prints a line `warning:` and writes it to the `.sol` file, and
-  the Rust library has it in `Outcome::warning`. Ties are also looked for before the check gives up because of the size: of
-  4,771 models, 6 get the warning, and those are the ones with thousands of ties. Statuses and values are the same.
+  optimum. Where thousands of rows tie, that can be too much work, and the answer stays `optimal` with a warning.
 - **`solve_logic_oa` no longer calls a model unbounded that its disjunctions bound.** It first solves the model without them, and
   took the verdict "unbounded" over if the point it got was in a case of each, though the direction may leave these cases. On `x + y`
   with `-1 <= x - y <= 1`, `x <= 10`, and `x >= -5` or `-3 <= x <= 7`, that gave `unbounded` for an optimum of -11.
