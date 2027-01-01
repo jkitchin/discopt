@@ -311,7 +311,7 @@ pub(crate) fn solve_lp_from(
     opts: &SolveOptions,
     start: Option<&RootBasis>,
 ) -> Result<Option<(Vertex, Ending)>, BuildRefusal> {
-    let _determined = discopt_core::clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
     let expanded = (one_per_scalar(model).transpose()).map_err(refusal(RefusalKind::Array))?;
     let model = expanded.as_ref().unwrap_or(model);
@@ -1776,6 +1776,40 @@ mod tests {
                 claims,
                 "{off}: {status:?}"
             );
+        }
+    }
+
+    /// #3030: the bound of an LP is that of its duals, not that less 1e-12 of its terms, which
+    /// here is 2e-4. So the proof stands at a gap of 0 too, with rows and without.
+    #[test]
+    fn the_bound_of_a_large_optimum_is_the_optimum() {
+        let closed = [(0.0, 0.0), (0.0, 1e-6), (1e-9, 1e-6), (1e-4, 1e-6)];
+        for (rows, (rel_gap, abs_gap)) in [0, 1, 2].into_iter().flat_map(|r| closed.map(|g| (r, g)))
+        {
+            let mut m = Model::new();
+            let v = m.add_var(VarType::Continuous, 0.0, 1e15).unwrap();
+            let s = m.add_var(VarType::Continuous, 0.0, 2e11).unwrap();
+            if rows > 0 {
+                // It holds with room.
+                m.add_constraint(f64::NEG_INFINITY, v + s, 1e16).unwrap();
+            }
+            if rows > 1 {
+                // It holds with equality, in place of the bound of `s`.
+                m.add_constraint(f64::NEG_INFINITY, 2.0 * s, 4e11).unwrap();
+            }
+            m.set_objective(ObjectiveSense::Maximize, 1.4e9 + 1e-3 * s + 1e-12 * v)
+                .unwrap();
+            let (model, _) = crate::kept::Kept::of(&m, None).split();
+            let opts = SolveOptions {
+                rel_gap,
+                abs_gap,
+                ..SolveOptions::default()
+            };
+            let found = solve_lp(&model, &opts).unwrap().expect("a proof").solution;
+            let at = format!("{rows} rows, gap {rel_gap} {abs_gap}");
+            assert_eq!(found.status, SolveStatus::Optimal, "{at}");
+            assert_eq!(found.objective, Some(1_600_001_000.0), "{at}");
+            assert_eq!(found.bound, Some(1_600_001_000.0), "{at}");
         }
     }
 

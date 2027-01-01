@@ -313,6 +313,54 @@ gave the answer:
 A note in brackets can stand before it: `[presolve-apply 12->7 cols]` says that presolve
 took columns out first.
 
+**0/1 polynomials without constraints** (QUBO, max-cut, spin glasses, and higher degrees) have
+two exact methods inside that last row, and need no option. Both compute in whole numbers, so
+the optimum has no tolerance:
+
+- *Elimination* {cite:p}`Dechter1999,CramaHansenJaumard1990` removes one variable after the
+  other. It takes 2 to the power of the variables that one meets when it goes, so it suits
+  sparse and long graphs of any size.
+- *Fixing signs* is for the opposite case: at most 64 variables, nearly all of which meet. With
+  -1 and 1 in place of 0 and 1, each variable that is fixed makes coefficients cancel, and the
+  constant less the sum of the absolute values of the others is a bound.
+
+What each one takes is known or estimated {cite:p}`Knuth1975` before it starts, against half of
+the time that is left. The cheaper one runs, and if neither fits, the model goes to spatial
+branch and bound. More time or `threads` can therefore change which method you get. The log says
+`solved by elimination` or `solved by fixing signs`; `algorithm_route` begins with
+`rust-spatial` for both. A single constraint is enough to rule both out.
+
+Where neither fits, a search for a good point comes first, for a twentieth of the time and at
+most 5 s, and the log gives its value as `a point to start from`. On dense polynomials it flips
+one variable at a time {cite:p}`LuGloverHao2010`; on sparse ones it fixes a few variables and
+finds the best values of all others together, again and again
+{cite:p}`HamzeDeFreitas2004,Selby2014`. The point proves nothing by itself: the gap that is
+reported is still that of the search after it.
+
+Models that have no scale of their own get a method as well. A phase of a mixture is one: twice
+the amounts have twice the Gibbs energy. Such a function takes its least value over a box at 0 or
+on the far ends of the variables, so only those faces are searched; a search of the whole box
+stalls on the rays along which the value is the same. It applies to up to 8 continuous variables,
+and the log says `bound by 3 faces of the box`. Where linear rows hold several such functions
+together, as the balances of the components do with the phases, the multipliers of the best
+point take the rows into the objective, and each phase is solved by itself
+(`3 blocks at the multipliers of the best point`). If the gap closes, that point is proved to be
+the equilibrium; this is the tangent plane criterion {cite:p}`Michelsen1982`, which others have
+used for global optimization of the same models {cite:p}`McDonaldFloudas1997`. If not, the search
+goes on from that bound and point. The option `faces` of the Rust solver switches both off.
+
+Power flow in a network is quadratic in the real and imaginary parts of the voltages, and its
+Shor relaxation is exact for many networks {cite:p}`Lavaei2012`. Two forms of it hide that. In polar
+coordinates the products are `v * w * cos(s - t)`; they are written back as `x = v cos(t)` and
+`y = v sin(t)`. And where a 0/1 variable switches a line on, its flow is that variable times a
+quadratic function. Then the voltages at the ends of the line get two copies, one for each side
+of the switch, and the relaxation has the convex hull of both sides {cite:p}`Ceria1999,Kocuk2017`.
+A tree over the switches does the rest, with a few of them tried at each node
+{cite:p}`Achterberg2005`. The bound of every node is proved from the multipliers, and the log says
+`bound by 69 semidefinite relaxations`. It applies to any quadratic model with such parts,
+unless all of them are convex. Where more than 5 % of the value is open after the first relaxation,
+the search takes over at once. The option `semidefinite` of the Rust solver switches it off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`
@@ -326,9 +374,12 @@ These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`
 result or its checks, such as `validate`.
 
 `threads` is the number of threads of the search of a linear model, and of the linear
-problems that a convex one with integers is solved by. Without it, or with `threads=1`, the
-default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
-The search of a nonconvex model has one thread.
+problems that a convex one with integers is solved by. Without it the solver takes one per CPU
+and at most four, or what `DISCOPT_MILP_THREADS` says. The search of a nonconvex model has one
+thread, and the tree over switches above as many as a linear model. With `threads=1` the whole
+solve computes on one thread: the factorizations of the local solver do too, which otherwise use
+every CPU for a large model. Use it to run many solves side by side. The BLAS of NumPy has its own
+setting, `OPENBLAS_NUM_THREADS`.
 
 `node_callback` watches the search and does not steer it. It is called after each node, with
 the bound, the value and the node's point for the model as you wrote it. A solve with one can still

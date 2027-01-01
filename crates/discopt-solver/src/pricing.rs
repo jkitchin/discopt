@@ -241,6 +241,16 @@ pub(crate) struct How<'a> {
     pub(crate) vars: Vec<Option<Var>>,
     /// Without it the root is all there is.
     pub(crate) branch: bool,
+    /// For a look at the multipliers of a point.
+    pub(crate) at: Option<At>,
+}
+
+/// The multipliers of the coupling rows at a good point, to be tried and no others: neither
+/// column generation nor a search for points follows.
+pub(crate) struct At {
+    pub(crate) u: Vec<f64>,
+    /// The absolute gap for each block.
+    pub(crate) gap: f64,
 }
 
 impl<'a> How<'a> {
@@ -250,6 +260,7 @@ impl<'a> How<'a> {
             options,
             vars: vec![None; n],
             branch: true,
+            at: None,
         }
     }
 }
@@ -307,6 +318,7 @@ impl Model {
                 options,
                 vars: (0..model.n_vars).map(var).collect(),
                 branch,
+                ..How::plain(options, 0)
             };
             columns::solve(model, opts, &rows, &how)
         })

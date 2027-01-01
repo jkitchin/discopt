@@ -376,8 +376,8 @@ The wrong answers:
   - `emfl050_5_5`: a bound that crosses the reference at the time limit.
 
 "One thread" is what each solver was asked for, not a limit the machine enforced. In
-discopt-solver the linear algebra of the interior-point solver can still use more cores,
-and SCIP was also seen above one core on some models. To see what that is worth to
+discopt-solver the linear algebra of the interior-point solver could still use more cores
+(it no longer does with `threads=1`), and SCIP was also seen above one core on some models. To see what that is worth to
 discopt, the 189 instances it had proved in 2 s or more were run again, once by default
 and once with `RAYON_NUM_THREADS=1`, which does hold it to one core: 186 and 182 of them
 were proved within 30 s. The default used clearly more than one core on 30 of the 189.

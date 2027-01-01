@@ -9,7 +9,7 @@ use discopt_core::expr::{BinOp, ExprId, ExprNode, ModelRepr, UnOp, VarType};
 use num_rational::BigRational;
 use num_traits::{One, Zero};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 /// A bound from here on is none.
@@ -60,9 +60,10 @@ fn count(work: &mut usize, more: usize) -> Option<()> {
 /// Variables with their exponents, by column.
 pub(crate) type Monomial = Vec<(usize, u32)>;
 
-/// A sum of monomials, none with coefficient 0.
+/// A sum of monomials, none with coefficient 0. In order, so that a sum of floating-point
+/// numbers over them is the same each time.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Poly(pub(crate) HashMap<Monomial, BigRational>);
+pub(crate) struct Poly(pub(crate) BTreeMap<Monomial, BigRational>);
 
 pub(crate) fn exact(v: f64) -> Option<BigRational> {
     BigRational::from_float(v)
@@ -107,7 +108,7 @@ impl Poly {
         if c.is_zero() {
             return;
         }
-        use std::collections::hash_map::Entry;
+        use std::collections::btree_map::Entry;
         match self.0.entry(m) {
             Entry::Vacant(e) => {
                 e.insert(c);
@@ -170,10 +171,22 @@ impl Poly {
         leaf: &dyn Fn(usize) -> Poly,
         work: &mut usize,
     ) -> Option<Poly> {
+        Self::with(model, root, leaf, &|_| None, work)
+    }
+
+    /// [`Self::within`] with `call` in the place of a function call.
+    pub(crate) fn with(
+        model: &ModelRepr,
+        root: ExprId,
+        leaf: &dyn Fn(usize) -> Poly,
+        call: &dyn Fn(ExprId) -> Option<Poly>,
+        work: &mut usize,
+    ) -> Option<Poly> {
         let arena = &model.arena;
         // The nodes from the leaves up. One that is no polynomial shows before any is
         // multiplied out.
         let (mut order, mut known) = (Vec::new(), HashSet::new());
+        let mut done: HashMap<usize, Poly> = HashMap::new();
         let mut stack = vec![(root, false)];
         while let Some((id, ready)) = stack.pop() {
             if ready {
@@ -195,12 +208,17 @@ impl Poly {
                 ExprNode::SumOver { terms } => {
                     stack.extend(terms.iter().map(|&t| (t, false)));
                 }
+                ExprNode::FunctionCall { .. } => {
+                    done.insert(id.0, call(id)?);
+                }
                 _ => return None,
             }
         }
-        let mut done: HashMap<usize, Poly> = HashMap::new();
         let mut copied = 0;
         for id in order {
+            if done.contains_key(&id.0) {
+                continue;
+            }
             let node = arena.get(id);
             let one = BigRational::one();
             let of = |id: &ExprId| &done[&id.0];
@@ -280,7 +298,7 @@ pub fn plainly_nonconvex(model: &ModelRepr, time_limit: Option<Duration>) -> boo
         let v = &model.variables[j];
         let fixed = (v.lb[0] == v.ub[0]).then(|| exact(v.lb[0])).flatten();
         fixed.map_or_else(
-            || Poly(HashMap::from([(vec![(j, 1)], BigRational::one())])),
+            || Poly(BTreeMap::from([(vec![(j, 1)], BigRational::one())])),
             Poly::constant,
         )
     };

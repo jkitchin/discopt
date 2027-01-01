@@ -16,9 +16,10 @@ use crate::certificate::near;
 use crate::first_order::Program;
 use crate::poly::Poly;
 use discopt_core::clock::Instant;
+use discopt_core::parallel;
 use num_rational::BigRational;
 use pounce_rs::convex::{solve_socp_ipm, ConeSpec, QpOptions, QpProblem, QpStatus, Triplet};
-use pounce_rs::linsol::backend;
+use pounce_rs::linsol::{backend, serial_backend};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::f64::consts::SQRT_2;
@@ -39,7 +40,9 @@ const CONE_TOL: f64 = 1e-5;
 const LINEAR_TOL: f64 = 1e-8;
 /// A linear relaxation with more rows is solved without factorizations.
 const MANY_ROWS: usize = 10_000;
-const CONE_STEPS: usize = 60;
+/// None of 282 models has a use for more than 32; `powerflow0118p` stalls, and 60 took it twice
+/// the time for the same bound.
+const CONE_STEPS: usize = 40;
 const LINEAR_STEPS: usize = 200;
 
 /// `lower <= body <= upper`, true of every point of the model. `body` is quadratic.
@@ -337,7 +340,11 @@ pub(crate) fn suggested(
         ..QpOptions::default()
     };
     let began = Instant::now();
-    let got = solve_socp_ipm(&problem, &specs, &how, backend);
+    // Its linear systems have a row for each variable, equation and row of a cone (#3029).
+    let order = problem.n + problem.b.len() + problem.h.len();
+    let alone = parallel::factors_alone(order);
+    let backend = if alone { serial_backend } else { backend };
+    let got = parallel::contained(|| solve_socp_ipm(&problem, &specs, &how, backend));
     discopt_core::tally::nlp(got.iters, began.elapsed());
     if !(fine(&got.x) && fine(&got.y) && fine(&got.z)) || got.x.len() != problem.n {
         return None;

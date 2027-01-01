@@ -43,7 +43,7 @@ pub(super) struct Steady {
 }
 
 /// `u` with the signs its rows ask for.
-fn signed(u: f64, sense: ConstraintSense) -> f64 {
+pub(super) fn signed(u: f64, sense: ConstraintSense) -> f64 {
     match sense {
         ConstraintSense::Le => u.max(0.0),
         ConstraintSense::Ge => u.min(0.0),

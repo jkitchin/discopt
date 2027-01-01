@@ -392,7 +392,7 @@ def solve_view(
     time_limit: float = 1e10,
     gap: float = 1e-4,
     abs_gap: float | None = None,
-    threads: int = 1,
+    threads: int | None = None,
     max_nodes: int = NODLIM_INFINITY,
     pounce_options: dict | None = None,
     frontier_memory_mb: int | None = None,

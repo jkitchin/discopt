@@ -147,16 +147,16 @@ inspect the returned `SolveResult`. When the result points to a deeper problem
     it is large, the expression that forced the fallback is the thing to change.
 - For repeated CLI solves, the warm `discopt solve` daemon avoids the start-up and
   import cost; `discopt daemon status` shows whether it's running.
-- `threads=N` with N > 1 does not speed up the default solve: it leaves the Rust solver for
-  an older route. The spatial search is serial. Linear and convex models use up to four
-  threads by themselves; `DISCOPT_MILP_THREADS=N` sets the number.
+- `threads=N` sets the threads of the search of a linear or convex model, which uses up to
+  four by itself. The spatial search is serial for any N. `threads=1` keeps the whole solve,
+  factorizations included, on one thread: use it for many solves side by side.
 
 3. **Reference solver parameters** the user can adjust (real `m.solve()` kwargs):
    ```python
    result = m.solve(
        time_limit=3600,  # seconds
        gap_tolerance=1e-4,  # relative gap
-       threads=1,  # any other value leaves the default Rust solver
+       threads=4,  # for a linear or convex model; 1 keeps all work on one thread
        max_nodes=100_000,
        validate=False,  # post-solve KKT check -> result.validation_report
        # Everything below leaves the default Rust solver when set to another value:

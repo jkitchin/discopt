@@ -71,6 +71,7 @@ pub(crate) fn prove(
             time_limit: Some(time),
             max_nodes: nodes.min(most).min(opts.max_nodes),
             threads: opts.threads,
+            one_thread: opts.one_thread,
             deterministic: opts.deterministic,
             rel_gap: 0.5,
             interrupt: opts.interrupt.clone(),

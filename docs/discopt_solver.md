@@ -150,7 +150,7 @@ discopt-solver model.nl time_limit=60 rel_gap=1e-6
 | `rel_gap` | `1e-4` | relative gap at which a solution is optimal |
 | `abs_gap` | `1e-6` | absolute gap that is enough by itself |
 | `max_nodes` | `inf` | nodes of the search |
-| `threads` | `0` | for linear and convex models; 0 is one per CPU, at most 4. The search of a nonconvex model has one thread |
+| `threads` | `0` | for linear and convex models; 0 is one per CPU, at most 4. The search of a nonconvex model has one thread. With 1 the local solver's factorizations have one too |
 | `random_seed` | `0` | another whole number shuffles variables and constraints, to see how much of a time is luck |
 | `log` | `1` | 0 is `-q` |
 | `nlp.NAME` | | the option `NAME` of POUNCE, the solver of the local problems, such as `nlp.max_iter=500` |

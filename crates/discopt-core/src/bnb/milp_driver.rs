@@ -41,7 +41,9 @@ use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use crate::lp::simplex::recession::{NoBound, Program};
-use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
+use crate::lp::simplex::refine::{
+    ns_proved_bound_csc, ns_safe_bound_csc, scaled_dual_for_open_columns_csc,
+};
 use crate::lp::simplex::scaling::MAX_LINE_RANGE;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -8241,6 +8243,9 @@ struct NsData<'a> {
     /// The LP's final basis, as a per-column "basic" mask, when known: the
     /// [`node_ns_bound_projected`] retry over basic columns (#2705) needs it.
     basic: Option<Vec<bool>>,
+    /// Whether the bound is one that a search prunes with, and has the margin of
+    /// [`ns_safe_bound_csc`]; else it is [`ns_proved_bound_csc`] (#3030).
+    margin: bool,
 }
 
 /// The per-column "basic" mask of `basis` over `n` columns, or `None` when its
@@ -8270,6 +8275,7 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
         basic: ns_project_basis_enabled()
             .then(|| basic_mask(basis, ctx.n_w))
             .flatten(),
+        margin: true,
     };
     ns_ladder(&d, y, l, u).or_else(|| {
         let program = Program {
@@ -8293,7 +8299,8 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
 }
 
 /// A proven lower bound on `min cx, A x = b, l <= x <= u` from its optimal solve `r`, by the
-/// ways a node's bound is proven.
+/// ways a node's bound is proven. It is the bound that the answer of the LP is given with, so it
+/// has no margin beside its proof ([`ns_proved_bound_csc`]).
 #[allow(clippy::too_many_arguments)]
 pub fn lp_safe_bound(
     r: &LpSolve,
@@ -8316,6 +8323,7 @@ pub fn lp_safe_bound(
         inc: Some(r.obj),
         obj_const: 0.0,
         basic: basic_mask(&r.basis, n),
+        margin: false,
     };
     ns_ladder(&d, &r.dual, l, u)
 }
@@ -8346,12 +8354,17 @@ pub fn lp_safe_bound(
 /// `>= L'`, or every point is `>= U`.
 fn ns_ladder(d: &NsData, y: &[f64], l: &[f64], u: &[f64]) -> Option<f64> {
     let (cp, ri, vals) = d.csc.raw();
+    let bound = if d.margin {
+        ns_safe_bound_csc
+    } else {
+        ns_proved_bound_csc
+    };
     // NS from `y`, then from its open-column repair over the same box.
     let ns = |l: &[f64], u: &[f64]| {
-        ns_safe_bound_csc(y, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
+        bound(y, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
             .or_else(|| {
                 let y2 = scaled_dual_for_open_columns_csc(y, d.c, cp, ri, vals, d.n, l, u)?;
-                ns_safe_bound_csc(&y2, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
+                bound(&y2, d.c, cp, ri, vals, d.m, d.n, d.b, l, u)
             })
             .or_else(|| node_ns_bound_projected(d, y, l, u))
     };
@@ -13834,6 +13847,7 @@ fn solve_milp_node_search(
                                     basic: ns_project_basis_enabled()
                                         .then(|| basic_mask(&root.basis, n_w))
                                         .flatten(),
+                                    margin: true,
                                 };
                                 let g = ns_ladder(&d, &root.dual, &l_w, &u_w);
                                 if g.is_some() {
@@ -15544,8 +15558,7 @@ fn solve_milp_node_search(
                     // And only where rayon can actually build its pool: that build
                     // panics rather than erroring on a threadless platform, which
                     // no caller can catch (see `crate::parallel`).
-                    if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::threads_available()
-                    {
+                    if batch.node_ids.len() >= PAR_MIN_BATCH && crate::parallel::may_spread() {
                         let sink = crate::work::current();
                         let nest = NestCarry::state();
                         let flag = crate::clock::watched();
@@ -21532,6 +21545,7 @@ mod tests {
             inc: None,
             obj_const: 0.0,
             basic: None,
+            margin: true,
         };
         let g = ns_ladder(&d, &y, &l, &u).expect("the ladder abstained too");
         assert!(

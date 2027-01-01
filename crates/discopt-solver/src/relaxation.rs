@@ -174,7 +174,7 @@ pub fn solve_relaxation(
     opts: &SolveOptions,
     how: &RelaxationOptions,
 ) -> Result<Solution, BuildRefusal> {
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let expanded = one_per_scalar(model).transpose().map_err(|detail| {
         let kind = RefusalKind::Array;
         BuildRefusal { kind, detail }
@@ -201,7 +201,7 @@ pub(crate) fn solve_after(
     first: First,
 ) -> Result<Solution, BuildRefusal> {
     // Before the shares below, which are role 2 under it.
-    let _determined = clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let how = match first {
         First::Off => return crate::solve(model, opts),
         First::Shor => RelaxationOptions::default(),
@@ -797,6 +797,48 @@ struct Relaxed {
     start: Option<Vec<f64>>,
     /// Rows added to it that its solution holds tight.
     kept: Vec<Row>,
+}
+
+/// What one semidefinite relaxation proves of a model by polynomials.
+pub(crate) struct Bounded {
+    /// `-inf` without one.
+    pub(crate) bound: f64,
+    pub(crate) infeasible: bool,
+    /// A point recovered from the products.
+    pub(crate) start: Option<Vec<f64>>,
+}
+
+/// The Shor relaxation of `min objective` over `rows` and a box, all at most quadratic.
+/// `model` has no part in it but its name.
+pub(crate) fn bounded(
+    model: &ModelRepr,
+    objective: Poly,
+    rows: Vec<Row>,
+    (lo, hi): (Vec<f64>, Vec<f64>),
+    binary: Vec<bool>,
+    deadline: Option<Instant>,
+) -> Bounded {
+    let read = Read {
+        model,
+        sign: 1.0,
+        objective: Some(objective),
+        rows: vec![],
+        lo,
+        hi,
+        binary,
+    };
+    let mut known = Known {
+        bound: f64::NEG_INFINITY,
+        multipliers: vec![],
+    };
+    let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    let how = RelaxationOptions::default();
+    let found = relaxed(&read, rows, &how, &mut known, &left);
+    Bounded {
+        bound: known.bound,
+        infeasible: found.infeasible,
+        start: found.start,
+    }
 }
 
 fn relaxed(

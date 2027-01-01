@@ -56,6 +56,15 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.
+- Polynomials over 0/1 variables without constraints (QUBO, max-cut, spin glasses and higher
+  degrees) solved exactly and in whole numbers where their structure allows it: by eliminating
+  the variables where few of them meet at a time, and by fixing signs where nearly all meet
+  and there are at most 64. Where it does not, they start from a good point.
+- Phase equilibrium, and other models made of functions without a scale of their own, by the
+  tangent plane criterion: the balances are priced at the multipliers of the best point, and
+  each phase is searched on the faces of its box only.
+- Power flow in networks, also in polar coordinates and with lines that can be switched, by
+  semidefinite relaxations with proved bounds, in a tree over the switches.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

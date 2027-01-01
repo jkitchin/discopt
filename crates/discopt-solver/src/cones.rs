@@ -550,8 +550,13 @@ fn nonnegative_least_squares(columns: &[Vec<f64>], goal: &[f64]) -> Vec<f64> {
     x
 }
 
-/// Unconstrained, over the columns `free`, by Gram and Schmidt.
-fn least_squares(columns: &[Vec<f64>], free: &[usize], goal: &[f64]) -> Option<Vec<f64>> {
+/// Unconstrained, over the columns `free`, by Gram and Schmidt. `None` where these depend on
+/// each other.
+pub(crate) fn least_squares(
+    columns: &[Vec<f64>],
+    free: &[usize],
+    goal: &[f64],
+) -> Option<Vec<f64>> {
     let k = free.len();
     let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
     let mut basis: Vec<Vec<f64>> = Vec::with_capacity(k);
