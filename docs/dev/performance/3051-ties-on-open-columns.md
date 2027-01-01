@@ -1,4 +1,4 @@
-# Ties on open columns: bounds in exact arithmetic (#3050)
+# Ties on open columns: bounds in exact arithmetic (#3051)
 
 **The defect.** Where a cost ties with the rows on a column without a bound, the reduced cost is 0 but for rounding. A
 Neumaier-Shcherbina bound multiplies that rounding with infinity, so it is minus infinity, and neither other multipliers in
@@ -18,8 +18,8 @@ thread:
 | seed 66, one integer `>= -3` | 79,019 nodes, time limit | 105 nodes, 0.02 s, optimal |
 | seed 7 | time limit | 226 nodes, 0.03 s, optimal |
 
-Models whose relaxation is flat along integers without bounds still end at the limit (seeds 134, 170, 100044): their bound is
-proven, and no split raises it.
+Models with decimal data whose relaxation is only nearly flat along integers without bounds still end at the limit (seeds 134,
+170, 100044): their bound is proven, and no split raises it.
 
 **The spatial tree.** The same step after `bound_by_nudged_cost`, for 1/5 of that work. Three refusals in a row end it for the
 search. Without that stop `prolog` of MINLPLib spent 1.45 s of 2 s on 102 calls without one proof; with it, it has the nodes it had
