@@ -42,6 +42,11 @@ impl Drop for Until {
     }
 }
 
+/// Whether the time that [`until`] gave is over.
+pub(crate) fn is_over() -> bool {
+    clock::over(UNTIL.get())
+}
+
 /// Whether a reading that has done this `work` is one that had to stop.
 pub(crate) fn spent(work: usize) -> bool {
     work > MAX_WORK

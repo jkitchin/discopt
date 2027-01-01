@@ -550,6 +550,7 @@ impl Growth {
                 MathFunc::Asin | MathFunc::Acos => own.lo >= -1.0 && own.hi <= 1.0,
                 MathFunc::Atanh => own.lo > -1.0 && own.hi < 1.0,
                 MathFunc::Acosh => own.lo >= 1.0,
+                MathFunc::Entropy => own.lo >= 0.0,
                 _ => true,
             };
             let range = inside.then(|| range.through(Some(func), 0.0))??;
@@ -826,6 +827,8 @@ mod tests {
             |t: Var| 1.0 / t.sin(),
             |t: Var| t.asin(),
             |t: Var| (1.0 / t).acosh(),
+            |t: Var| (1.0 / t - 2.0).entropy(),
+            |t: Var| (-1.0 / t).entropy(),
             |t: Var| t.tan(),
         ] {
             assert!(grown(f).is_none());

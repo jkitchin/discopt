@@ -24,6 +24,11 @@ solvers differ, and the points of discopt are feasible in exact arithmetic and b
 before it took 5 s without a bound. 8,488 random models made of such lines: none left open, and the values agree with the ones of
 the same model in a box.
 
+**A row may be a domain too.** `sqrt(10 - z) + x <= 0` has room without end for a free `x`, and keeps `z <= 10`. The first version
+dropped it, and `max z + sin(u - v)` was called `unbounded`; the review of the pull request found it. A row with a function that has
+no value somewhere, or a quotient, now stays, and directions that it changes along are not used. 251 random models whose box is kept
+by such rows, 2 s, against `main`: the same answer wherever `main` has one, 45 more proved, 70 open on both.
+
 **Curves (`curves.rs`, `growth.rs`).** From a feasible point along a line, or to a pole, the equations and active rows are followed
 as functions of `t`: each column becomes a sum of `c e^(k t) t^p (ln t)^q` with exact exponents and an interval for `c`. The model is
 `unbounded` if all rows hold and the objective falls below everything for all large `t`, by the largest term. Nothing is decided by
@@ -39,6 +44,10 @@ evaluating at a large number.
 **When it is asked.** At first it ran before each nonconvex search and cost up to 0.57 s (`rsyn0805m`). Now the spatial search asks
 once it has no bound at the root, and again after 20 nodes without one (`SolveOptions::no_end`). A model whose root has a bound pays
 nothing. One whose root has none pays about 8 ms, and the whole look is limited to 1/20 of the time and 0.5 s.
+
+**Large models.** With 100,000 free columns and rows and a nonlinear objective the looks took 11 s of 15 s, as reading the model and
+writing the linear program of its directions did not obey their limit. They do now, and a program of more than 200,000 entries is
+not solved: 14.3 s and 985 MB, where `main` takes 13.8 s and 854 MB.
 
 **No change elsewhere.** 186 `.nl` models of `python/tests/data` with `time_limit=2 deterministic=1 threads=1`: every model that ends
 before the limit has the same status, objective, bound and nodes, 18.6 s and 18.8 s together. None of them uses the new parts.

@@ -994,13 +994,17 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
 }
 
 fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
-    let started = Instant::now();
+    let began = Instant::now();
+    let mut left = None;
     if let Some(less) = level::Level::of(model, opts) {
         let answer = less.solve(model, opts, |m, opts| search_methods(m, opts).map(Some));
         if let Some(answer) = answer {
             return Ok(answer);
         }
+        left = Some(remaining(opts, began));
     }
+    let started = left.as_ref().map_or(began, |_| Instant::now());
+    let opts = left.as_ref().unwrap_or(opts);
     let linear = linear::solve_linear(model, opts);
     let mut found = None;
     if linear.is_none() && check_nesting(model).is_ok() {

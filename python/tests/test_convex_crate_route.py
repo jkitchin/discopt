@@ -514,6 +514,41 @@ def test_integers_without_bounds_that_keep_a_relaxation_flat(rows, sides, weight
 
 
 @needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize(
+    "f, end",
+    [
+        (lambda t: dm.sqrt(t), 10.0),
+        (lambda t: dm.log(t), 10.0),
+        (lambda t: dm.log1p(t), 11.0),
+        (lambda t: t * dm.log(t), 10.0),
+        (lambda t: t**1.5, 10.0),
+        (lambda t: t**-0.5, 10.0),
+        (lambda t: dm.asin(1 - t), 10.0),
+        (lambda t: dm.acos(1 - t), 10.0),
+        (lambda t: dm.atanh(1 - t), 10.0),
+        (lambda t: dm.acosh(1 + t), 10.0),
+    ],
+    ids=["sqrt", "log", "log1p", "xlogx", "power", "root", "asin", "acos", "atanh", "acosh"],
+)
+def test_a_row_without_a_side_is_still_a_domain(f, end, whole, solver):
+    """``f(10 - z) + x <= 0`` holds for some free ``x`` wherever ``f`` has a value, and only there.
+
+    The reduction of directions along which a model stays the same dropped such a row, and the
+    objective was called unbounded.
+    """
+    m = Model("domain")
+    z, u, v = m.continuous("z"), m.continuous("u"), m.continuous("v")
+    x = m.integer("x", lb=-np.inf, ub=np.inf) if whole else m.continuous("x")
+    m.subject_to(f(10 - z) + x <= 0)
+    m.maximize(z + dm.sin(u - v))
+    r = m.solve(time_limit=60, **({} if solver is None else {"solver": solver}))
+    assert r.status == "optimal", r
+    assert r.objective == pytest.approx(end + 1, abs=1e-3)
+    assert r.bound >= end + 1 - 1e-6
+
+
 def test_a_bound_past_the_largest_number_is_no_bound():
     """``log(1 + exp(x))`` falls below every number as ``x`` does. The box of the model came out
     of the tightening with an upper bound of ``-inf``, and the local solve refused it with a

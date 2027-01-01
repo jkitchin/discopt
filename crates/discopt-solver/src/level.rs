@@ -11,6 +11,9 @@
 //!
 //! - The rows that `d` gains room on can go. A point of the others with whole steps of `d` added
 //!   is a point of all after enough of them, at the same value.
+//!   Not one that says more than its two sides do: `sqrt(10 - z) + x <= 0` has room without end
+//!   for a free `x`, and keeps `z <= 10`. A row with a function that has no value somewhere, or a
+//!   quotient, stays, and is in `E`.
 //! - What is left is the same along the whole space `N` of the directions that `E` does not change
 //!   by, both ways. So a point has an image of the same value in which a column of `N` is 0, for
 //!   a basis of `N` in echelon form, each vector with a column of its own. With integers only the
@@ -25,12 +28,14 @@
 use crate::linear::INF;
 use crate::moves::{Line, Lines, Moves, Ways, SHUT};
 use crate::{poly, remaining};
-use discopt_core::bnb::point_check::PointCheck;
+use discopt_core::bnb::point_check::{operands, PointCheck};
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{check_nesting, Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::{self, Instant};
 use discopt_core::debug::{stands_for, within, Columns};
-use discopt_core::expr::{ConstraintSense, ModelRepr, VarType};
+use discopt_core::expr::{
+    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, VarType,
+};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::{BTreeMap, BTreeSet};
@@ -230,10 +235,16 @@ impl Level {
         }
         let time = clock::budget(opts.time_limit.map_or(MOST, |t| MOST.min(t / SHARE)));
         check_nesting(model).ok()?;
-        let moves = {
-            let _reading = poly::until(started.checked_add(time));
-            Moves::of(model)?
-        };
+        let _reading = poly::until(started.checked_add(time));
+        let mut moves = Moves::of(model)?;
+        // No direction gains room on a row that is a domain too: it stays as it is.
+        let total = total(&model.arena);
+        for (row, (sense, _)) in model.constraints.iter().zip(&mut moves.rows) {
+            if !total[row.body.0] {
+                *sense = ConstraintSense::Eq;
+            }
+        }
+        moves.confine();
         let open: Vec<usize> = (0..model.n_vars)
             .filter(|&j| moves.ways[j] != SHUT)
             .collect();
@@ -241,7 +252,8 @@ impl Level {
         if open.len() > MAX_OPEN || !open.iter().any(of_use) {
             return None;
         }
-        let with_room = gains(&moves, &open, time, opts)?;
+        let left = time.saturating_sub(started.elapsed());
+        let with_room = gains(&moves, &open, left, opts)?;
         let integer: BTreeSet<usize> = open.iter().copied().filter(whole).collect();
         // What gains room along no direction stays as it is along all of them.
         let mut ways = moves.ways.clone();
@@ -361,6 +373,46 @@ impl Level {
             }
         }
         Some(found)
+    }
+}
+
+/// Which nodes have a value at every point, whatever the columns are. What is not known to have
+/// one does not.
+fn total(arena: &ExprArena) -> Vec<bool> {
+    let number = |id: &ExprId| arena.try_constant_value_pub(*id);
+    let mut all: Vec<bool> = Vec::with_capacity(arena.len());
+    // A node stands after its operands.
+    for id in 0..arena.len() {
+        let node = arena.get(ExprId(id));
+        let own = match node {
+            ExprNode::BinaryOp { op, right, .. } => match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => true,
+                BinOp::Div => number(right).is_some_and(|by| by != 0.0),
+                BinOp::Pow => number(right).is_some_and(|by| by >= 0.0 && by.fract() == 0.0),
+            },
+            ExprNode::FunctionCall { func, .. } => match func {
+                MathFunc::Exp | MathFunc::Expm1 | MathFunc::Sinh | MathFunc::Cosh => true,
+                MathFunc::Sin | MathFunc::Cos | MathFunc::Atan | MathFunc::Atan2 => true,
+                MathFunc::Tanh | MathFunc::Asinh | MathFunc::Erf | MathFunc::Sigmoid => true,
+                MathFunc::Softplus | MathFunc::NormCdf | MathFunc::LogNormCdf => true,
+                MathFunc::Abs | MathFunc::Sign | MathFunc::SignedPower(_) => true,
+                MathFunc::Min | MathFunc::Max => true,
+                _ => false,
+            },
+            _ => true,
+        };
+        let of = |of: Vec<ExprId>| of.iter().all(|of| all[of.0]);
+        let own = own && operands_of(node).is_some_and(of);
+        all.push(own);
+    }
+    all
+}
+
+/// The operands of a node of scalars, a column among them.
+fn operands_of(node: &ExprNode) -> Option<Vec<ExprId>> {
+    match node {
+        ExprNode::Variable { .. } => Some(Vec::new()),
+        _ => operands(node).ok(),
     }
 }
 
@@ -557,9 +609,23 @@ mod tests {
                 .collect::<Vec<f64>>()
         };
         let (cost, square, rows) = (of(), of(), [of(), of()]);
+        // What has no value everywhere, of one of the lines. That is whole, and no end of these
+        // domains is, where rounding would decide.
+        let inner = sum(&lines[0], &x);
+        let domain = match r.below(8) {
+            0 => (r.number(6) + 0.5 - inner).sqrt(),
+            1 => (inner + r.number(6) + 0.5).log(),
+            2 => (0.3 * inner).asin(),
+            3 => (inner + 0.5).pow(-1.0),
+            _ => Expr::from(0.0),
+        };
         for (k, row) in rows.iter().enumerate() {
             let side = r.number(8) + 0.5 * (k as f64);
-            m.add_constraint(-OPEN, sum(row, &x), side.abs()).unwrap();
+            let mut body = sum(row, &x);
+            if k == 0 {
+                body += domain.clone();
+            }
+            m.add_constraint(-OPEN, body, side.abs()).unwrap();
         }
         let mut objective = sum(&cost, &x);
         if r.below(2) == 0 {
@@ -691,6 +757,85 @@ mod tests {
                 .unwrap();
             let less = Level::of(&repr(&m), &SolveOptions::default());
             assert_eq!(less.is_some(), ties, "{by}");
+        }
+    }
+
+    /// `f(z) + x <= 0` has room without end for a free `x`, and keeps `z` where `f` has a value:
+    /// without the row the objective had no end.
+    #[test]
+    fn a_row_that_is_a_domain_too_stays() {
+        // With the sign of `z` in the objective, and the end of the domain on that side.
+        type Case = (fn(Var) -> Expr, f64, f64);
+        let cases: [Case; 14] = [
+            (|z| (10.0 - z).sqrt(), -1.0, 10.0),
+            (|z| (10.0 - z).pow(1.5), -1.0, 10.0),
+            (|z| (z + 5.0).log(), 1.0, -5.0),
+            (|z| (z + 5.0).log2(), 1.0, -5.0),
+            (|z| (z + 5.0).log10(), 1.0, -5.0),
+            (|z| (z + 5.0).log1p(), 1.0, -6.0),
+            (|z| (z + 5.0).pow(-0.5), 1.0, -5.0),
+            (|z| z.asin(), -1.0, 1.0),
+            (|z| z.acos(), 1.0, -1.0),
+            (|z| z.atanh(), -1.0, 1.0),
+            (|z| z.acosh(), 1.0, 1.0),
+            (|z| (z - 2.0).entropy(), 1.0, 2.0),
+            (|z| (z - 2.0) * (z - 2.0).log(), 1.0, 2.0),
+            (|z| (1.0 + z.exp()).log() * (z - 2.0).sqrt().sin(), 1.0, 2.0),
+        ];
+        let kinds = [VarType::Continuous, VarType::Integer];
+        for (k, (f, sign, end)) in cases.into_iter().enumerate() {
+            for (kind, flat) in kinds.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+                let mut m = Model::new();
+                let mut free = |kind| m.add_var(kind, -OPEN, OPEN).unwrap();
+                let (z, x) = (free(VarType::Continuous), free(kind));
+                let [u, v] = [(); 2].map(|()| free(VarType::Continuous));
+                m.add_constraint(-OPEN, f(z) + x, 0.0).unwrap();
+                // With and without a direction that the objective is level along.
+                let level = if flat { 1.0 } else { 0.0 };
+                m.set_objective(ObjectiveSense::Minimize, sign * z + level * (u - v).sin())
+                    .unwrap();
+                let m = repr(&m);
+                let s = solve(&m, &opts()).unwrap();
+                let case = format!("{k} {kind:?} {flat}: {s:?}");
+                assert_eq!(s.status, SolveStatus::Optimal, "{case}");
+                let (value, bound) = (s.objective.unwrap(), s.bound.unwrap());
+                let best = sign * end - level;
+                assert!(
+                    (value - best).abs() < 1e-3 && bound <= best + 1e-6,
+                    "{case}"
+                );
+                assert!(PointCheck::new(&m).unwrap().check(&s.x.unwrap()).is_ok());
+            }
+        }
+    }
+
+    /// A quotient has no value at one place only, and a row with one keeps that out.
+    #[test]
+    fn a_row_with_a_quotient_stays() {
+        let quotients: [fn(Var) -> Expr; 3] =
+            [|z| 1.0 / z, |z| z.pow(-1.0), |z| (z + 1.0) / (z * z + z)];
+        for f in quotients {
+            for kind in [VarType::Continuous, VarType::Integer] {
+                let mut m = Model::new();
+                let z = m.add_var(VarType::Integer, -OPEN, 3.0).unwrap();
+                let x = m.add_var(kind, -OPEN, OPEN).unwrap();
+                m.add_constraint(-OPEN, f(z) + x, 0.0).unwrap();
+                m.set_objective(ObjectiveSense::Minimize, (z - 0.25).pow(2.0))
+                    .unwrap();
+                closes(&m, 0.5625);
+            }
+        }
+        // By a number it has one everywhere, and the row may go.
+        for stays in [false, true] {
+            let mut m = Model::new();
+            let [x, u, v] = [(); 3].map(|()| m.add_var(VarType::Continuous, -OPEN, OPEN).unwrap());
+            let z = m.add_var(VarType::Continuous, -1.0, 1.0).unwrap();
+            let body = if stays { 1.0 / z } else { z.exp() / 3.0 };
+            m.add_constraint(-OPEN, body + x, 0.0).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, (u - v).sin() + z)
+                .unwrap();
+            let less = Level::of(&repr(&m), &SolveOptions::default()).unwrap();
+            assert_eq!(less.model.constraints.len(), usize::from(stays));
         }
     }
 }

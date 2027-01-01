@@ -10,7 +10,7 @@
 //! for those it stays the same along. A column with two bounds stays where it is.
 
 use crate::linear::INF;
-use crate::poly::{exact, Poly};
+use crate::poly::{self, exact, Poly};
 use discopt_core::bnb::point_check::operands;
 use discopt_core::expr::{
     BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, ModelRepr, ObjectiveSense,
@@ -30,6 +30,11 @@ pub(crate) type Ways = (bool, bool);
 pub(crate) const SHUT: Ways = (false, false);
 /// How often [`Moves::confine`] goes over the equations. What it leaves only takes more time.
 const PASSES: usize = 50;
+/// Most entries of a linear program of directions. One of 600,000 took the engine 3 s to begin
+/// with, and such a look has a second at most.
+const MAX_ENTRIES: usize = 200_000;
+/// How many lines are read or written between two looks at the clock ([`poly::until`]).
+const LINES: usize = 1000;
 
 /// What keeps a direction, and what it does.
 pub(crate) struct Moves {
@@ -77,7 +82,10 @@ impl Moves {
             goal.values_mut().for_each(|v| *v = -std::mem::take(v));
         }
         let mut rows = Vec::with_capacity(model.constraints.len());
-        for row in &model.constraints {
+        for (i, row) in model.constraints.iter().enumerate() {
+            if i % LINES == 0 && poly::is_over() {
+                return None;
+            }
             rows.push((row.sense, read.gain(row.body)?));
         }
         let still = read.still;
@@ -165,6 +173,9 @@ impl Moves {
 /// them up has to do it exactly.
 pub(crate) struct Lines {
     arena: ExprArena,
+    /// The node of each column that occurs.
+    columns: BTreeMap<usize, ExprId>,
+    entries: usize,
     rows: Vec<ConstraintRepr>,
     sides: Vec<(f64, f64)>,
 }
@@ -177,6 +188,8 @@ impl Lines {
         };
         Lines {
             arena: ExprArena::new(),
+            columns: BTreeMap::new(),
+            entries: 0,
             rows: Vec::new(),
             sides: ways.iter().map(side).collect(),
         }
@@ -188,26 +201,35 @@ impl Lines {
         self.sides.len() - 1
     }
 
-    /// A positive multiple of `line`, which has the same sign. `None` for numbers too large.
+    /// A positive multiple of `line`, which has the same sign. `None` for numbers too large, for
+    /// too many of them, and once the time is over.
     fn sum(&mut self, line: &Line) -> Option<ExprId> {
+        self.entries += line.len();
+        if self.entries > MAX_ENTRIES || (self.rows.len() % LINES == 0 && poly::is_over()) {
+            return None;
+        }
         let mut all = Q::one();
-        for v in line.values() {
+        for v in line.values().filter(|v| !v.is_integer()) {
             all *= Q::from_integer((&all * v).denom().clone());
         }
         let largest = line.values().map(|v| (v * &all).numer().bits()).max();
         let down = exact(2.0f64.powi(-i32::try_from(largest.unwrap_or(0).min(1000)).ok()?))?;
-        let mut terms = Vec::new();
+        let by = all * down;
+        let mut terms = Vec::with_capacity(line.len());
         for (&j, v) in line {
-            let mut left = v * &all * &down;
+            let mut left = v * &by;
             while !left.is_zero() {
                 let part = left.to_f64().filter(|p| *p != 0.0 && p.is_finite())?;
                 left -= exact(part)?;
                 let by = self.arena.add(ExprNode::Constant(part));
-                let column = self.arena.add(ExprNode::Variable {
-                    name: format!("d{j}"),
-                    index: j,
-                    size: 1,
-                    shape: Vec::new(),
+                let arena = &mut self.arena;
+                let column = *self.columns.entry(j).or_insert_with(|| {
+                    arena.add(ExprNode::Variable {
+                        name: format!("d{j}"),
+                        index: j,
+                        size: 1,
+                        shape: Vec::new(),
+                    })
                 });
                 terms.push(self.arena.add(ExprNode::BinaryOp {
                     op: BinOp::Mul,
@@ -281,7 +303,7 @@ impl Read<'_> {
                 }
                 node => match Poly::within(self.model, id, &plain, &mut self.work) {
                     Some(p) => curved = curved.plus(p, &by),
-                    None if crate::poly::spent(self.work) => return None,
+                    None if poly::spent(self.work) => return None,
                     None => {
                         for argument in operands(node).ok()? {
                             self.stays(argument)?;
@@ -430,5 +452,28 @@ mod tests {
         assert_eq!(down(|[x, y]| x + y), Some(SolveStatus::Unbounded));
         assert_ne!(down(|[x, y]| -x - y), Some(SolveStatus::Unbounded));
         assert_ne!(down(|[x, y]| x * y), Some(SolveStatus::Unbounded));
+    }
+
+    /// A large model took 11 s where each look had 0.75 s: nothing asked for the time.
+    #[test]
+    fn reading_and_writing_end_in_time() {
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Continuous, -OPEN, OPEN).unwrap());
+        m.add_constraint(-OPEN, x + y, 3.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, (x - y).pow(2.0) + x)
+            .unwrap();
+        let m = repr(&m);
+        let moves = Moves::of(&m).unwrap();
+        assert!(moves.down().is_some());
+        {
+            let _reading = poly::until(Some(discopt_core::clock::Instant::now()));
+            assert!(Moves::of(&m).is_none() && moves.down().is_none());
+        }
+        assert!(moves.down().is_some());
+        // Nor is a program written that no engine begins with in the time.
+        let mut lp = Lines::new(&[(true, true); 2]);
+        let row = line(&[(0, 1), (1, -3)]);
+        let rows = (0..MAX_ENTRIES).take_while(|_| lp.row(&row, ConstraintSense::Le).is_some());
+        assert_eq!(rows.count(), MAX_ENTRIES / 2);
     }
 }

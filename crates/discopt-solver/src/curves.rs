@@ -16,7 +16,7 @@ use crate::falls::is_judged;
 use crate::growth::{whole, Growth, Q};
 use crate::linear::INF;
 use crate::moves::{summands, Line, Lines};
-use crate::poly::{exact, Poly};
+use crate::poly::{self, exact, Poly};
 use crate::{remaining, search_nonlinear, unstarted};
 use discopt_core::bnb::point_check::{operands, CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_solve::{
@@ -578,6 +578,7 @@ fn is_held(model: &ModelRepr, open: &[Interval], until: Instant) -> Option<bool>
         }
         Some(own)
     };
+    let _reading = poly::until(Some(until));
     for row in &model.constraints {
         let own = line(&mut lp, row.body)?;
         if !own.is_empty() {

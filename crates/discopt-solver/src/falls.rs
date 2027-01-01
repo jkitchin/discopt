@@ -66,7 +66,7 @@ pub(crate) fn no_end(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution>
     };
     let part = within(crate::NO_END);
     let own = SolveOptions {
-        time_limit: Some(time),
+        time_limit: Some(time.saturating_sub(started.elapsed())),
         interrupt: opts.interrupt.clone(),
         ..SolveOptions::default()
     };
