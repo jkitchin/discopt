@@ -1,6 +1,6 @@
 //! A model built in memory, edited and solved again.
 
-use crate::again::solve_again;
+use crate::again::{answer_again, solve_again};
 use crate::cases::Refusal;
 use crate::conditions::{solve_with, Conditions};
 use crate::disjunct::{Parts, Writing};
@@ -24,6 +24,7 @@ use discopt_core::operator::{Operator, OperatorId, Registration};
 use discopt_core::signed_power::SignedPower;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::f64::consts::{LN_10, LN_2};
 use std::fmt;
@@ -2008,60 +2009,95 @@ impl Model {
     /// A condition such as an [indicator](Self::add_indicator) becomes rows if the bounds for
     /// that are finite, and otherwise a choice that the search branches on, which is slower.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
-        if self.strict().next().is_some() {
-            return self.solve_apart();
+        let row = |c: &ConstrData| matches!(c, ConstrData::Row(..));
+        let plain = self.constraints.iter().flatten().all(row) && self.strict().next().is_none();
+        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
+        if !plain {
+            return self.solve_conditions(&search);
         }
-        match self.solve_kept() {
-            Err(ModelError::NoFiniteBound(_)) => self.solve_apart(),
-            out => out,
-        }
+        let Some(memory) = self.remembered() else {
+            return self.solve_by(search);
+        };
+        let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, search));
+        self.remember(memory);
+        out
     }
 
-    /// [`solve`](Self::solve) where the conditions are not all written as rows.
-    fn solve_apart(&self) -> Result<Outcome, ModelError> {
+    /// [`solve`](Self::solve) where some constraints are no rows. An earlier answer is compared
+    /// with the conditions themselves: the rows for them change with any bound.
+    fn solve_conditions(
+        &self,
+        search: &dyn Fn(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
+    ) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
-        let (mut base, places) = Kept::of(self, None).split();
+        let (mut base, places) = Kept::of(self, self.kept()).split();
         let all = (self.constraints.iter().enumerate()).filter_map(|(k, c)| Some((k, c.as_ref()?)));
         let logic = self.conditions(all, false, &mut base.arena, &places)?.logic;
         let strict = self.strict().flat_map(|s| &s.parts).enumerate();
         let tight = self.conditions(strict, true, &mut base.arena, &places)?;
-        let start = (!self.start.is_empty()).then(|| {
-            let at = |slot: &usize| match self.vars[*slot] {
-                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
-                None => 0.0,
-            };
-            places.columns.iter().map(at).collect()
-        });
+        let start = (!self.start.is_empty()).then(|| self.start_of(&places));
+        self.log_size();
         let opts = SolveOptions {
             start,
             time_limit: (self.options.time_limit).map(|t| t.saturating_sub(begun.elapsed())),
             ..self.options.clone()
         };
-        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
-        let found = solve_with(&base, &logic, tight, &opts, &search).map_err(|why| match why {
+        let full = RefCell::new(None);
+        let by = |model: &ModelRepr, opts: &SolveOptions| {
+            let found = search(model, opts)?;
+            full.replace(found.x.clone());
+            Ok(found)
+        };
+        let found = match self.remembered() {
+            None => solve_with(&base, &logic, tight, &opts, &by),
+            Some(memory) => {
+                // The answer is one of the rows and of every condition.
+                let all = Conditions {
+                    rows: tight.rows.clone(),
+                    logic: [&logic[..], &tight.logic[..]].concat(),
+                };
+                let mut marked = base.clone();
+                all.mark(&mut marked);
+                let check = |x: &[f64]| all.check(&base, x);
+                let mut own = None;
+                let found = answer_again(&marked, &opts, &memory, &check, |opts| {
+                    let found = solve_with(&base, &logic, tight, opts, &by)?;
+                    own = found.x.clone();
+                    Ok(found)
+                });
+                // The choices of the search are those of its own point.
+                if !found.as_ref().is_ok_and(|f| f.x == own) {
+                    full.replace(None);
+                }
+                self.remember(memory);
+                found
+            }
+        };
+        let found = found.map_err(|why| match why {
             Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
             Refusal::Model(why) => ModelError::Refused(why),
         })?;
-        let mut outcome = self.outcome(&places, found, None);
+        let mut outcome = self.outcome(&places, found, full.into_inner());
+        self.keep(Kept::join(base, places));
         self.ended(&mut outcome, begun);
         Ok(outcome)
     }
 
-    fn solve_kept(&self) -> Result<Outcome, ModelError> {
-        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
-        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        let memory = held().take();
-        // Without `keep_search` there is only a basis that was given.
-        if !self.keep_search && memory.is_none() {
-            return self.solve_by(search);
-        }
-        let memory = memory.unwrap_or_default();
+    /// Take what earlier solves left. Without `keep_search` there is only a basis that was
+    /// given, if any.
+    fn remembered(&self) -> Option<SearchMemory> {
+        let mut held = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = held.take();
+        let memory = memory.or_else(|| self.keep_search.then(SearchMemory::default))?;
         memory.turn();
-        let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, search));
+        Some(memory)
+    }
+
+    /// Leave `memory` for the next solve.
+    fn remember(&self, memory: SearchMemory) {
         if self.keep_search {
-            *held() = Some(memory);
+            *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = Some(memory);
         }
-        out
     }
 
     /// Why [`solve`](Self::solve) refuses this model for a function that has to stay in a part
@@ -2106,28 +2142,13 @@ impl Model {
         // Taken out, so that a solve at the same time writes its own.
         let kept = self.kept();
         let (mut base, places) = Kept::of(self, kept).split();
-        let columns = &places.columns;
-        let start: Vec<f64> = columns
-            .iter()
-            .map(|slot| match self.vars[*slot] {
-                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
-                None => 0.0,
-            })
-            .collect();
         let deadline = self.options.time_limit.and_then(|t| begun.checked_add(t));
         let logic = self.logic(&mut base.arena, &places)?;
         let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
         let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let log = self.options.log.as_ref();
-        if let Some(log) = log {
-            log.line(&format!(
-                "solving a model with {} variables and {} constraints",
-                self.vars.iter().flatten().count(),
-                self.constraints.iter().flatten().count()
-            ));
-        }
+        self.log_size();
         let opts = SolveOptions {
-            start: (!self.start.is_empty()).then(|| lowered.extend(start)),
+            start: (!self.start.is_empty()).then(|| lowered.extend(self.start_of(&places))),
             time_limit: left(),
             ..self.options.clone()
         };
@@ -2135,10 +2156,28 @@ impl Model {
         let full = found.x.clone();
         let found = lowered.judge(found, &self.options, deadline);
         let mut outcome = self.outcome(&places, found, full);
-        let copy = Kept::join(lowered.into_base(), places);
-        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
+        self.keep(Kept::join(lowered.into_base(), places));
         self.ended(&mut outcome, begun);
         Ok(outcome)
+    }
+
+    /// The start by column, with NaN for what it does not say.
+    fn start_of(&self, places: &Places) -> Vec<f64> {
+        let at = |slot: &usize| match self.vars[*slot] {
+            Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
+            None => 0.0,
+        };
+        places.columns.iter().map(at).collect()
+    }
+
+    fn log_size(&self) {
+        if let Some(log) = &self.options.log {
+            log.line(&format!(
+                "solving a model with {} variables and {} constraints",
+                self.vars.iter().flatten().count(),
+                self.constraints.iter().flatten().count()
+            ));
+        }
     }
 
     /// `found`, about this model by column, as the caller reads it.
@@ -2276,6 +2315,10 @@ impl Model {
             model: self.id,
             slot: self.constraints.len() - 1,
         }
+    }
+
+    fn keep(&self, copy: Kept) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(copy);
     }
 
     pub(crate) fn kept(&self) -> Option<Kept> {
@@ -2632,7 +2675,8 @@ pub struct Outcome {
     pub(crate) values: Option<Vec<Option<f64>>>,
     /// [`Model::edits`] at the solve.
     pub(crate) edits: u64,
-    /// The search's point by column, extra binaries included.
+    /// The search's point by column, extra binaries included. `None` where no search for it
+    /// had some.
     pub(crate) full: Option<Vec<f64>>,
 }
 

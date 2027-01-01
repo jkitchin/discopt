@@ -12,9 +12,10 @@ use crate::cases::{with_names, Refusal, Search};
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{truth, Node, ANY};
 use crate::linear::gap_closed;
-use crate::logic::{fixed, off, Group, Logic, LogicRow, Lowered, INF};
+use crate::logic::{fixed, name_rows, off, Group, Logic, LogicRow, Lowered, INF};
 use crate::model::{scaled, sum_of};
 use crate::separate::CUT_TOL;
+use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::Instant;
@@ -568,6 +569,256 @@ impl Conditions {
         let row = |r: &LogicRow| keeps(r, model, x);
         self.rows.iter().all(row) && self.logic.iter().all(|l| holds(l, model, x))
     }
+
+    /// `model` with the rows that these have at `x`, if it keeps them.
+    pub(crate) fn applied(&self, model: &ModelRepr, x: &[f64]) -> Option<ModelRepr> {
+        if !self.hold(model, x) {
+            return None;
+        }
+        let mut there = model.clone();
+        add_rows(&mut there, self.rows.clone(), "a row");
+        for item in &self.logic {
+            add_rows(&mut there, applied(item, model, x), "a condition");
+        }
+        Some(there)
+    }
+
+    /// `x` as a point of `model` with these, if it is one.
+    pub(crate) fn check(&self, model: &ModelRepr, x: &[f64]) -> Option<CheckedPoint> {
+        let point = PointCheck::new(&self.applied(model, x)?)
+            .ok()?
+            .check(x)
+            .ok()?;
+        // The check rounds what is integer.
+        self.hold(model, &point.x).then_some(point)
+    }
+
+    /// Add a row to `model` for each of these that says which it is and keeps every point, so
+    /// that a [`Shape`](discopt_core::bnb::search_memory::Shape) tells models by them.
+    pub(crate) fn mark(&self, model: &mut ModelRepr) {
+        let rows = self.rows.iter().map(|row| {
+            let mut m = Mark::of(model, 0);
+            m.row(row);
+            m.end()
+        });
+        let mut bodies: Vec<ExprId> = rows.collect();
+        for item in &self.logic {
+            bodies.push(mark(item, model));
+        }
+        let free = |body| ConstraintRepr {
+            body,
+            sense: ConstraintSense::Le,
+            rhs: f64::INFINITY,
+            name: None,
+        };
+        model.constraints.extend(bodies.into_iter().map(free));
+    }
+}
+
+/// A list of numbers and expressions as one sum. Its value means nothing. Each list begins
+/// with its kind and each of no fixed length with that, so that no two conditions have the
+/// same one.
+struct Mark<'a> {
+    model: &'a mut ModelRepr,
+    terms: Vec<ExprId>,
+}
+
+impl<'a> Mark<'a> {
+    fn of(model: &'a mut ModelRepr, kind: usize) -> Self {
+        let mut mark = Mark {
+            model,
+            terms: Vec::new(),
+        };
+        mark.count(kind);
+        mark
+    }
+
+    fn number(&mut self, v: f64) {
+        self.terms.push(self.model.arena.add(ExprNode::Constant(v)));
+    }
+
+    fn count(&mut self, n: usize) {
+        self.number(n as f64);
+    }
+
+    /// A number that can be missing.
+    fn maybe(&mut self, v: Option<usize>) {
+        self.count(v.map_or(0, |v| v + 1));
+    }
+
+    fn column(&mut self, index: usize) {
+        let node = ExprNode::Variable {
+            name: self.model.variables[index].name.clone(),
+            index,
+            size: 1,
+            shape: vec![],
+        };
+        self.terms.push(self.model.arena.add(node));
+    }
+
+    fn row(&mut self, row: &LogicRow) {
+        for side in [row.lower, row.upper] {
+            // An infinite one would leave no value to the sum.
+            self.count(usize::from(side.is_finite()));
+            self.number(if side.is_finite() { side } else { 0.0 });
+        }
+        self.count(row.terms.len());
+        for &(j, a) in &row.terms {
+            self.number(a);
+            self.column(j);
+        }
+        self.count(usize::from(row.rest.is_some()));
+        self.terms.extend(row.rest);
+    }
+
+    fn formula(&mut self, node: &Node<usize>) {
+        match node {
+            Node::Is(z) => {
+                self.count(0);
+                self.column(*z);
+            }
+            Node::Not(inner) => {
+                self.count(1);
+                self.formula(inner);
+            }
+            Node::Count { least, most, of } => {
+                self.count(2);
+                self.count(*least);
+                self.maybe((*most != ANY).then_some(*most));
+                self.count(of.len());
+                of.iter().for_each(|part| self.formula(part));
+            }
+            Node::Same(a, b) => {
+                self.count(3);
+                self.formula(a);
+                self.formula(b);
+            }
+        }
+    }
+
+    fn end(self) -> ExprId {
+        let terms = self.terms;
+        self.model.arena.add(ExprNode::SumOver { terms })
+    }
+}
+
+/// What `item` says, as a [`Mark`]. Its name and the way it is written are not in it.
+fn mark(item: &Logic, model: &mut ModelRepr) -> ExprId {
+    match item {
+        Logic::Indicator {
+            switch, when, row, ..
+        } => {
+            let mut m = Mark::of(model, 1);
+            m.column(*switch);
+            m.count(usize::from(*when));
+            m.row(row);
+            m.end()
+        }
+        Logic::Either {
+            alternatives,
+            groups,
+            names,
+            ..
+        } => {
+            let mut m = Mark::of(model, 2);
+            m.count(alternatives.len());
+            for (rows, name) in alternatives.iter().zip(names) {
+                m.count(usize::from(name.is_some()));
+                name.iter().for_each(|&z| m.column(z));
+                m.count(rows.len());
+                rows.iter().for_each(|row| m.row(row));
+            }
+            m.count(groups.len());
+            for group in groups {
+                m.maybe(group.under);
+                m.count(group.members.len());
+                group.members.iter().for_each(|&k| m.count(k));
+            }
+            m.end()
+        }
+        Logic::Formula { node, .. } => {
+            let mut m = Mark::of(model, 3);
+            m.formula(node);
+            m.end()
+        }
+        Logic::Sos { most, members, .. } => {
+            let mut m = Mark::of(model, 4);
+            m.count(*most);
+            m.count(members.len());
+            members.iter().for_each(|&j| m.column(j));
+            m.end()
+        }
+    }
+}
+
+/// The alternatives chosen at `x`: in each group that applies the one whose name is 1, or
+/// without a name the first whose rows hold. `None` where a group has none.
+fn chosen(
+    alternatives: &[Vec<LogicRow>],
+    groups: &[Group],
+    names: &[Option<usize>],
+    model: &ModelRepr,
+    x: &[f64],
+) -> Option<Vec<usize>> {
+    let named = |k: usize| {
+        name_rows(groups, names, k)
+            .iter()
+            .all(|&(z, v)| (x[z] > 0.5) == (v > 0.5))
+    };
+    // From the innermost groups out.
+    let mut fine: Vec<bool> = (alternatives.iter().enumerate())
+        .map(|(k, rows)| named(k) && rows.iter().all(|r| keeps(r, model, x)))
+        .collect();
+    for group in groups.iter().rev() {
+        let any = group.members.iter().any(|&k| fine[k]);
+        match group.under {
+            Some(k) => fine[k] &= any,
+            None if !any => return None,
+            None => {}
+        }
+    }
+    let mut out = Vec::new();
+    for group in groups {
+        if group.under.is_none_or(|k| out.contains(&k)) {
+            out.extend(group.members.iter().copied().find(|&k| fine[k]));
+        }
+    }
+    Some(out)
+}
+
+/// The rows that `item`, which `x` keeps, has there.
+fn applied(item: &Logic, model: &ModelRepr, x: &[f64]) -> Vec<LogicRow> {
+    match item {
+        Logic::Indicator {
+            switch, when, row, ..
+        } => {
+            let on = (x[*switch] > 0.5) == *when;
+            on.then(|| row.clone()).into_iter().collect()
+        }
+        Logic::Either {
+            alternatives,
+            groups,
+            names,
+            ..
+        } => {
+            let chosen = chosen(alternatives, groups, names, model, x).unwrap_or_default();
+            let rows = |&k: &usize| {
+                let named = name_rows(groups, names, k).into_iter();
+                let named = named.map(|(z, v)| fixed(z, v));
+                alternatives[k].iter().cloned().chain(named)
+            };
+            chosen.iter().flat_map(rows).collect()
+        }
+        Logic::Formula { .. } => Vec::new(),
+        Logic::Sos { most, members, .. } => {
+            let first = members.iter().position(|&j| x[j].abs() > CUT_TOL);
+            let first = first.unwrap_or(0);
+            let out = |(k, &j): (usize, &usize)| {
+                (!(first..first + most).contains(&k)).then(|| fixed(j, 0.0))
+            };
+            members.iter().enumerate().filter_map(out).collect()
+        }
+    }
 }
 
 /// The largest of 1 and of `terms` with its column at `at`, but no more than 100.
@@ -650,22 +901,9 @@ fn holds(item: &Logic, model: &ModelRepr, x: &[f64]) -> bool {
         Logic::Either {
             alternatives,
             groups,
+            names,
             ..
-        } => {
-            // From the innermost groups out.
-            let mut fine: Vec<bool> = (alternatives.iter())
-                .map(|rows| rows.iter().all(row))
-                .collect();
-            for group in groups.iter().rev() {
-                let any = group.members.iter().any(|&k| fine[k]);
-                match group.under {
-                    Some(k) => fine[k] &= any,
-                    None if !any => return false,
-                    None => {}
-                }
-            }
-            true
-        }
+        } => chosen(alternatives, groups, names, model, x).is_some(),
         Logic::Sos { most, members, .. } => {
             let on: Vec<usize> = (0..members.len())
                 .filter(|&k| x[members[k]].abs() > CUT_TOL)
@@ -738,6 +976,8 @@ fn solve_cases(
     let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
     let opts = SolveOptions {
         time_limit: left,
+        // That is for the answer as a whole: there are many parts, and each is solved once.
+        memory: None,
         ..opts.clone()
     };
     Search::new(&base, logic, None, &opts).run()

@@ -465,6 +465,8 @@ impl Lowered {
             interrupt: None,
             log: None,
             time_limit: left,
+            // What is kept is about the model that is solved, not about this one.
+            memory: None,
             ..opts.clone()
         };
         let point = found.x.take().and_then(|x| self.settle(&x, &settling));

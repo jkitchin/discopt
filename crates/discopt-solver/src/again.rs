@@ -19,13 +19,26 @@ pub(crate) fn solve_again(
     memory: &SearchMemory,
     by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
 ) -> Result<Solution, BuildRefusal> {
+    let check = |x: &[f64]| PointCheck::new(model).ok()?.check(x).ok();
+    answer_again(model, opts, memory, &check, |opts| by(model, opts))
+}
+
+/// [`solve_again`] where `model` may only stand for what `by` solves: everything that the
+/// points keep has to be in its rows, and `check` is the judge of a point.
+pub(crate) fn answer_again<E>(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    memory: &SearchMemory,
+    check: &dyn Fn(&[f64]) -> Option<CheckedPoint>,
+    by: impl FnOnce(&SolveOptions) -> Result<Solution, E>,
+) -> Result<Solution, E> {
     let mut opts = SolveOptions {
         memory: Some(memory.clone()),
         ..opts.clone()
     };
     let old = memory.take_answer();
     let Some(shape) = Shape::of(model) else {
-        return by(model, &opts);
+        return by(&opts);
     };
     let sign = match model.objective_sense {
         ObjectiveSense::Minimize => 1.0,
@@ -35,8 +48,7 @@ pub(crate) fn solve_again(
     let mut holds = false;
     if let Some((column, old)) = old.and_then(|o| Some((o.shape.within(&shape)?, o))) {
         (holds, empty, bound) = (true, old.empty, old.bound);
-        point = (old.point(&shape, &column, model))
-            .and_then(|x| PointCheck::new(model).ok()?.check(&x).ok());
+        point = (old.point(&shape, &column, model)).and_then(|x| check(&x));
     }
 
     let known = |s: &Vec<f64>| {
@@ -46,7 +58,7 @@ pub(crate) fn solve_again(
 
     opts.start = opts.start.take().filter(|s| !known(s));
     let whole = (opts.start.as_ref()).filter(|s| holds && s.iter().all(|v| v.is_finite()));
-    let given = whole.and_then(|s| PointCheck::new(model).ok()?.check(s).ok());
+    let given = whole.and_then(|s| check(s));
     empty &= given.is_none();
     if given.is_some() || opts.start.is_none() {
         point = match (given, point) {
@@ -69,7 +81,7 @@ pub(crate) fn solve_again(
             SolveStatus::Optimal
         })
     } else {
-        by(model, &opts)?
+        by(&opts)?
     };
     let found = joined(found, bound, point.filter(|_| !empty), sign, &opts);
     if found.warning.is_some() {
