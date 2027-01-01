@@ -200,7 +200,7 @@ The release procedure that produces these entries is documented in
 - **Nonconvex models with products take fewer nodes where the first splits decide (#3013).** The Rust solver split the column with
   the largest gap, which in a pooling model is a flow, where a split of the proportions closes the gap. It now solves both child
   problems of a column before it splits it for the first time, within a quarter of the pivots of the search. 36 pooling models that
-  need more than one node take 296 for 2,133. `DISCOPT_SPATIAL_STRONG_BRANCH=0` turns it off.
+  need more than one node take 294 for 2,133. `DISCOPT_SPATIAL_STRONG_BRANCH=0` turns it off.
 
 ## [0.19.0] - 2026-12-30
 

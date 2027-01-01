@@ -558,8 +558,9 @@ pub struct SpatialTreeConfig {
     pub spatial_pscost_weight: f64,
     /// #3013: a column that was split fewer times than this on either side is strong-branched
     /// before [`Self::spatial_score`] picks (`spatial_strong_branch_init`), as
-    /// [`Self::pseudocost_reliability`] says for integer columns. `0` leaves the first splits
-    /// to the gaps alone. Branching order only.
+    /// [`Self::pseudocost_reliability`] says for integer columns, and the gains are compared
+    /// as `expected_gains` says. `0` leaves the first splits to the gaps alone. Branching
+    /// order only.
     pub spatial_reliability: usize,
     /// #1970: spatial split point. `0` (the default) splits at the LP value
     /// (pulled to the midpoint only within ~1e-9 of a bound); `m in (0, 1]` takes
@@ -3461,7 +3462,9 @@ fn solve_tree(
                     n_lp_solves += probe.n_lp;
                     spatial_probe_pivots += probe.pivots;
                 }
-                spatial_score_pick(spec, x, (&lo, &hi), &root_w, config, (&spc_sum, &spc_cnt))
+                let history = (&spc_sum, &spc_cnt);
+                let room = incumbent.map_or(f64::INFINITY, |inc| inc - bound);
+                spatial_score_pick(spec, x, (&lo, &hi), &root_w, config, history, room)
                     .unwrap_or(col)
             } else {
                 col
@@ -4287,6 +4290,43 @@ fn branch_through_uni(
     col
 }
 
+/// The gain that a split of each column of `cuts` is expected to give, both sides multiplied
+/// (#3013). Beside a column stands what its split takes from it on either side.
+///
+/// A column without a gain of its own on a side gets the mean gain of the others there. The
+/// mean of their gains per unit, which [`spatial_score_pick`] takes without
+/// [`SpatialTreeConfig::spatial_reliability`], has no meaning where the units differ: in a
+/// market the shares of a total in `[0, 1]` gained 4,000 per unit, and the next split was of a
+/// column in `[0, 150]` that the probes had not reached.
+///
+/// No side gains more than `room`, which is what the bound has left to the incumbent. A column
+/// that was tried once, near the root, keeps the gain per unit of a bound that was far off,
+/// and was split again and again deep in the tree for nothing.
+fn expected_gains(
+    cuts: &[(usize, (f64, f64))],
+    (sum, cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
+    room: f64,
+) -> Vec<f64> {
+    const EPS: f64 = 1e-6;
+    let mut gains = vec![1.0f64; cuts.len()];
+    for d in 0..2 {
+        let known = |&(c, (above, below)): &(usize, (f64, f64))| {
+            let by = if d == 0 { above } else { below };
+            (cnt[d][c] > 0).then(|| sum[d][c] / cnt[d][c] as f64 * by)
+        };
+        let own: Vec<Option<f64>> = cuts.iter().map(known).collect();
+        let n = own.iter().flatten().count();
+        if n == 0 {
+            return vec![0.0; cuts.len()];
+        }
+        let mean = own.iter().flatten().sum::<f64>() / n as f64;
+        for (gain, own) in gains.iter_mut().zip(own) {
+            *gain *= own.unwrap_or(mean).min(room).max(EPS);
+        }
+    }
+    gains
+}
+
 /// The gaps of the terms at `x`, shared over the columns that a split can narrow. The second
 /// is of the held [`UniTerm`]s alone ([`uni_branch_gap`]), which go first.
 fn spatial_violations(
@@ -4471,6 +4511,7 @@ fn spatial_score_pick(
     root_w: &[f64],
     config: &SpatialTreeConfig,
     (spc_sum, spc_cnt): (&[Vec<f64>; 2], &[Vec<usize>; 2]),
+    room: f64,
 ) -> Option<usize> {
     let (viol, held_viol) = spatial_violations(spec, x, (lo, hi), root_w, config);
     let cands: Vec<usize> = (0..spec.n_cols).filter(|&c| viol[c] > 0.0).collect();
@@ -4494,8 +4535,15 @@ fn spatial_score_pick(
     let vmax = cands.iter().map(|&c| viol[c]).fold(0.0f64, f64::max);
     let w = config.spatial_pscost_weight;
     let mut ps = vec![0.0f64; cands.len()];
-    let mut pmax = 0.0f64;
-    if w > 0.0 {
+    // What a split of `c` cuts off below and above it.
+    let cut = |c: usize| {
+        let p = spatial_split_point(x[c], lo[c], hi[c], config);
+        cut_off(p, lo[c], hi[c], config.no_side)
+    };
+    if w > 0.0 && config.spatial_reliability > 0 {
+        let cuts: Vec<_> = cands.iter().map(|&c| (c, cut(c))).collect();
+        ps = expected_gains(&cuts, (spc_sum, spc_cnt), room);
+    } else if w > 0.0 {
         let mean = |d: usize| {
             let (s, n) = spc_sum[d]
                 .iter()
@@ -4518,15 +4566,14 @@ fn spatial_score_pick(
             };
             const EPS: f64 = 1e-6;
             for (k, &c) in cands.iter().enumerate() {
-                let p = spatial_split_point(x[c], lo[c], hi[c], config);
-                let (above, below) = cut_off(p, lo[c], hi[c], config.no_side);
+                let (above, below) = cut(c);
                 let down = (pc(0, c) * above).max(EPS);
                 let up = (pc(1, c) * below).max(EPS);
                 ps[k] = down * up;
-                pmax = pmax.max(ps[k]);
             }
         }
     }
+    let pmax = ps.iter().copied().fold(0.0f64, f64::max);
     let mut best: Option<(f64, usize)> = None;
     for (k, &c) in cands.iter().enumerate() {
         let mut score = viol[c] / vmax;
@@ -7094,7 +7141,15 @@ mod tests {
                 uni_width_share: on,
                 ..SpatialTreeConfig::default()
             };
-            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 3], &cfg, (&sum, &count))
+            spatial_score_pick(
+                &spec,
+                &x,
+                (&lo, &hi),
+                &[1.0; 3],
+                &cfg,
+                (&sum, &count),
+                f64::INFINITY,
+            )
         };
         assert_eq!((pick(false), pick(true)), (Some(0), Some(1)));
     }
@@ -7139,7 +7194,15 @@ mod tests {
             // Column 0 scores 0.5 + 0.5; columns 3 and 4 score 0.75 each. With
             // no observation the pseudocost component is uniform and moves nothing.
             assert_eq!(
-                spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 8], &cfg, (&none, &zero)),
+                spatial_score_pick(
+                    &spec,
+                    &x,
+                    (&lo, &hi),
+                    &[1.0; 8],
+                    &cfg,
+                    (&none, &zero),
+                    f64::INFINITY
+                ),
                 Some(0)
             );
         }
@@ -7156,7 +7219,15 @@ mod tests {
             ..SpatialTreeConfig::default()
         };
         assert_eq!(
-            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 8], &cfg, (&s, &n)),
+            spatial_score_pick(
+                &spec,
+                &x,
+                (&lo, &hi),
+                &[1.0; 8],
+                &cfg,
+                (&s, &n),
+                f64::INFINITY
+            ),
             Some(3)
         );
         // An open column's estimate is one among the others. With its width as 1e20 it was the
@@ -7170,7 +7241,15 @@ mod tests {
         ];
         let n = [vec![1usize; 8], vec![1usize; 8]];
         assert_eq!(
-            spatial_score_pick(&spec, &x, (&lo, &open), &[1.0; 8], &cfg, (&s, &n)),
+            spatial_score_pick(
+                &spec,
+                &x,
+                (&lo, &open),
+                &[1.0; 8],
+                &cfg,
+                (&s, &n),
+                f64::INFINITY
+            ),
             Some(3)
         );
         // A column too narrow to split is never a candidate.
@@ -7180,7 +7259,15 @@ mod tests {
             spatial_score: true,
             ..SpatialTreeConfig::default()
         };
-        let pick = spatial_score_pick(&spec, &x, (&lo, &hi2), &[1.0; 8], &cfg0, (&none, &zero));
+        let pick = spatial_score_pick(
+            &spec,
+            &x,
+            (&lo, &hi2),
+            &[1.0; 8],
+            &cfg0,
+            (&none, &zero),
+            f64::INFINITY,
+        );
         // Column 0's shares go to its partners: columns 1 and 2 score 1 each.
         assert_eq!(pick, Some(1));
     }
@@ -7235,7 +7322,15 @@ mod tests {
         };
         // x1 carries the larger held gap; x0 the larger total (0.1 + 10).
         assert_eq!(
-            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 5], &cfg, (&none, &zero)),
+            spatial_score_pick(
+                &spec,
+                &x,
+                (&lo, &hi),
+                &[1.0; 5],
+                &cfg,
+                (&none, &zero),
+                f64::INFINITY
+            ),
             Some(1)
         );
     }
@@ -7513,6 +7608,48 @@ mod tests {
         }
         let left = open.iter().filter(|&&j| undecided[j] == 0).count();
         assert_eq!(run(usize::MAX, 1000, &mut undecided).2, 2 * left);
+    }
+
+    /// #3013: what a split is expected to give is compared between columns of any unit, and is
+    /// never more than what the bound has left. Without the probes both are as before.
+    #[test]
+    fn a_gain_is_one_of_a_split_and_not_of_a_unit_3013() {
+        let spec = pool_spec([1.0; 8], [200.0, 200.0, 300.0]);
+        let (lo, hi) = (spec.global_lo.clone(), spec.global_hi.clone());
+        // The products of column 0 have a gap of 3 together, those of column 1 a gap of 1.
+        let x = [0.5, 0.5, 100.0, 100.0, 52.0, 51.0, 50.5, 50.5];
+        let pick = |spatial_reliability: usize, per_unit: [f64; 4], room: f64| {
+            let config = SpatialTreeConfig {
+                spatial_score: true,
+                spatial_pscost_weight: 0.9,
+                spatial_reliability,
+                ..SpatialTreeConfig::default()
+            };
+            let mut all = per_unit.to_vec();
+            all.extend([0.0; 4]);
+            let cnt = all
+                .iter()
+                .map(|&g| usize::from(g > 0.0))
+                .collect::<Vec<_>>();
+            let (sum, cnt) = ([all.clone(), all], [cnt.clone(), cnt]);
+            let history = (&sum, &cnt);
+            spatial_score_pick(&spec, &x, (&lo, &hi), &[1.0; 8], &config, history, room)
+        };
+        // Column 0 has the largest gap and gives the most of those that were tried.
+        let tried = [40.0, 30.0, 0.0, 0.0];
+        assert_eq!(pick(0, tried, f64::INFINITY), Some(2));
+        assert_eq!(pick(1, tried, f64::INFINITY), Some(0));
+        // Column 1 gave ten times as much where the bound was far off. Now 2 are left.
+        let tried = [40.0, 400.0, 0.1, 0.1];
+        for (reliability, room, col) in [(1, f64::INFINITY, 1), (1, 2.0, 0), (0, 2.0, 1)] {
+            assert_eq!(
+                pick(reliability, tried, room),
+                Some(col),
+                "{reliability} {room}"
+            );
+        }
+        // Nothing is known: the gaps alone.
+        assert_eq!(pick(1, [0.0; 4], 2.0), Some(0));
     }
 
     /// #1970: the scored rule certifies the same optima as the legacy one, and
@@ -8954,10 +9091,26 @@ mod gap_criterion_tests {
         let sums = [vec![0.0; 3], vec![0.0; 3]];
         let cnts = [vec![0usize; 3], vec![0usize; 3]];
         let mut cfg = SpatialTreeConfig::default();
-        let off = spatial_score_pick(&spec, &x, (&lo, &hi), &root_w, &cfg, (&sums, &cnts));
+        let off = spatial_score_pick(
+            &spec,
+            &x,
+            (&lo, &hi),
+            &root_w,
+            &cfg,
+            (&sums, &cnts),
+            f64::INFINITY,
+        );
         assert_eq!(off, Some(0), "equal shares tie to the lowest column");
         cfg.blf_width_share = true;
-        let on = spatial_score_pick(&spec, &x, (&lo, &hi), &root_w, &cfg, (&sums, &cnts));
+        let on = spatial_score_pick(
+            &spec,
+            &x,
+            (&lo, &hi),
+            &root_w,
+            &cfg,
+            (&sums, &cnts),
+            f64::INFINITY,
+        );
         assert_eq!(on, Some(1));
         // Each column's reach: |coeff| * width(form) * width(c), twice for a square.
         let t = &spec.blf_terms[0];

@@ -34254,20 +34254,36 @@ What section 315 left open: 36 of 900 models of Haverly's shape branch, and some
 
 On the 36 only the side of the flows is the worst of all: with 300 nodes 32 are proved, for 34 as before. So the side matters, and the probes find it without being told. They are also right where the side is wrong: with the best point inside all ranges the gap goes with the product of both widths, and one such model takes 635 nodes with the proportions alone for 175 before.
 
-**Now** (`spatial_tree.rs` `spatial_strong_branch_init`; reliability branching for nonconvex models, `Belotti2009` in `docs/references.bib`): before the score picks, the columns of the terms that the node's point does not keep, at most 8 and those with the largest gaps first, have both child LPs solved if they were not split before. The gains are their first pseudocosts. Integer columns have had this since #1913, and both now use one `Probe`. Only the order of the splits depends on it. `DISCOPT_SPATIAL_STRONG_BRANCH=0` opts out.
+**Now** (`spatial_tree.rs` `spatial_strong_branch_init`; reliability branching for nonconvex models, `Belotti2009` in `docs/references.bib`): before the score picks, the columns of the terms that the node's point does not keep, at most 8 and those with the largest gaps first, have both child LPs solved if they were not split before. The gains are their first pseudocosts, and they are compared as the next paragraph says. Integer columns have had this since #1913, and both now use one `Probe`. Only the order of the splits depends on it. `DISCOPT_SPATIAL_STRONG_BRANCH=0` opts out.
+
+**How the gains are compared** (`expected_gains`). The first version only filled the pseudocosts in. It was pushed, and CI on Windows found a market model without a proof in the 60 nodes of its test (`shares.rs` `a_market_is_solved`). That was no matter of the platform: of 25 such models with costs moved by up to 0.1 %, 24 took more nodes than without probes, 1,001 and 1,527 in all. Two reasons, both seen in the candidates of each node:
+
+- *A column without a gain of its own got the mean gain per unit of the others*, and that has no meaning between units. The budget ended after three probes, of shares in [0, 1] that gain 4,000 per unit, and the first split was of a column in [0, 150] with an eighth of the largest gap. It now gets the mean gain of a split of the others.
+- *A gain per unit does not hold over the depth.* One was measured near the root with the bound at -1,328, and at a bound of -27.9 the column was still split for it, and gave 0.03. No side now counts for more than the bound has left to the incumbent.
+
+| rule | market, 46 models | pooling, 36 | 41 | 37 harder, proved | 185 `.nl` files, 5 s |
+|---|---|---|---|---|---|
+| no probes | 2,523 | 2,133 | 3,654 | 22 | 43,743 |
+| the first version | 2,969 | 296 | 823 | 20 | 42,138 |
+| the mean gain of the others | | 296 | 823 | 24 | |
+| **that, and what is left** | 2,715 | 294 | 1,067 | 25 | 40,959 |
+| gain per unit of the gap, and what is left | 2,579 | 264 | 1,459 | 22 | 41,256 |
+
+The last rule (the infeasibility of `Belotti2009` as the unit) is better on the markets, and worse on models that no rule had seen: of 1,800 new pooling models 73 branch, with 2,715 nodes without probes, 1,039 for the rule in bold and 1,182. On the 74 of MINLPLib that all prove, with the gap times the part that is cut off as the unit, it is 62,836, 53,500 and 56,838.
 
 *What it may cost.* All probes of a tree together have a quarter of its pivots and 100 more. Without a limit `st_e35` and `casctanks` had half of their nodes in 5 s. With half of the pivots the larger models were slower for no fewer nodes on the small ones, and without the 100 free ones the 41 models take 1,341 nodes for 823. The trees that only look for a point near the best one have no probes.
 
 **The panel**, `=0` and default in one build:
 
-- *Pooling*, 1,000 nodes, the models that branch: of the 900 of Haverly's shape 36, proved 36 and 36, 2,133 and 296 nodes, at most 543 and 21, fewer on 21 and more on 2 (11 and 15 both). Of the 1,400 new ones 41, proved 40 and 41, 3,654 and 823 nodes, fewer on 27 and more on 5. On 37 harder ones it is neutral: proved 22 and 20 in 1,000 nodes, and all 37 in both arms with 30 s, in 41,703 and 36,434 nodes, fewer on 16 and more on 16. All values agree.
-- *The `.nl` files of the repository* (185, 10 s): 159 and 159 proved, the same ones, with equal values, 51,622 and 49,549 nodes, 312 s each. At 5 s it is 156 and 155: `ex1252` takes 4.0 and 5.5 s for 1,931 and 1,874 nodes. Its nodes take the same time in both; the searches near its best points, which begin at other nodes, do not. `nous1` goes from 5.0 to 3.0 s.
-- *MINLPLib*: 420 of the 1,148 nonconvex models read, drawn at random, 10 s, both arms side by side. 249 take more than one node. Proved: 186 and 188, none lost; the two won ended at 9.2 and 9.7 s, which says little. No value is apart, and none of 770 bounds is past the reference. Where both are proved, 68,686 and 63,698 nodes, fewer on 32 and more on 10. Of the open ones the bound is tighter on 17 and looser on 12.
-- *The looser ones again*, twice for each arm. On `chimera_k64ising-01`, `powerflow0039r`, `faclay35` and `waterund22` the arms agree, and `transswitch0009r` differs as much between equal runs. `pindyck` (-2,103 and -2,362) and `kriging_peaks-red200` (-4.5 and -6.3) are looser each time; at 60 s they are at -1,853 and -1,959, and equal. `sfacloc1_2_95` is tighter each time, 10.8 and 13.2 at 60 s for an optimum of 18.85.
+- *Pooling*, 1,000 nodes, the models that branch: of the 900 of Haverly's shape 36, proved 36 and 36, 2,133 and 294 nodes, at most 543 and 25, fewer on 22 and more on none. Of the 1,400 new ones 41, proved 40 and 41, 3,654 and 1,067 nodes, fewer on 26 and more on 3. Of 1,800 drawn after the rule was fixed 73, all proved, 2,715 and 1,039 nodes, fewer on 45 and more on 10. Of 37 harder ones 22 and 25 are proved. All values agree.
+- *The `.nl` files of the repository* (185, 10 s): 159 of the 160 that are proved without probes, with equal values, 46,272 and 43,488 nodes, 58 and 56 s. `kall_circles_c8a` ends at 9.2 s without probes and has no proof after 10; with more time it takes 9.3 and 10.2 s. Of the 25 that are open at 8 s 4 and 4 are proved in 20 s, `ex1233` only with the probes (10.7 s, and open after 90 s without) and `wastewater05m2` only without (18.6 and 26.4 s). At 5 s 157 and 157 are proved.
+- *MINLPLib*: the 249 that take more than one node of 420 drawn at random from the 1,148 nonconvex ones read, 10 s, both arms side by side. Proved: 85 and 85, `kall_diffcircles_10` won and `kall_circles_c8a` lost. No value is apart, and none of 478 bounds is past the reference. Where both are proved, 80,692 and 69,401 nodes, fewer on 32 and more on 11, 162 and 155 s. Of the open ones the bound is tighter on 18 and looser on 5.
+- *The market models* still take 10 % more nodes than without probes (1,938 and 2,130 on 42 new ones), none of 150 with costs moved by 1e-9 or less more than 57.
 
 *Falsified on the way.*
 
 - *The split at the best point's value.* The first run showed no effect, because the tree is given only the value of that point and the switch did nothing. With the point itself, 1,463 → 1,415 nodes on the 41 on top of the proportions alone. On top of the probes it is better on both small sets (218 and 611) and worse on 17 larger ones (6,545 for 5,482). Left out.
-- *The probes mislead where functions have tangent cuts*, which the child LPs do not get. So only the factors of products were probed: `pindyck` and `kriging_peaks-red200` are as loose as before. Not the reason.
+- *The probes mislead where functions have tangent cuts*, which the child LPs do not get. So only the factors of products were probed: `pindyck` and `kriging_peaks-red200` were as loose as with all. The reason for `pindyck` was the mean per unit: its bound at 10 s is -2,099 without probes, was -2,358, and is -2,100.
+- *37 harder models are neutral, and `st_e35` is looser for the time that the probes take.* Both were said of the first version. With the gains compared as above 25 are proved for 22, and the bound of `st_e35` at 5 s is 39,377 without probes, was 38,806, and is 40,074.
 
-*Open.* `st_e35` and `casctanks` have a looser bound at 10 s (39,814 and 39,144; 8.71 and 8.59). At 20 s `casctanks` is within its own spread.
+*Open.* The probes cost time where the LPs are large: `kriging_peaks-red200` is proved in 1,005 nodes and 28 s without them and in 835 nodes and 37 s with them. The limit counts pivots, and not what it takes to set up an LP. The market models take 10 % more nodes.
