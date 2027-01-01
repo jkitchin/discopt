@@ -2698,7 +2698,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             &fu,
             self.eval.last_box.as_ref(),
         );
-        let nl = node_lp(&ctx, start, &fl, &fu);
+        let nl = node_lp(&self.eval.proving(&ctx), start, &fl, &fu);
         self.eval.lp_iters += nl.sol.iters as i64;
         if !in_sub_mip() {
             crate::profile::incr_by(crate::profile::Ctr::HighsTopSepIters, nl.sol.iters as u64);

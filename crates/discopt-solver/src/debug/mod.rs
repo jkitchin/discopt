@@ -38,7 +38,7 @@ pub use run::{replay, solve, Debug, Ended, Report, Run};
 
 /// Parts of a solve that only look for something another search can use. The debugger
 /// records their searches and does not pause in them.
-pub(crate) const HELPERS: [&str; 2] = [crate::A_POINT, crate::FIRST_POINT];
+pub(crate) const HELPERS: [&str; 3] = [crate::A_POINT, crate::FIRST_POINT, crate::NO_END];
 
 /// What a change of the search may bring. Said wherever steering is turned on.
 pub const STEERING: &str = "steering changes the search. It can take longer, end at a limit \

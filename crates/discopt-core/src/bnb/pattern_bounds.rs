@@ -35,6 +35,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN must count as not proven
 
 use crate::bnb::convex_model::enclose;
+use crate::bnb::obj_integral::no_multiple_within;
 use crate::bnb::spatial_build::{
     exact_add, exact_mul, iv_add, iv_mul, linear_form, poly, BuildRefusal, Canon, Func, Iv, Linear,
     Node, NodeId, Poly,
@@ -1111,13 +1112,16 @@ fn periodic(canon: &Canon<'_>, roots: &[NodeId], whole: &[bool]) -> Vec<(usize, 
     out
 }
 
-/// The first row that no integer point of the box keeps, by the quadratic rule alone, on the
-/// rows with a product of two integer variables whose squares are there too.
+/// The first row that no integer point of the box keeps: by the quadratic rule alone, on the
+/// rows with a product of two integer variables whose squares are there too, and by the gcd of
+/// the coefficients on the linear rows of integers alone.
 ///
 /// `100 x^2 + 100 y^2 - 98 x - 98 y - 4 x y` is `-49` at `(0.5, 0.5)` and never negative on
 /// integers, so five of those pairs cannot add up to -1. A search has to refute each of the
 /// `2^10` corners around the middle to say so (MINLPLib `ball_mk4_05`; 20 and 30 variables in
-/// `ball_mk4_10` and `_15`). Only a proof: the box of a model that has a point stays as it is.
+/// `ball_mk4_10` and `_15`). `2 x - 2 y = 1` has a point in every box that is split off, and
+/// without bounds on `x` and `y` there is always another one. Only a proof: the box of a model
+/// that has a point stays as it is.
 pub fn refuted_on_integers(
     model: &ModelRepr,
     deadline: Option<Instant>,
@@ -1133,14 +1137,43 @@ pub fn refuted_on_integers(
         false => v,
     };
     let mut canon = Canon::new(model, deadline);
+    // What the rows with the same terms, or with these times -1, leave their sum.
+    let mut sums: BTreeMap<Vec<(usize, u64)>, (f64, f64)> = BTreeMap::new();
     for (i, con) in model.constraints.iter().enumerate() {
         if !whole.contains(&true) || crate::clock::over(deadline) {
             break;
         }
         let form = (model.arena).quadratic_form_until(con.body, MAX_ROW_TERMS, deadline);
-        let Some(q) = form.map(|f| f.quadratic) else {
+        let Some(form) = form else {
             continue;
         };
+        if form.quadratic.is_empty() && form.linear.keys().all(|&j| whole[j]) {
+            let body = canon.canon(con.body, 0)?;
+            let row = Row::of(&canon, (body, con.rhs), 1.0, &whole);
+            let Some((terms, k)) = affine(&row.poly).filter(|_| row.rest.is_empty()) else {
+                continue;
+            };
+            let Some(&(_, first)) = terms.first() else {
+                continue;
+            };
+            let s = first.signum();
+            let (mut lo, mut up) = match con.sense {
+                ConstraintSense::Le => (f64::NEG_INFINITY, -k),
+                ConstraintSense::Ge => (-k, f64::INFINITY),
+                ConstraintSense::Eq => (-k, -k),
+            };
+            if s < 0.0 {
+                (lo, up) = (-up, -lo);
+            }
+            let key = terms.iter().map(|&(j, c)| (j, (s * c).to_bits()));
+            let sum = (sums.entry(key.collect())).or_insert((f64::NEG_INFINITY, f64::INFINITY));
+            *sum = (sum.0.max(lo), sum.1.min(up));
+            if no_multiple_within(terms.iter().map(|t| t.1), *sum) {
+                return Ok(Some(i));
+            }
+            continue;
+        }
+        let q = form.quadratic;
         let square = |j: usize| q.get(&(j, j)).copied().unwrap_or(0.0);
         let pair = |&(a, b): &(usize, usize)| {
             a != b && whole[a] && whole[b] && square(a) * square(b) > 0.0

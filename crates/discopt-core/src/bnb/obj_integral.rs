@@ -570,6 +570,25 @@ pub(crate) fn exact_rational(v: f64) -> Option<(i64, i64)> {
     (rational_error(v, p, q) == 0.0).then_some((p, q))
 }
 
+/// Whether no sum of whole multiples of `coefs` lies in `[lo, up]`, or so near it that a point
+/// could pass: the sums are the multiples of the gcd of `coefs`. In exact arithmetic but for
+/// the sides, which have more room than any tolerance.
+pub(crate) fn no_multiple_within(
+    mut coefs: impl Iterator<Item = f64>,
+    (lo, up): (f64, f64),
+) -> bool {
+    if !(lo.is_finite() && up.is_finite()) {
+        return false;
+    }
+    let gcd = coefs.try_fold((0, 1), |g, a| rat_gcd(g, exact_rational(a)?));
+    let Some((p, q)) = gcd.filter(|g| g.0 > 0) else {
+        return false;
+    };
+    let g = p as f64 / q as f64;
+    let slack = 1e-5 * lo.abs().max(up.abs()).max(1.0);
+    ((lo - slack) / g).ceil() * g > up + slack
+}
+
 fn rat_reduce(p: i64, q: i64) -> Option<(i64, i64)> {
     if q == 0 {
         return None;

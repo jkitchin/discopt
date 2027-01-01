@@ -429,6 +429,48 @@ fn a_basis_is_optimal_up_to_the_ends_of_its_ranges_and_not_beyond() {
     assert!(costs.iter().chain(&ends).all(|&n| n > 200));
 }
 
+/// An optimal vertex where a cost ties with the rows on a column without an end has a basis. The
+/// multipliers of a simplex are off by a rounding there, and 1e-16 times infinity is no bound:
+/// each of these was `Unresolved`, without a basis.
+#[test]
+fn a_tie_on_an_open_column_keeps_the_basis() {
+    let solved = |sense, costs: &[f64], rows: &[(f64, &[f64], f64)], want: f64| {
+        let mut m = Model::new();
+        let vars: Vec<Var> = (costs.iter())
+            .map(|_| m.add_var(VarType::Continuous, 0.0, INF).unwrap())
+            .collect();
+        let of = |a: &[f64]| (a.iter().zip(&vars)).fold(0.0 * vars[0], |sum, (a, v)| sum + *a * *v);
+        for (lo, a, hi) in rows {
+            m.add_constraint(*lo, of(a), *hi).unwrap();
+        }
+        m.set_objective(sense, of(costs)).unwrap();
+        let found = m.solve_lp().unwrap();
+        assert_eq!(found.outcome.status, SolveStatus::Optimal);
+        assert!((found.outcome.objective.unwrap() - want).abs() < 1e-9);
+        assert!((found.outcome.bound.unwrap() - want).abs() < 1e-9);
+        assert!(found.basis().is_some());
+    };
+    solved(
+        ObjectiveSense::Maximize,
+        &[4.0, -4.0],
+        &[
+            (4.0, &[-3.0, 3.0], 9.0),
+            (-INF, &[-1.0, -3.0], -4.0),
+            (-INF, &[-3.0, -4.0], -7.0),
+        ],
+        -16.0 / 3.0,
+    );
+    solved(
+        ObjectiveSense::Minimize,
+        &[-1.0, 0.0, 1.0],
+        &[
+            (6.0, &[-2.0, 2.0, 3.0], INF),
+            (-8.0, &[-4.0, -2.0, 3.0], INF),
+        ],
+        -1.0 / 3.0,
+    );
+}
+
 /// A step along a primal ray keeps every constraint and improves the objective; the sum of the
 /// constraints that a dual ray makes has no point in the box.
 #[test]

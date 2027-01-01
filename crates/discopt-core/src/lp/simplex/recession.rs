@@ -23,10 +23,10 @@ use std::collections::BTreeMap;
 
 /// The most work of one decision: the products of all operands' lengths in words, and the rows
 /// looked at. It is a few seconds.
-const WORK: u64 = 5_000_000;
+pub(crate) const WORK: u64 = 5_000_000;
 /// The same for a second look at a program whose ties leave no direction: some hundredths of a
 /// second.
-const SECOND_LOOK: u64 = WORK / 100;
+pub(crate) const SECOND_LOOK: u64 = WORK / 100;
 /// The largest multiplier of a row that proves a bound, for costs of 1. A point misses its rows by
 /// a tolerance, and what it gains by that is as many times larger.
 const MULTIPLIER: f64 = 1e6;
@@ -279,7 +279,17 @@ impl Program<'_> {
     /// costs tie on an open column, none in floating point may prove any. It is the optimum if
     /// `basis` is optimal.
     pub fn exact_bound(&self, basis: &Basis, deadline: Option<Instant>) -> Result<f64, NoBound> {
-        let decided = self.decided(true, basis, WORK, deadline);
+        self.exact_bound_within(WORK, basis, deadline)
+    }
+
+    /// [`Self::exact_bound`] for at most so much work.
+    pub(crate) fn exact_bound_within(
+        &self,
+        most: u64,
+        basis: &Basis,
+        deadline: Option<Instant>,
+    ) -> Result<f64, NoBound> {
+        let decided = self.decided(true, basis, most, deadline);
         let (End::Bounded, cone) = decided.ok_or(NoBound::TooMuchWork)? else {
             return Err(NoBound::NotProven);
         };

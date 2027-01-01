@@ -5,7 +5,7 @@ use crate::{Expr, Model, SolveStatus, Var};
 use discopt_core::bnb::convex_solve::is_convex_with;
 use discopt_core::bnb::pattern_bounds::{self, PatternBounds};
 use discopt_core::bnb::point_check::PointCheck;
-use discopt_core::bnb::spatial_solve::Extra;
+use discopt_core::bnb::spatial_solve::{Extra, SolveOptions};
 use discopt_core::expr::{ModelRepr, ObjectiveSense, VarType};
 use discopt_core::presolve::fbbt::fbbt;
 use std::sync::{Arc, Mutex};
@@ -320,6 +320,60 @@ fn a_row_without_an_integer_point_needs_no_search() {
     let some = pairs(6, 0.0).solve().unwrap();
     assert_eq!(some.status, SolveStatus::Optimal);
     assert!(some.objective.unwrap().abs() < 1e-6, "{some:?}");
+}
+
+/// Linear rows of integers without bounds, among nonlinear ones: each has a point if the
+/// continuous variable may take half of a unit, and no search over boxes ends.
+#[test]
+fn no_whole_sum_lies_between_the_sides_of_a_row() {
+    let found = |rows: &[(f64, [f64; 3], f64)], half: f64| {
+        let mut m = Model::new();
+        let [y, z] = vars(&mut m, Integer, -INF, INF);
+        let t = m.add_var(Continuous, -half, half).unwrap();
+        for &(lo, [a, b, c], hi) in rows {
+            m.add_constraint(lo, a * y + b * z + c * t, hi).unwrap();
+        }
+        // `y` goes down for ever, if there is a point.
+        m.set_objective(ObjectiveSense::Minimize, y + (3.0 * t).sin())
+            .unwrap();
+        m.set_option("time_limit", 20).unwrap();
+        let open = m.solve().unwrap().status;
+        let time = SolveOptions {
+            time_limit: Some(std::time::Duration::from_secs(20)),
+            ..SolveOptions::default()
+        };
+        let first = crate::solve_if_convex(&repr(&m), &time, None).unwrap();
+        assert_eq!(Some(open), first.map(|s| s.status), "{rows:?}");
+        m.set_objective(ObjectiveSense::Minimize, y.pow(2.0) + (3.0 * t).sin())
+            .unwrap();
+        let s = m.solve().unwrap();
+        let none = s.status == SolveStatus::Infeasible;
+        assert_eq!(none, open == SolveStatus::Infeasible, "{rows:?}");
+        assert!(none || open == SolveStatus::Unbounded, "{rows:?}");
+        s
+    };
+    let none = |rows: &[(f64, [f64; 3], f64)]| {
+        let s = found(rows, 2.0);
+        assert_eq!(s.status, SolveStatus::Infeasible, "{rows:?}: {s:?}");
+    };
+    none(&[(1.0, [2.0, -2.0, 0.0], 1.0)]);
+    none(&[(1.0, [3.0, -3.0, 0.0], 2.0)]);
+    // Two rows, the second one the other way round.
+    none(&[(1.0, [3.0, -3.0, 0.0], INF), (-2.0, [-3.0, 3.0, 0.0], INF)]);
+    none(&[(0.25, [0.5, 1.5, 0.0], 0.375)]);
+    let some = |rows: &[(f64, [f64; 3], f64)], half: f64| {
+        let s = found(rows, half);
+        assert_eq!(s.status, SolveStatus::Optimal, "{rows:?}: {s:?}");
+    };
+    some(&[(1.0, [2.0, -3.0, 0.0], 1.0)], 2.0);
+    some(&[(1.0, [3.0, -3.0, 0.0], 3.0)], 2.0);
+    some(&[(1.0, [2.0, -2.0, 1.0], 1.0)], 2.0);
+    // Within what a point may miss a row by nothing is claimed.
+    let mut m = Model::new();
+    let [y, z] = vars(&mut m, Integer, -INF, INF);
+    m.add_constraint(1e-7, 2.0 * y - 2.0 * z, 1e-7).unwrap();
+    let refuted = pattern_bounds::refuted_on_integers(&repr(&m), None);
+    assert_eq!(refuted.unwrap(), None);
 }
 
 /// The proof against all of a lattice.

@@ -43,6 +43,12 @@
 //! `3 x >= 1e6` has no point with `x <= 1e6 / 3` as rounded. Past `1e12`, where numbers are
 //! further apart than the distance above, a column may be off by half of what they are.
 //!
+//! Such a miss may be worth as much to the objective. `min x - 0.2333333333333333 y` over
+//! `3 x - 0.7 y >= 9.9` is 3.3 with `y >= -4`, and at `y = 4e20` the row may miss by 50000 and the
+//! objective is -16000, all of it what is left of `1e20 - 1e20`. A point that misses a row by more
+//! than `1e-6` and whose own objective is not known to `1e-4` is none
+//! ([`PointCheck::worth_nothing`]).
+//!
 //! Each row is judged by itself, and near a pole that is not enough. `t = x + y + z` holds within
 //! the tolerance at `x = y = 0`, `z = 2e-15` and `t = 1e-15`, and `z / t >= 2` holds as well,
 //! where no point of the model has `z > t`. A point is therefore also held to what the misses of
@@ -1000,6 +1006,19 @@ impl<'m> PointCheck<'m> {
         (miss + data, anchor + data)
     }
 
+    /// Whether what the numbers at `x` leave open of the objective, as of a row in
+    /// [`Self::allowance`], is more than a share of it. After [`Self::value`] of it.
+    fn worth_nothing(&mut self, x: &[f64], objective: f64) -> bool {
+        let mut open = 0.0f64;
+        for j in self.gradient(0) {
+            let half = (x[j].abs().next_up() - x[j].abs()) / 2.0;
+            if half > DISTANCE_TOL && !self.is_int[j] {
+                open += self.grad[j].abs() * half;
+            }
+        }
+        open + self.unresolved(0, 0.0) > LEFT_OPEN * objective.abs().max(1.0)
+    }
+
     /// Whether a small move of `x` takes row `i` from `violation` to `within`: every variable
     /// by `1e-6` of itself, the way its slope of the last [`Self::gradient`] says, or by a part
     /// of that where the function turns or ends before, up to that end: `sqrt(t) <= 0` holds
@@ -1831,6 +1850,9 @@ impl<'m> PointCheck<'m> {
         if !objective.is_finite() {
             return Err("the objective has no finite value".into());
         }
+        if excess > ABS_TOL && self.worth_nothing(&x, objective) {
+            return Err("the objective is lost in the rounding of larger numbers".into());
+        }
         Ok(CheckedPoint {
             x,
             objective,
@@ -2619,6 +2641,43 @@ mod tests {
             let found = PointCheck::new(&m).unwrap().check(&[0.0, 1.0]);
             assert_eq!(found.is_ok(), holds, "{add}: {found:?}");
         }
+    }
+
+    /// `x - 0.2333333333333333 y` is 3.3 with `3 x - 0.7 y >= 9.9` and `y = -4`. At `y = 4e20` one
+    /// step of `x` is 16384, which the row may miss by, and the objective is of that size.
+    #[test]
+    fn an_objective_that_is_only_rounding_has_no_value() {
+        fn scaled(a: &mut ExprArena, c: f64, x: ExprId) -> ExprId {
+            let c = a.add(ExprNode::Constant(c));
+            bin(a, BinOp::Mul, c, x)
+        }
+        let row = |cost: f64| {
+            let open = f64::INFINITY;
+            let bounds = [(-open, open), (-4.0, open)];
+            let columns = std::cell::Cell::new(None);
+            let sense = ConstraintSense::Ge;
+            let mut m = model(VarType::Continuous, bounds, sense, 9.9, |a, x, y| {
+                columns.set(Some((x, y)));
+                let (x, y) = (scaled(a, 3.0, x), scaled(a, 0.7, y));
+                bin(a, BinOp::Sub, x, y)
+            });
+            let (x, y) = columns.get().unwrap();
+            let y = scaled(&mut m.arena, cost, y);
+            m.objective = bin(&mut m.arena, BinOp::Sub, x, y);
+            m
+        };
+        let check = |m: &ModelRepr, x: [f64; 2]| PointCheck::new(m).unwrap().check(&x);
+        let tie = row(0.2333333333333333);
+        assert!(check(&tie, [0.5, -4.0]).is_err());
+        assert!((check(&tie, [7.1 / 3.0, -4.0]).unwrap().objective - 3.3).abs() < 1e-9);
+        let y = 4.28e20;
+        // The step below the least `x`, and two above it: these keep the row.
+        let least: f64 = 0.7 * y / 3.0;
+        assert!(check(&tie, [least.next_down(), y]).is_err());
+        assert!(check(&tie, [least.next_up().next_up(), y]).is_ok());
+        // Rounding is no matter where the objective is as large as its terms.
+        let p = check(&row(0.5), [least.next_down(), y]).unwrap();
+        assert!(p.excess > 1e3 && p.objective < -1e19, "{p:?}");
     }
 
     /// `0.4` is a little more than it says, so `0.4 * 600000` is over 240000 by 1.3e-11.

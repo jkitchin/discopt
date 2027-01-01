@@ -60,7 +60,7 @@ const ROOT_CUT_TIME_MAX: f64 = 10.0;
 /// [`SolveStatus::NodeLimit`].
 const FRONTIER_BYTES: usize = 2048 << 20;
 /// The LP layer's infinity.
-const INF: f64 = 1e20;
+pub(crate) const INF: f64 = 1e20;
 /// Integrality tolerance, [`PointCheck`]'s.
 pub(crate) const INT_TOL: f64 = 1e-5;
 /// The warning with an optimum where that was [not decided](Far::Unknown).
@@ -859,11 +859,24 @@ impl Milp {
                     ending.ray = rounded(&ray);
                     return Some((found, ending));
                 }
-                let bound = lp_safe_bound(&r, a, m, n, &self.c, l, u, &self.b)?;
-                let bound = bound + self.constant;
-                if !bound.is_finite() || !gap_closed(value.max(bound), bound, opts) {
-                    return None;
-                }
+                let closes = |bound: f64| {
+                    let bound = bound + self.constant;
+                    (bound.is_finite() && gap_closed(value.max(bound), bound, opts))
+                        .then_some(bound)
+                };
+                // Where costs tie with the rows on an open column, multipliers in floating point
+                // may prove nothing: a reduced cost of 1e-16 times infinity.
+                let bound = lp_safe_bound(&r, a, m, n, &self.c, l, u, &self.b)
+                    .and_then(closes)
+                    .or_else(|| {
+                        let program = Program {
+                            l,
+                            u,
+                            ..self.program()
+                        };
+                        let bound = program.exact_bound(&r.basis, deadline).ok()?;
+                        closes(bound)
+                    })?;
                 answer.status = SolveStatus::Optimal;
                 answer.bound = Some(self.sign * bound.min(value));
                 answer.root_bound = answer.bound;

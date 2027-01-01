@@ -37,6 +37,7 @@ mod eliminate;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
+mod falls;
 mod files;
 mod first_order;
 mod flips;
@@ -180,6 +181,7 @@ use std::time::Duration;
 /// Parts of a solve that a debugger knows by name.
 pub(crate) const A_POINT: &str = "a point of the linear rows";
 pub(crate) const FIRST_POINT: &str = "a first point";
+pub(crate) const NO_END: &str = "directions without an end";
 pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
 /// Most time for each of two forms of a model before the choice between them, and the share of
 /// the time and of `max_nodes` that it is.
@@ -278,8 +280,10 @@ pub fn is_rounded(model: &ModelRepr) -> bool {
 /// or it is linear, or [`solve`] has an exact method for it (products with 0/1 variables).
 ///
 /// It is for a caller with a method of its own for every other model: nothing is spent on
-/// one but the proof. An answer that is not final ([`SolveStatus::Unresolved`]) is handed
-/// back too, with its valid bound, and no other method is tried.
+/// one but the proof, and a look for a direction along which the objective has no end: such a
+/// model is [`SolveStatus::Unbounded`], convex or not. An answer that is not final
+/// ([`SolveStatus::Unresolved`]) is handed back too, with its valid bound, and no other method is
+/// tried.
 pub fn solve_if_convex(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -400,6 +404,17 @@ fn if_convex(
             None => in_order(proven, model, opts, prove_by, deadline, &mut local),
         }
     };
+    // Convex or not. Not for outer approximation, whose rounds the hook hears of.
+    if !outer {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let own = SolveOptions {
+            time_limit: left.or(opts.time_limit),
+            ..opts.clone()
+        };
+        if let Some(answer) = falls::no_end(model, &own) {
+            return Ok(Some(answer));
+        }
+    }
     if let Some(proven) = prove_convex_with(model, more, prove_by)? {
         if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
@@ -963,10 +978,12 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
                 return in_pattern_bounds(model, &remaining(opts, started))
             }
             None => {
-                return match no_integer_point(model, opts) {
+                let first = no_integer_point(model, opts)
+                    .or_else(|| falls::no_end(model, &remaining(opts, started)));
+                return match first {
                     Some(answer) => Ok(answer),
                     None => search_nonlinear(model, &remaining(opts, started)),
-                }
+                };
             }
         },
     };

@@ -37,6 +37,8 @@ use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
 use crate::presolve::directed::{add_down, add_up, div_down, div_up, mul_up, sub_down, sub_up};
 use crate::text::{univariate, Text};
+use num_rational::BigRational;
+use num_traits::{Signed, Zero};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -54,6 +56,9 @@ const MAX_SLOPE: f64 = 1e7;
 /// most products of entries for a larger one (some seconds).
 const MAX_QUADRATIC: usize = 500;
 const MAX_WORK: u64 = 6_000_000_000;
+/// Largest one tested in exact arithmetic, and the most digits of a number there.
+const MAX_EXACT: usize = 60;
+const MAX_EXACT_BITS: u64 = 4000;
 /// Most coefficient products expanded for that test.
 const MAX_PRODUCTS: usize = 1 << 20;
 /// Largest error of a tangent of a singular quadratic part that is accepted.
@@ -571,7 +576,7 @@ impl<'a> Rules<'a> {
     }
 
     /// The two affine factors of a square or product.
-    fn quadratic(&self, id: NodeId) -> Option<[Vec<(usize, f64)>; 2]> {
+    fn quadratic(&self, id: NodeId) -> Option<[Form; 2]> {
         let (a, b) = match &self.nodes[id] {
             Node::Pow(b, 2.0) => (*b, *b),
             Node::Prod(f) => match f[..] {
@@ -634,6 +639,9 @@ pub(super) fn enclose(node: &Node, range: &[Iv], var: impl Fn(usize) -> Iv) -> I
     }
 }
 
+/// The columns of an affine form, with their numbers.
+type Form = Vec<(usize, f64)>;
+
 /// The second-order part of a sum of products of affine forms.
 #[derive(Default)]
 struct Quadratic {
@@ -645,7 +653,7 @@ struct Quadratic {
 }
 
 impl Quadratic {
-    fn add(&mut self, scale: f64, [a, b]: &[Vec<(usize, f64)>; 2]) {
+    fn add(&mut self, scale: f64, [a, b]: &[Form; 2]) {
         for &(i, p) in a {
             for &(j, q) in b {
                 let v = scale * p * q;
@@ -693,6 +701,52 @@ impl Quadratic {
         }
         cholesky(a, n, e).then_some(2.0 * e)
     }
+}
+
+/// Whether `sum_k c_k a_k'x b_k'x` is convex, in exact arithmetic: `None` where that is too much
+/// work. For a singular form over a wide box, where [`Quadratic::shift`] times the squares of the
+/// widths is no small number: that of `x^2 - 2 x y + y^2` is 0.1 on `[-1e6, 1e6]^2`.
+fn is_convex_exactly(products: &[(f64, [Form; 2])]) -> Option<bool> {
+    let q = BigRational::from_float;
+    let mut rows: BTreeMap<usize, BTreeMap<usize, BigRational>> = BTreeMap::new();
+    for (c, [a, b]) in products {
+        for &(i, v) in a {
+            for &(j, w) in b {
+                let v = q(*c)? * q(v)? * q(w)?;
+                for (i, j) in [(i, j), (j, i)] {
+                    *(rows.entry(i).or_default().entry(j)).or_default() += &v;
+                }
+            }
+        }
+    }
+    if rows.len() > MAX_EXACT {
+        return None;
+    }
+    while let Some((i, mut row)) = rows.pop_first() {
+        row.retain(|_, v| !v.is_zero());
+        let Some(d) = row.remove(&i) else {
+            // 0 on the diagonal, and a number beside it: not convex.
+            if row.is_empty() {
+                continue;
+            }
+            return Some(false);
+        };
+        if d.is_negative() {
+            return Some(false);
+        }
+        for (j, v) in &row {
+            let share = v / &d;
+            if share.denom().bits() > MAX_EXACT_BITS {
+                return None;
+            }
+            let other = rows.get_mut(j)?;
+            other.remove(&i);
+            for (k, w) in &row {
+                *other.entry(*k).or_default() -= &share * w;
+            }
+        }
+    }
+    Some(true)
 }
 
 /// [`cholesky`] of a large matrix with few entries, given by the lower ones of each row: by
@@ -2077,8 +2131,15 @@ fn square_part(rules: &Rules, terms: &Terms) -> Option<(f64, Terms, Terms)> {
         let square = |i: usize| rules.width[i].powi(2);
         1.01 * shift * read.into_iter().map(square).sum::<f64>()
     };
-    // Also refuses NaN.
-    (slack <= MAX_SLACK).then_some((slack, quad, rest))
+    if slack <= MAX_SLACK {
+        return Some((slack, quad, rest));
+    }
+    // Or NaN, and infinity for a variable without a bound.
+    let products = quad
+        .iter()
+        .filter_map(|&(c, ch)| Some((c, rules.quadratic(ch)?)));
+    let proven = is_convex_exactly(&products.collect::<Vec<_>>()) == Some(true);
+    proven.then_some((0.0, quad, rest))
 }
 
 /// The terms not proven convex in groups that share no variable, each proven convex by its
@@ -2496,6 +2557,55 @@ mod tests {
     use crate::expr::MathFunc::{self, Exp, Log, Sin, Sqrt};
     use crate::expr::{BinOp, ConstraintRepr, ExprArena, ExprId, ExprNode, UnOp, VarInfo};
     use crate::nl_parser::parse_nl_file;
+
+    /// Sums of squares of fewer forms than there are variables, and what is left when a tiny bit
+    /// of a square is taken away: the first matrix is singular, the second one not convex.
+    #[test]
+    fn a_singular_form_is_told_from_one_that_is_just_not_convex() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) % n
+        };
+        let one = |j: usize| vec![(j, 1.0)];
+        let (mut flat, mut steep) = (0, 0);
+        for _ in 0..300 {
+            let n = 2 + next(5) as usize;
+            let forms: Vec<Vec<i64>> = (0..1 + next(n as u64 - 1))
+                .map(|_| (0..n).map(|_| next(7) as i64 - 3).collect())
+                .collect();
+            // Written out, and not symmetric.
+            let mut products = Vec::new();
+            for i in 0..n {
+                for j in 0..=i {
+                    let v: i64 = forms.iter().map(|f| f[i] * f[j]).sum();
+                    let v = v as f64 * if i == j { 0.5 } else { 1.0 };
+                    products.push((v, [one(i), one(j)]));
+                }
+            }
+            assert_eq!(is_convex_exactly(&products), Some(true), "{forms:?}");
+            // A direction that all forms hold at 0 exists, but perhaps not along an axis.
+            let k = next(n as u64) as usize;
+            products.push((-1e-30, [one(k), one(k)]));
+            match is_convex_exactly(&products) {
+                Some(true) => steep += 1, // the forms hold `x_k` itself
+                own => {
+                    assert_eq!(own, Some(false));
+                    flat += 1;
+                }
+            }
+            products.push((-100.0, [one(k), one(k)]));
+            assert_eq!(is_convex_exactly(&products), Some(false));
+        }
+        assert!(flat > 100 && steep > 5, "{flat} {steep}");
+        // `x y`, and a square with `x` nowhere on the diagonal.
+        assert_eq!(is_convex_exactly(&[(1.0, [one(0), one(1)])]), Some(false));
+        let square = [(1.0, [one(1), one(1)]), (1e-9, [one(0), one(1)])];
+        assert_eq!(is_convex_exactly(&square), Some(false));
+        assert_eq!(is_convex_exactly(&[]), Some(true));
+    }
 
     /// Expressions over three variables, written as Rust arithmetic.
     #[derive(Clone)]

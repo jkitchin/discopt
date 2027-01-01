@@ -6,6 +6,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import warnings
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -337,3 +338,75 @@ def test_an_objective_past_its_resolution_is_not_certified(sense, crate, monkeyp
     assert r.objective is not None and not r.gap_certified and r.status != "optimal"
     if r.bound is not None:
         assert Fraction(r.bound) <= opt if sense == "min" else Fraction(r.bound) >= -opt
+
+
+@needs_crate
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("open_side", [-np.inf, -9.999e19])
+@pytest.mark.parametrize("term", [dm.exp, lambda z: z**2 + dm.sin(z)])
+def test_an_objective_without_end_is_unbounded(whole, open_side, term):
+    """``y`` falls for ever, whatever the convex terms are. The local solve of a continuous one
+    stopped somewhere, and ``feasible`` came back with -1e23; an integer one went to the routes
+    behind the crate, which ended as ``feasible`` or ``unknown`` at the time limit. That
+    ``z**2 + sin(z)`` is convex only the package proves, and it kept the model from the crate."""
+    m = Model("no_end")
+    x = m.integer("x", lb=-3, ub=3) if whole else m.continuous("x", lb=-3, ub=3)
+    z = m.continuous("z", lb=-2, ub=2)
+    y = m.continuous("y", lb=open_side, ub=5)
+    m.subject_to(z**2 + y <= 4)
+    m.minimize(x**2 + term(z) + 2 * y)
+    r = m.solve(time_limit=20)
+    assert r.status == "unbounded", (r.status, r.objective, r.algorithm_route)
+    assert r.algorithm_route.startswith("rust-unbounded")
+    # A row that holds `y` up ends it.
+    m.subject_to(y + x >= -6)
+    r = m.solve(time_limit=20)
+    z = np.linspace(-2, 2, 40001)
+    least = np.min(np.exp(z) if term is dm.exp else z**2 + np.sin(z))
+    grid = [(v**2 + 2 * (-6 - v)) for v in (range(-3, 4) if whole else [1.0])]
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(min(grid) + least, abs=1e-4)
+
+
+@needs_crate
+def test_a_node_callback_does_not_hide_that_there_is_no_end():
+    """One local solve has no nodes, with the callback or without. With it the crate was not
+    asked, and the local solve of the other route came back as ``feasible`` with -1e23."""
+    m = Model("told")
+    x, y = m.continuous("x", lb=-3, ub=3), m.continuous("y")
+    m.subject_to(x + y <= 5)
+    m.minimize(x**2 + 2 * y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # that it was not called
+        r = m.solve(time_limit=20, node_callback=lambda *args: None)
+        assert r.status == "unbounded", (r.status, r.objective, r.algorithm_route)
+        m.subject_to(y >= x - 1)
+        r = m.solve(time_limit=20, node_callback=lambda *args: None)
+    assert r.status == "optimal" and r.objective == pytest.approx(-3.0, abs=1e-6)
+
+
+@needs_crate
+def test_dependent_rows_do_not_leave_a_convex_model_open():
+    """An equation as two rows, or one more than there are variables, leaves the multipliers of
+    one local solve without a limit or its point off the rows. The routes behind it made one
+    local solve too, and the answer was ``feasible``."""
+    m = Model("two_rows")
+    x = m.continuous("x", shape=(2,), lb=-1, ub=4)
+    m.subject_to(x[0] - 3 * x[1] <= -3)
+    m.subject_to(x[0] - 3 * x[1] >= -3)
+    m.minimize(0.5 * (x[0] + x[1]) ** 2 + 0.5 * (x[1] + x[0]) ** 2)
+    r = m.solve(time_limit=20)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.0, abs=1e-6)
+    assert r.constraint_duals is not None
+
+    m = Model("three_equations")
+    x = m.continuous("x", shape=(2,), lb=0, ub=4)
+    for a, b, c in [(2, -3, 2), (-1, 2, -1), (-1, 3, -1)]:
+        m.subject_to(a * x[0] + b * x[1] == c)
+    m.maximize(3 * x[0] + x[1] - dm.sum((x - 1.5) ** 2))
+    r = m.solve(time_limit=20, gap_tolerance=1e-8)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.5, abs=1e-7)
+    assert r.bound == pytest.approx(0.5, abs=2e-6)
+    assert r.constraint_duals is not None
