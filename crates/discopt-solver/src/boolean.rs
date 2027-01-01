@@ -382,6 +382,9 @@ fn eliminated(
             set.extend(vars.iter().copied().filter(|&w| w != v));
         }
     }
+    if meets.is_empty() {
+        return Some(HashMap::new()); // a constant: there is nothing to choose
+    }
     // Where flipping every variable changes nothing, one of them may be 0.
     let whole = meets.clone();
     let mut terms = std::borrow::Cow::Borrowed(terms);
@@ -1074,6 +1077,51 @@ mod tests {
             taken += 1;
         }
         assert_eq!(taken, 80);
+    }
+
+    /// Fixed variables, and binary ones whose terms cancel, leave a number. It is solved, and
+    /// not searched for a good point until the time for that is over.
+    #[test]
+    fn a_polynomial_without_variables_is_its_value() {
+        type Of = fn(&[Var]) -> Expr;
+        let cases: [(VarType, (f64, f64), f64, Of); 5] = [
+            (VarType::Continuous, (3.0, 3.0), 9.0, |x| x[0].pow(2.0)),
+            (VarType::Integer, (-2.0, -2.0), -8.0, |x| {
+                x[0].pow(2.0) * x[1]
+            }),
+            (VarType::Binary, (0.0, 1.0), 7.0, |x| {
+                x[0].pow(2.0) - x[0] + 7.0
+            }),
+            (VarType::Binary, (0.0, 1.0), 0.0, |x| {
+                x[0] * x[1] - x[1] * x[0]
+            }),
+            (VarType::Binary, (1.0, 1.0), -0.5, |x| 0.5 - x[0] * x[1]),
+        ];
+        for (k, (kind, (l, u), value, of)) in cases.into_iter().enumerate() {
+            for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
+                for row in [false, true] {
+                    let mut m = Model::new();
+                    let x = [0, 1].map(|_| m.add_var(kind, l, u).unwrap());
+                    if row {
+                        let t = m.add_var(VarType::Continuous, f64::NEG_INFINITY, f64::INFINITY);
+                        let t = t.unwrap();
+                        m.add_constraint(0.0, t - of(&x), 0.0).unwrap();
+                        m.set_objective(sense, t).unwrap();
+                    } else {
+                        m.set_objective(sense, of(&x)).unwrap();
+                    }
+                    let (repr, _) = crate::kept::Kept::of(&m, None).split();
+                    let s = solved(&repr).expect("a polynomial");
+                    assert_eq!((s.status, s.nodes), (SolveStatus::Optimal, 0), "{k} {row}");
+                    assert_eq!(s.objective, Some(value), "{k} {row}");
+                    let gap = match sense {
+                        ObjectiveSense::Minimize => value - s.bound.unwrap(),
+                        ObjectiveSense::Maximize => s.bound.unwrap() - value,
+                    };
+                    assert!((0.0..1e-14).contains(&gap), "{k} {row}: {gap}");
+                }
+            }
+        }
     }
 
     /// Layers of a few variables, each meeting those of the next one only: every order gives

@@ -83,6 +83,9 @@ The release procedure that produces these entries is documented in
 
 ### Fixed
 
+- **A polynomial that is only a number no longer takes 5 s.** If all variables of a model without constraints were fixed, or its
+  0/1 variables cancelled as in `x^2 - x`, the Rust solver looked for a good point of a polynomial without variables until the
+  time for that was over: 5 s, or a twentieth of the time limit. It now gives the exact value at once.
 - **A search that goes on after its point is moved keeps its tree (#2610).** When the point of a nonconvex model is moved onto its
   rows and the proof no longer closes, the Rust solver searched the model a second time from the start. It goes on from the tree
   it has first, and begins anew only where that does not do.
