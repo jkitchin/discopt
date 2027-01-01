@@ -43,6 +43,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 import scipy.sparse as _sp
 
+from discopt import _one_thread
 from discopt._optional_highs import run_highs
 from discopt._relax.model_utils import block_hulls
 
@@ -1040,10 +1041,11 @@ def _obbt_presolve_enabled() -> bool:
 def _run_shares(work, threads: int) -> None:
     """``work(k)`` for each ``k < threads``, on a thread each; one after the other where
     the interpreter cannot start a thread. Pyodide cannot, and it has no ``highspy``
-    either, so the dive reaches this there since the Rust engine is its default (#2676)."""
+    either, so the dive reaches this there since the Rust engine is its default (#2676).
+    So does a solve with ``threads=1`` (#3029)."""
     from discopt.solver import _os_threads_available
 
-    if not _os_threads_available():
+    if _one_thread.active() or not _os_threads_available():
         for k in range(threads):
             work(k)
         return
@@ -1455,7 +1457,7 @@ class _Tree:
                 self.finish(e)
 
         helpers = []
-        if _os_threads_available():
+        if not _one_thread.active() and _os_threads_available():
             helpers = [
                 threading.Thread(target=helper, args=(w,), daemon=True)
                 for w in range(1, len(self.open))

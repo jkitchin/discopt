@@ -57,6 +57,14 @@ pub enum NlParseError {
         /// The numeric .nl opcode (e.g. 13 for `o13`).
         opcode: i32,
     },
+    /// An expression calls an AMPL external (imported) function. Its code is in a library
+    /// outside the file, so there is nothing here to bound or to differentiate (#3031).
+    ExternalFunction {
+        /// The name the file declares it by, if it does.
+        name: Option<String>,
+        /// Its number in the file (e.g. 0 for `f0`).
+        index: usize,
+    },
     /// The file uses the binary (`b`) .nl encoding, which is not supported.
     BinaryUnsupported,
     /// General parse error with a human-readable message.
@@ -78,6 +86,22 @@ impl fmt::Display for NlParseError {
                  model without '{name}', or file a feature request for real IR + relaxation \
                  support for it."
             ),
+            NlParseError::ExternalFunction { name, index } => {
+                write!(
+                    f,
+                    "AMPL external functions are not supported: the model calls "
+                )?;
+                match name {
+                    Some(name) => write!(f, "'{name}' (f{index})")?,
+                    None => write!(f, "f{index}")?,
+                }
+                write!(
+                    f,
+                    ", whose code is outside the .nl file, where the solver can neither bound nor \
+                     differentiate it. Write the function as an algebraic expression, or build the \
+                     model in Python with a `dm.external` block."
+                )
+            }
             NlParseError::BinaryUnsupported => write!(
                 f,
                 "binary .nl format not supported: file uses the binary ('b') encoding, \
@@ -167,6 +191,16 @@ impl<'a> LineReader<'a> {
             )));
         }
         Ok(count)
+    }
+
+    /// The name of the external function `index`, wherever in the file its segment
+    /// `F<index> <type> <arguments> <name>` is.
+    fn function_name(&self, index: usize) -> Option<String> {
+        self.lines.iter().find_map(|line| {
+            let mut parts = line.strip_prefix('F')?.split_whitespace();
+            let declared = parts.next()?.parse::<usize>().ok()?;
+            (declared == index).then(|| parts.nth(2))?.map(String::from)
+        })
     }
 
     /// `count` lines of an index below `end` and a number, the entries of `what`.
@@ -614,6 +648,13 @@ fn parse_expr(
                 )));
             }
             operator.build(Vec::new(), arena)
+        } else if let Some(rest) = line.strip_prefix('f') {
+            // `f<index> <arguments>`
+            let index = parse_usize(rest.split_whitespace().next().unwrap_or_default())?;
+            return Err(NlParseError::ExternalFunction {
+                name: reader.function_name(index),
+                index,
+            });
         } else {
             return Err(NlParseError::Parse(format!(
                 "unexpected expression line: '{line}'"
@@ -1164,7 +1205,7 @@ pub fn parse_nl_full(content: &str) -> Result<ParsedNl, NlParseError> {
                     reader.next_line()?;
                 }
             }
-            // A function that an expression may call: such an expression is refused.
+            // An external function. An expression that calls it is refused by its name.
             b'F' => {}
             _ => {
                 return Err(NlParseError::Parse(format!(
@@ -1512,8 +1553,14 @@ fn transcode_expr(cur: &mut BinCursor<'_>, out: &mut String) -> Result<(), NlPar
                     }
                 };
             }
-            // 'f' = defined-function call (o-style): fN k args — not currently emitted
-            // by the models we target; refuse loudly rather than mis-walk the stream.
+            b'f' => {
+                let index = cur.read_i32()?;
+                let index = usize::try_from(index).map_err(|_| {
+                    NlParseError::Parse(format!("negative index {index} of a function"))
+                })?;
+                return Err(NlParseError::ExternalFunction { name: None, index });
+            }
+            // Refuse loudly rather than mis-walk the stream.
             other => {
                 return Err(NlParseError::Parse(format!(
                     "unexpected binary expression marker 0x{other:02x} ('{}')",
@@ -1696,6 +1743,16 @@ fn transcode_binary_body(
                         out.push_str(&format!("{ix} {v}\n"));
                     }
                 }
+            }
+            // An external function. The segment ends with a name, and no writer of binary files
+            // was at hand to tell how it is stored, so the file is refused here and not walked
+            // on a guess, although it may declare a function that nothing calls.
+            b'F' => {
+                let index = cur.read_i32()?;
+                let index = usize::try_from(index).map_err(|_| {
+                    NlParseError::Parse(format!("negative index {index} of a function"))
+                })?;
+                return Err(NlParseError::ExternalFunction { name: None, index });
             }
             other => {
                 return Err(NlParseError::Parse(format!(
@@ -3229,6 +3286,74 @@ mod tests {
     // exists) is a loud refusal. These tests fail on the pre-fix code (parse_nl
     // returns Ok with a wrong expression) and pass after (parse_nl returns the
     // UnsupportedOpcode error naming the operator).
+
+    /// #3031: an expression that calls an external function is refused by its name, wherever
+    /// the call is, and not as a line that nobody expected.
+    #[test]
+    fn external_function_call_is_refused_by_name() {
+        let call = |nl: &str| match parse_nl(nl).unwrap_err() {
+            NlParseError::ExternalFunction { name, index } => (name, index),
+            other => panic!("expected ExternalFunction, got {other:?}"),
+        };
+        let nl = nl_with_unary_obj("f0 1\n");
+        let declared = nl.replacen("O0 0\n", "F1 0 1 other\nF0 1 -1 my_square\nO0 0\n", 1);
+        assert_ne!(nl, declared);
+        // As an operand, as Pyomo writes it, with arguments that are strings.
+        let inside = declared.replacen("f0 1\n", "o0\nv0\nf0 3\nh4:data\nn2\n", 1);
+        // Declared after the call.
+        let after = format!("{nl}F0 0 1 my_square\n");
+        for nl in [&declared, &inside, &after] {
+            assert_eq!(call(nl), (Some("my_square".into()), 0));
+            let message = parse_nl(nl).unwrap_err().to_string();
+            assert!(
+                message.contains("AMPL external functions are not supported")
+                    && message.contains("'my_square' (f0)"),
+                "{message}"
+            );
+        }
+        // Not declared: only its number is known.
+        assert_eq!(call(&nl), (None, 0));
+        assert!(parse_nl(&nl).unwrap_err().to_string().contains("calls f0,"));
+        // Not a call at all.
+        for line in ["f\n", "fx 1\n", "f-1 1\n"] {
+            let err = parse_nl(&nl_with_unary_obj(line)).unwrap_err();
+            assert!(matches!(err, NlParseError::Parse(_)), "{line:?}: {err:?}");
+        }
+    }
+
+    /// A function that is declared and that nothing calls leaves the model as it is.
+    #[test]
+    fn external_function_without_a_call_is_no_obstacle() {
+        let nl = nl_with_unary_obj("o16\n");
+        let declared = nl.replacen("O0 0\n", "F0 1 -1 my_square\nO0 0\n", 1);
+        assert_ne!(nl, declared);
+        let (plain, with) = (parse_nl(&nl).unwrap(), parse_nl(&declared).unwrap());
+        for x in [-2.0, 0.5] {
+            assert_eq!(
+                plain.arena.evaluate(plain.objective, &[x]),
+                with.arena.evaluate(with.objective, &[x])
+            );
+        }
+    }
+
+    /// The same diagnostic for the binary encoding, for a call and for a declaration.
+    #[test]
+    fn external_function_in_a_binary_file_is_refused_as_such() {
+        let header = linear_nl().replacen('g', "b", 1);
+        let header: String = header.lines().take(10).map(|l| format!("{l}\n")).collect();
+        let int = |v: i32| v.to_le_bytes();
+        let call = [&b"C"[..], &int(0), b"f", &int(3), &int(1), b"v", &int(0)].concat();
+        let declares = [&b"F"[..], &int(3), &int(0), &int(1), &int(2), b"sq"].concat();
+        for body in [call, declares] {
+            let file = [header.as_bytes(), &body].concat();
+            match parse_nl_bytes(&file).err().expect("a refusal") {
+                NlParseError::ExternalFunction { name, index } => {
+                    assert_eq!((name, index), (None, 3));
+                }
+                other => panic!("expected ExternalFunction, got {other:?}"),
+            }
+        }
+    }
 
     /// Build a single-objective .nl whose objective is `<unary-op>(v0)`.
     fn nl_with_unary_obj(opcode_line: &str) -> String {

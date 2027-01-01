@@ -33871,8 +33871,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 312 has what does.)
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 312 it takes 1.)
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 314 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 314 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -34101,7 +34101,66 @@ No value differs and no bound lies above a point of the other arm. Of the 140 th
 
 Open models with a proof: 18, of which 15 come from the solver itself now, and 11 have no proof elsewhere that is known here.
 
-## 312. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+## 312. Power flow in polar coordinates and with switched lines: semidefinite relaxations in a tree (2026-12-31)
+
+*Found*: of the open models of section 308, `powerflow*p` and `transswitch*` have bounds that never move, 0 or 2 for optima of 574 to 129657 with most solvers that minlplib.org lists. Shor's relaxation closes `powerflow*r` at the root (sections 239 and 240), but it does not apply here: the `p` models have products `v w cos(s - t)`, and in the others a 0/1 variable multiplies the flow of a line, which makes degree 3.
+
+*Hypothesis*: both are Shor relaxations in disguise. With `x = v cos t` and `y = v sin t` the first are quadratic (Lavaei and Low 2012). For the second, `u = z x` and `w = (1 - z) x` have `x_i x_j = u_i u_j + w_i w_j` for all pairs at the ends of a line, and a row `l <= p(x) <= h` over them holds as `l z <= p(u) <= h z` and with `1 - z` for `w`. That is the hull of the two sides (Ceria and Soares 1999).
+
+*Entry experiment*, outside the solver with CLARABEL: root bounds of 5296.673 for 5296.686, 8076.04 for 8082.58, 573.43 for 573.92 and 41860.65 for 41866.12. A tree that branches on the switch nearest to 1/2 closes the first, second and fourth, but not `transswitch0030r` (1,715 nodes, bound stuck at 573.58). Strong branching until each switch was tried twice each way closes it in 54 nodes and 445 relaxations. The threshold had been two of the four.
+
+**Now** `polar.rs` writes a model in the coordinates, with a row for each range of an angle or of a difference of two, and `switched.rs` makes the relaxation and the tree. Every bound is proved from the multipliers as in section 240, for the rows and the box of its node.
+
+*Panel*: 33 of the 1,609 models of MINLPLib have this form. 30 s, one thread, three at a time, the same program with `semidefinite=0` and `1`:
+
+| model | without | with |
+|---|---|---|
+| `powerflow0009p`, `0014p`, `0030p`, `0039p` | open, bounds 1189, 0, 0, 2 | optimal, 0.06, 0.16, 0.49, 0.42 s |
+| `powerflow0118p` | open, bound 0 | optimal, 8.4 s |
+| `powerflow0057p` | open | infeasible, 2.2 s |
+| `transswitch0009r`, `0009p` | open | optimal, 0.1 s |
+| `transswitch0014r`, `0014p` | open, bound 0 | optimal, 9.3, 14.9 s |
+| `transswitch0039r`, `0039p` | open, bound 2 | optimal, 19.8, 18.2 s |
+| `transswitch0030r`, `0030p` | open, bound 0 | open, 0.05 %; with four threads optimal after 22 and 43 s |
+| `transswitch0118r`, `0118p`, `0057r`, `0057p`, `0300r`, `0300p` | open, bound 0 | open, 0.1 % for the first two, no point for the others |
+| `gastrans` | 0.62 s | 1.72 s |
+| `eniplac`, `unitcommit2`, `sfacloc2_2_*`, `sfacloc2_3_95` | 0.45, 14.5, 26.4 / 3.6 / 0.9, 7.4 s | 0.50, 14.8, 26.3 / 3.6 / 1.0, 7.5 s |
+
+Eleven more proved, one proved to have no point, none lost, and no bound beyond a known value. The five `sfacloc2` that stay open end with other points from run to run, with and without. 80 random networks of 3 to 7 nodes, half of them polar, 59 with switches, 10 s: 58 settled with it and 51 without, none lost, 160 comparisons of bounds, values and empty models without a contradiction, 286 for 359 s.
+
+*What decided about the size of the tree*, relaxations until `transswitch0014r` and `transswitch0039r` are closed:
+
+| step | `0014r` | `0039r` |
+|---|---|---|
+| as in the entry experiment | 181 | open after 316 |
+| a variable that the box fixes is put in by its value | 131 | open after 274 |
+| points by switching one line of the best one the other way | 131 | open after 202 |
+| the gain of a side counts up to the value where it is closed | 131 | open after 334 |
+| a side that closes in a trial fixes its switch in both children, and both have the best bound of all trials | 69 | 49 |
+
+The first of these is a trap that came twice. The relaxation has no rows for the bounds of a variable unless it is unbounded without (section 240), so nothing held the square of the fixed imaginary part at the reference node, nor that of its magnitude once presolve had put the angle in. The first left 7.9 open at the root of `transswitch0014r` in place of 6.6, and with the second `powerflow0014p`, which now closes there, was still open after 921 nodes. Now each variable that is multiplied, and that no sum of squares holds, has the row `l^2 <= x^2 <= h^2`.
+
+*Harmful at first.* The form also occurs in models that are no networks, and there the relaxation is worth little: `eniplac` went from 0.5 to 15.4 s and `sfacloc2_2_95` from 0.8 to 15.8 s, as half of the time was spent in the tree. After the first relaxation the networks have at most 0.6 % open, those 38 to 100 %. So where more than 5 % is open, or, without a point, where the bound is not better than what the box alone gives, the search starts as if this had not been. `unitcommit2` still lost 15 s and its proof: no point after the root, and a bound that is better than the box's with 36 % open. Its parts `z (a + b p + c p^2)` are convex, and the search has their hull by the perspective already. A model whose quadratic parts are all convex the way their rows need them is left to it.
+
+*Iterations.* `powerflow0118p` took 13.3 s for one relaxation, 60 iterations, and the bound of the last 20 is the same. In 219 relaxations of 282 other models (`relaxation=shor`) none took more than 32. The limit is 40 now, and the model takes 6.5 s.
+
+*Two mistakes on the way.* A tree that ran out of time did not look whether what was left open was within the gap: `transswitch0039p` said `time_limit` at a gap of 9.9e-5. The same held for two searches one after the other, where the bound of the one meets the point of the other (`then_search`). And sums of floating-point numbers ran over a hash map, so that the last digit of a point differed from run to run, also with `relaxation=shor` before this change; the polynomials are in order now.
+
+*Not solved*: `transswitch0118r` has 0.14 % open after 50 relaxations of 4 s each on two threads, `transswitch0057r` and `0057p` have no known point, and the networks with 300 nodes take 30 s and more for one relaxation.
+
+*Checked by a second program*, in Python with CLARABEL, from the `.gms` text of minlplib.org. For the networks without switches it takes multipliers, writes down the Lagrange function and bounds it by the smallest eigenvalue of its matrix, so that it needs no trust in the conic solver: gaps of 9.4e-6 (`0030p`), 3.1e-5 (`0039r`, `0039p`) and 8.3e-5, 8.5e-5 (`0118r`, `0118p`), and `powerflow0300r` has no point (0.021 is the least slack that its limits need). With switches its own tree closes `0014r`, `0030r` and `0039r`, and also `0014p` and `0039p`. For `0030p` too many of its conic solves failed; there, as for the others, every row of the `r` file is a row of the `p` file with `x = v cos t` and `y = -v sin t` (392 of 392), so the bound of the one holds for the other.
+
+No solver that minlplib.org lists has a bound within 1e-4 of the best value for eleven of these: `powerflow0030p`, `0039r`, `0039p`, `0118r`, `0118p` and `transswitch0014`, `0030`, `0039` in both forms. All such models are listed in `docs/dev/new-proofs.md`. Shor's relaxation is known to be exact for IEEE networks (Lavaei and Low 2012), and Kocuk, Dey and Sun (2017) report gaps of 0.01 to 0.03 % for switching with 14, 30 and 39 nodes on similar data.
+
+## 313. The reactor networks `ex8_3`: no proof in reach (2026-12-31)
+
+*Question*: `ex8_3_2` to `ex8_3_9` have bounds that never move (0.58 for 0.41233 in `ex8_3_2`, which is all of the feed turned into product). Is there a structure that gives a better one?
+
+*Measured*, for `ex8_3_2`: five stirred tanks with any flows between them, `A -> B -> C` and `2A -> D`, as much of `B` as possible. The best known point is a chain of five tanks. Optimised by itself such a chain gives 0.412330, the listed value; one tank gives 0.331327, ten give 0.424547, fifty 0.434554, and plug flow 0.437078.
+
+*Verdict*: the balances add up to a bound for any number of tanks (mixing and reaction, the attainable region), so it cannot be below 0.4371 and leaves 6 % open. What closes the rest has to know that there are five, with recycles between all of them, and that is a theorem about this one kind of model. Not built.
+
+## 314. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
 
 What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
 
@@ -34139,11 +34198,11 @@ What section 304 left of the issue is the `p` form, where the quality of a pool 
 - *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
 - *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
 
-*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 313 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 315 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
 
-## 313. The first splits of a product: probe both children (2027-01-01, #3013)
+## 315. The first splits of a product: probe both children (2027-01-01, #3013)
 
-What section 312 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+What section 314 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
 
 *Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
 

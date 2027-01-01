@@ -349,6 +349,18 @@ the equilibrium; this is the tangent plane criterion {cite:p}`Michelsen1982`, wh
 used for global optimization of the same models {cite:p}`McDonaldFloudas1997`. If not, the search
 goes on from that bound and point. The option `faces` of the Rust solver switches both off.
 
+Power flow in a network is quadratic in the real and imaginary parts of the voltages, and its
+Shor relaxation is exact for many networks {cite:p}`Lavaei2012`. Two forms of it hide that. In polar
+coordinates the products are `v * w * cos(s - t)`; they are written back as `x = v cos(t)` and
+`y = v sin(t)`. And where a 0/1 variable switches a line on, its flow is that variable times a
+quadratic function. Then the voltages at the ends of the line get two copies, one for each side
+of the switch, and the relaxation has the convex hull of both sides {cite:p}`Ceria1999,Kocuk2017`.
+A tree over the switches does the rest, with a few of them tried at each node
+{cite:p}`Achterberg2005`. The bound of every node is proved from the multipliers, and the log says
+`bound by 69 semidefinite relaxations`. It applies to any quadratic model with such parts,
+unless all of them are convex. Where more than 5 % of the value is open after the first relaxation,
+the search takes over at once. The option `semidefinite` of the Rust solver switches it off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`
@@ -362,9 +374,12 @@ These arguments keep a model with the Rust solver: `time_limit`, `gap_tolerance`
 result or its checks, such as `validate`.
 
 `threads` is the number of threads of the search of a linear model, and of the linear
-problems that a convex one with integers is solved by. Without it, or with `threads=1`, the
-default, the solver takes one per CPU and at most four; `DISCOPT_MILP_THREADS=1` asks for one.
-The search of a nonconvex model has one thread.
+problems that a convex one with integers is solved by. Without it the solver takes one per CPU
+and at most four, or what `DISCOPT_MILP_THREADS` says. The search of a nonconvex model has one
+thread, and the tree over switches above as many as a linear model. With `threads=1` the whole
+solve computes on one thread: the factorizations of the local solver do too, which otherwise use
+every CPU for a large model. Use it to run many solves side by side. The BLAS of NumPy has its own
+setting, `OPENBLAS_NUM_THREADS`.
 
 `node_callback` watches the search and does not steer it. It is called after each node, with
 the bound, the value and the node's point for the model as you wrote it. A solve with one can still

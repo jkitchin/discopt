@@ -44,9 +44,31 @@ The release procedure that produces these entries is documented in
   random mixtures 135 are proved in 10 s on one thread, 101 before, and none is lost.
   MINLPLib's `ex6_2_5`, `ex6_2_7` and `ex6_2_13`, which no solver listed there has closed, are proved in under 1 s each. The option
   `faces = 0` of the Rust solver switches it off.
+- **Power flow in polar coordinates and with switched lines.** The Rust solver rewrites products `v w cos(s - t)` as polynomials
+  and gives a quadratic function that a 0/1 variable switches on one copy of its variables for each side of the switch. The
+  semidefinite relaxation of that is exact or nearly so for networks, each bound is proved, and a tree over the switches closes
+  the rest. Eleven more of MINLPLib's 33 such models are proved in 30 s on one thread, and one is proved to have no point. With
+  `transswitch0030r` and `0030p`, which need more threads or time, eleven of them are models that no solver listed there has
+  closed. The option `semidefinite = 0` of the Rust solver switches it off.
 
 ### Fixed
 
+- **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
+  variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
+  of the start, as before.
+- **`threads=1` keeps a solve on one thread (#3029).** The linear solver under POUNCE started a thread per CPU for each local
+  solve, even of two variables, and `threads=1`, which was also the default, was read as no choice. On Linux each thread
+  reserves memory: a model of two variables took 2.7 GB of address space on 36 cores. With `threads=1` nothing is now spread
+  over threads in `Model.solve()`, in the `discopt-solver` command and in GAMS; HiGHS and Gurobi, where you ask for them, and
+  the BLAS of NumPy keep their own settings. The default is now `threads=None`, which leaves the number to the solver as
+  before, and a local solve too small to use a second thread starts none for any value. The answers are the same. **If you pass
+  `threads=1` for a linear model, its search now has one thread and not up to four;** leave it out to have them back.
+- **The bound of a large optimum is the optimum (#3030).** The dual bound of an LP had an allowance for rounding of 1e-12 of
+  the size of its terms, 2e-4 for the model of the issue, and at `gap_tolerance=0.0` the certificate was withdrawn.
+  The bound of a final LP is now computed with the rounding errors themselves, and is as valid. An objective that floating-point
+  numbers cannot tell to within the gap that was asked for, such as this one with `abs_gap_tolerance=0.0` too, is still `feasible`.
+- **An AMPL external function in a `.nl` file is refused by name (#3031).** `from_nl` and the Pyomo plugin said
+  `unexpected expression line: 'f0 2'`. The message now says that external functions are not supported and which one is called.
 - **A MILP is no longer certified at a wrong optimum after coefficient strengthening.** Presolve could leave a coefficient of
   1.4e-16 where the exact one is 0, and a later rule read it as a real one and fixed an integer variable at the wrong bound. The
   point was feasible, so no check objected: -9.04 for an optimum of -9.875 on seven variables. Such a rest is now removed.

@@ -63,6 +63,8 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Phase equilibrium, and other models made of functions without a scale of their own, by the
   tangent plane criterion: the balances are priced at the multipliers of the best point, and
   each phase is searched on the faces of its box only.
+- Power flow in networks, also in polar coordinates and with lines that can be switched, by
+  semidefinite relaxations with proved bounds, in a tree over the switches.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

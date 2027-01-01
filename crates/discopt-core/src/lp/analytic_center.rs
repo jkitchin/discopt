@@ -102,6 +102,9 @@ pub fn analytic_center(
     let bnorm = b.iter().fold(0.0f64, |acc, v| acc.max(v.abs()));
     let tol = 1e-7 * (1.0 + bnorm);
     let mut solver = feral::Solver::new();
+    if crate::parallel::factors_alone(m) {
+        solver = solver.with_parallel(false);
+    }
     let (mut rp, mut rd, mut d) = (vec![0.0; m], vec![0.0; n], vec![0.0; n]);
     let residuals = |x: &[f64], y: &[f64], rp: &mut [f64], rd: &mut [f64], d: &mut [f64]| {
         rp.iter_mut().zip(b).for_each(|(r, &bi)| *r = -bi);
