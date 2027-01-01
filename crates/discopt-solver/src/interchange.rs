@@ -843,6 +843,7 @@ pub(crate) mod tests {
                         .map(|(j, v)| (*v, f64::from(u8::from(j % K == 2))))
                         .collect();
                     m.set_start(&x).unwrap();
+                    m.forget();
                 }
                 let s = m.solve().unwrap();
                 assert_eq!(s.status, SolveStatus::Optimal);

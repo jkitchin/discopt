@@ -240,6 +240,22 @@ impl Problem {
         made.native.refusal().ok()?.map(|why| why.to_string())
     }
 
+    /// Whether the variables of `old`, an earlier state of this model, still have the initial
+    /// values they had.
+    pub(crate) fn begins_as(&self, old: &Problem) -> bool {
+        let same = |(a, b): (&Column, &Column)| a.start == b.start;
+
+        self.columns.iter().zip(&old.columns).all(same)
+    }
+
+    /// By variable, its value at the point `last` or else its initial value.
+    fn starts(&self, last: Option<&[f64]>) -> Vec<Option<f64>> {
+        let last = |k: usize| last.and_then(|x| x.get(k).copied());
+        let of = |(k, c): (usize, &Column)| last(k).or(c.start);
+
+        self.columns.iter().enumerate().map(of).collect()
+    }
+
     /// Whether the model leaves a choice that is not one of real numbers.
     pub(crate) fn has_choices(&self) -> bool {
         let discrete = |c: &Column| c.kind != VarType::Continuous || matches!(c.gap, Gap::Semi(..));
@@ -336,6 +352,7 @@ impl Resident {
             deleted: 0,
         };
         out.update(None, problem).map_err(backend)?;
+        out.begin_at(problem, None).map_err(backend)?;
         for (&v, c) in out.vars.iter().zip(&problem.columns) {
             out.native.set_var_name(v, &c.name).map_err(backend)?;
         }
@@ -461,9 +478,18 @@ impl Resident {
             let body = self.expression(&new.objective);
             self.native.set_objective(sense, body)?;
         }
-        let starts = self.vars.iter().zip(&new.columns);
-        let starts: Vec<(Var, f64)> = starts
-            .filter_map(|(&v, c)| c.start.map(|x| (v, x)))
+        Ok(())
+    }
+
+    /// Let the next solve begin at the point `last`, and at the initial values of `problem` for
+    /// the variables that it does not have.
+    pub(crate) fn begin_at(
+        &mut self,
+        problem: &Problem,
+        last: Option<&[f64]>,
+    ) -> Result<(), ModelError> {
+        let starts: Vec<(Var, f64)> = (self.vars.iter().zip(problem.starts(last)))
+            .filter_map(|(&v, x)| Some((v, x?)))
             .collect();
         self.native.set_start(&starts)
     }
@@ -521,5 +547,37 @@ impl Resident {
         };
         self.native
             .add_indicator(switch, i.when, lower, body, upper)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Problem;
+    use oximo_core::prelude::*;
+
+    #[test]
+    fn a_solve_begins_at_the_last_solution_or_at_new_initial_values() {
+        let m = Model::untyped("starts");
+        objective!(m, Feasibility);
+        variable!(m, x);
+        variable!(m, y);
+        m.set_initial(x, 1.0).unwrap();
+        let first = Problem::of(&m).unwrap();
+        assert_eq!(first.starts(None), [Some(1.0), None]);
+        assert_eq!(first.starts(Some(&[5.0, 6.0])), [Some(5.0), Some(6.0)]);
+
+        m.set_bounds(x, 0.0, 9.0).unwrap();
+        variable!(m, z);
+        m.set_initial(z, 3.0).unwrap();
+        let wider = Problem::of(&m).unwrap();
+        assert!(wider.begins_as(&first));
+
+        let want = [Some(5.0), Some(6.0), Some(3.0)];
+        assert_eq!(wider.starts(Some(&[5.0, 6.0])), want);
+
+        m.set_initial(y, 2.0).unwrap();
+        let other = Problem::of(&m).unwrap();
+        assert!(!other.begins_as(&wider));
+        assert_eq!(other.starts(None), [Some(1.0), Some(2.0), Some(3.0)]);
     }
 }

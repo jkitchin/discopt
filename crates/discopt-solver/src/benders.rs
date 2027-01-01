@@ -121,6 +121,7 @@ impl<'a> Run<'a> {
             infeasible_how: None,
             refuted: None,
             bound_contradicted: false,
+            warning: None,
         }
     }
 }

@@ -562,6 +562,7 @@ pub(crate) fn by_faces(
         infeasible_how: None,
         refuted: None,
         bound_contradicted: value.is_some_and(|v| bound > v + 1e-6 * v.abs().max(1.0)),
+        warning: None,
     })
 }
 

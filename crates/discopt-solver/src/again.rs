@@ -32,15 +32,34 @@ pub(crate) fn solve_again(
         ObjectiveSense::Maximize => -1.0,
     };
     let (mut empty, mut bound, mut point) = (false, None, None);
+    let mut holds = false;
     if let Some((column, old)) = old.and_then(|o| Some((o.shape.within(&shape)?, o))) {
-        (empty, bound) = (old.empty, old.bound);
+        (holds, empty, bound) = (true, old.empty, old.bound);
         point = (old.point(&shape, &column, model))
             .and_then(|x| PointCheck::new(model).ok()?.check(&x).ok());
     }
+
+    let known = |s: &Vec<f64>| {
+        let same = |p: &CheckedPoint| s.iter().zip(&p.x).all(|(s, v)| s.is_nan() || s == v);
+        point.as_ref().is_some_and(same)
+    };
+
+    opts.start = opts.start.take().filter(|s| !known(s));
+    let whole = (opts.start.as_ref()).filter(|s| holds && s.iter().all(|v| v.is_finite()));
+    let given = whole.and_then(|s| PointCheck::new(model).ok()?.check(s).ok());
+    empty &= given.is_none();
+    if given.is_some() || opts.start.is_none() {
+        point = match (given, point) {
+            (Some(g), Some(p)) if sign * p.objective < sign * g.objective => Some(p),
+            (g, p) => g.or(p),
+        };
+
+        opts.start = point.as_ref().map(|p| p.x.clone());
+    }
+
     let done = point.as_ref().zip(bound);
     let done = done.is_some_and(|(p, b)| gap_closed(p.objective, b, &opts));
-    // A start may be better than the bound allows, and is then for the search to judge.
-    let found = if opts.start.is_none() && (empty || done) {
+    let found = if empty || done {
         if let Some(log) = &opts.log {
             log.line("the answer of the last solve still holds");
         }
@@ -50,12 +69,12 @@ pub(crate) fn solve_again(
             SolveStatus::Optimal
         })
     } else {
-        if opts.start.is_none() {
-            opts.start = point.as_ref().map(|p| p.x.clone());
-        }
         by(model, &opts)?
     };
     let found = joined(found, bound, point.filter(|_| !empty), sign, &opts);
+    if found.warning.is_some() {
+        return Ok(found); // not one to build on
+    }
     memory.keep_answer(KeptAnswer {
         shape,
         empty: found.status == SolveStatus::Infeasible,
@@ -82,6 +101,7 @@ fn nothing(status: SolveStatus) -> Solution {
         infeasible_how: None,
         refuted: None,
         bound_contradicted: false,
+        warning: None,
         solutions: 0,
     }
 }
@@ -125,6 +145,75 @@ mod tests {
     use std::sync::Mutex;
 
     const INF: f64 = f64::INFINITY;
+
+    fn searched(answer: (bool, Option<f64>, Option<f64>), start: Option<f64>) -> Option<Vec<f64>> {
+        use super::{KeptAnswer, SearchMemory, Shape};
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 10.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, 1.0 * x).unwrap();
+        let model = crate::kept::Kept::of(&m, None).split().0;
+        let memory = SearchMemory::default();
+        memory.keep_answer(KeptAnswer {
+            shape: Shape::of(&model).unwrap(),
+            empty: answer.0,
+            bound: answer.1,
+            x: answer.2.map(|x| vec![x]),
+        });
+        let opts = crate::SolveOptions {
+            start: start.map(|x| vec![x]),
+            ..Default::default()
+        };
+        let mut seen = None;
+        super::solve_again(&model, &opts, &memory, |_, opts| {
+            seen = Some(opts.start.clone().unwrap_or_default());
+            Ok(super::nothing(SolveStatus::Unresolved))
+        })
+        .unwrap();
+        seen
+    }
+
+    #[test]
+    fn a_start_does_not_undo_an_answer_but_may_contradict_it() {
+        let proved = (false, Some(5.0), Some(5.0));
+        for start in [None, Some(5.0), Some(7.0), Some(-3.0), Some(f64::NAN)] {
+            assert_eq!(searched(proved, start), None, "{start:?}");
+        }
+        assert_eq!(searched(proved, Some(1.0)), Some(vec![1.0]));
+        let empty = (true, None, None);
+        for start in [None, Some(-3.0), Some(f64::NAN)] {
+            assert_eq!(searched(empty, start), None, "{start:?}");
+        }
+        assert_eq!(searched(empty, Some(1.0)), Some(vec![1.0]));
+    }
+
+    #[test]
+    fn an_open_search_begins_at_the_better_point() {
+        let open = (false, Some(0.0), Some(5.0));
+        assert_eq!(searched(open, None), Some(vec![5.0]));
+        assert_eq!(searched(open, Some(7.0)), Some(vec![5.0]));
+        assert_eq!(searched(open, Some(2.0)), Some(vec![2.0]));
+        assert_eq!(searched(open, Some(-3.0)), Some(vec![-3.0]));
+        assert_eq!(searched(open, Some(f64::NAN)), Some(vec![5.0]));
+    }
+
+    #[test]
+    fn a_model_that_keeps_its_start_goes_on_all_the_same() {
+        let (mut m, x, _) = hard(4);
+        m.set_start(&[(x[0], 1.0)]).unwrap();
+        let lines = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let log = crate::Log::new(move |line: &str| sink.lock().unwrap().push(line.into()));
+        m.set_log(Some(log));
+        let held = || {
+            let lines = lines.lock().unwrap();
+            lines.iter().filter(|l| l.contains("still holds")).count()
+        };
+        let first = m.solve().unwrap();
+        assert_eq!(held(), 0);
+
+        close(&first, &m.solve().unwrap());
+        assert_eq!(held(), 1);
+    }
 
     /// A point that passes stays, whatever the new search says.
     #[test]

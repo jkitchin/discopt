@@ -1005,6 +1005,8 @@ pub struct Solution {
     /// a region that holds the point, so one of its bounds was wrong. It proves nothing then:
     /// `status` is no better than a point's, and `bound` and `root_bound` are `None`.
     pub bound_contradicted: bool,
+    /// What a reader of `status` should know beside it, in a sentence.
+    pub warning: Option<&'static str>,
 }
 
 impl Solution {
@@ -3101,6 +3103,7 @@ pub fn first_point(
         infeasible_how: None,
         refuted: None,
         bound_contradicted: false,
+        warning: None,
         solutions: points.count,
     })
 }
@@ -3187,6 +3190,7 @@ fn search_spatial(
             infeasible_how: None,
             refuted: None,
             bound_contradicted: false,
+            warning: None,
         });
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
@@ -3535,6 +3539,7 @@ fn search_spatial(
         infeasible_how: None,
         refuted: None,
         bound_contradicted: contradicted,
+        warning: None,
         solutions,
     })
 }

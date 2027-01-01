@@ -579,6 +579,7 @@ fn best_knapsack(nonlinear: bool) -> (f64, Vec<f64>) {
 fn start_points() {
     for nonlinear in [false, true] {
         let (mut m, x) = knapsack(nonlinear);
+        m.set_option("keep_search", 0).unwrap();
         let (objective, best) = best_knapsack(nonlinear);
         let pairs = |v: &[f64]| x.iter().copied().zip(v.iter().copied()).collect::<Vec<_>>();
         let all_starts = [
@@ -641,6 +642,7 @@ fn starts_go_through_indicators_and_sos() {
     m.set_option("max_nodes", INF).unwrap();
     optimal(&m, 10.0); // x0 and x1 at 5
     start[4].1 = 0.0; // breaks the indicator
+    m.forget();
     m.set_start(&start).unwrap();
     optimal(&m, 10.0);
 }

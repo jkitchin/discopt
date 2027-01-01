@@ -2172,6 +2172,7 @@ impl Model {
             values,
             full,
             steered: Vec::new(),
+            warning: (found.warning).filter(|_| found.status == SolveStatus::Optimal),
         }
     }
 
@@ -2626,6 +2627,9 @@ pub struct Outcome {
     /// Commands with which someone changed the search in the [`debug`](crate::debug)ger. A
     /// solve that has some does not show what a plain one does.
     pub steered: Vec<String>,
+    /// What to know beside the status, in a sentence: that it holds only up to rounding, where
+    /// the exact check of a linear model was too much work.
+    pub warning: Option<&'static str>,
     pub(crate) model: u64,
     /// By variable slot; `None` where the variable was deleted before the solve.
     pub(crate) values: Option<Vec<Option<f64>>>,

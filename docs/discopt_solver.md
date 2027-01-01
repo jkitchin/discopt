@@ -86,6 +86,10 @@ Such a model is `unbounded`, where solvers that take a cost of `1e-17` for 0 say
 and the Rust library give the solution those find with it, and `Model.solve()` in Python gives none.
 Bounds on the variables give the model an optimum.
 
+That is decided in exact arithmetic. Where thousands of rows tie, or some hundred that hang together, it
+can be too much work, and an `optimal` of such a model holds up to rounding only. A line `warning:` says
+so, in the `.sol` file too, `Outcome::warning` in the Rust library, and a `UserWarning` in Python.
+
 ## Model files
 
 | Ending | Format | What it cannot say here |
