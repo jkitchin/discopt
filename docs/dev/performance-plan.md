@@ -33871,8 +33871,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 315 has what does.)
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 315 it takes 1.)
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 317 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 317 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -34198,7 +34198,48 @@ A panel before the search from the root was added had 503 and 507 optimal. Three
 
 *Open*: SCIP's tree is still 20 times smaller at the tight gap.
 
-## 315. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+## 315. Equations that matter on one side: models of growth and control by their prices (2027-01-01)
+
+*Question*: `etamac`, `arki0009`, `arki0010` and `dtoc5` are continuous models that a local solver finishes in a second and that no listed solver closes (0.7 %, 51 %, 42 % and all of the value open). Is their difficulty real?
+
+*Structure*: every nonlinear equation is `y = F(x)` with a concave `F`, or `z = y + a y^2 - ..` with a convex right side, and the objective wants more of `y` or less of `z`. The side that matters is convex. The other one is what makes an equation nonconvex, and it has multiplier 0 at the optimum of the model without it. So the model is convex where it counts, and a tree that splits variables looks for a gap that is not there.
+
+*Entry experiment*: the files with every nonlinear equation turned into its convex side, solved as convex models: the same optima as the best known points. `F` is a production function: `(a (k^-s l^-t)^.. + b (e^-u n^-v))^(-1/r)`.
+
+*Built* (`convex_solve.rs` `ConvexPart`, `NearPart`; `discopt-solver/src/one_sided.rs`; option `one_sided`):
+
+1. *The part*: the objective and the convex sides of all rows, if every equation has one. A local solve of it gives a point and multipliers. If the point satisfies the model, the multipliers and the tangents there are a bound that closes the gap. They hold for any multipliers, so nothing is taken from the local solver on trust. Otherwise the search starts from the point and the bound.
+2. *Production functions*: `(c + sum a_k m_k)^q` with `m_k` products of powers of concave terms whose exponents add up to `r_k` with `r_k q <= 1` is concave for `q < 0` and `q >= 1`. The orders may differ, unlike in a mean. Printed with 15 digits, the exponents of `arki0010` add up to `1 + 4e-16`, and the function is then not concave: it is `g^(1 + d)` with a concave `g`. Its tangents are widened by a factor and a constant of `d` times about 1000, which holds for every finite value, needs no upper bound of the variables and costs 1e-12 of the value.
+3. *Variables without bounds*: a slope of 1e-30 on one of these makes the bound infinite. First the rows and the value of the point give what bounds they can. Columns that are still free on both sides have exact slopes of 0 once the multiplier of one row each is moved by a rounding error, taken as an interval (`ConvexModel::balance`). For columns with one open side, the part is solved again with a small reward for going there, which costs a chosen 5 % (then 50 %) of the allowed gap.
+4. `(x y)^0.5` is now as concave as `x^0.5 y^0.5` and `sqrt(x y)`.
+5. Taking rows out of a model one at a time was quadratic in their number: 19 s of the 27 s on `dtoc5` (50,000 rows), now 0.9 s in all for the proof of curvature.
+
+*Measured*, four threads, no search in any: `etamac` 0.02 s, `arki0010` 4.0 s, `arki0009` 13 to 15 s, `dtoc5` 17 to 20 s. A second program agrees from the `.gms` text: for the first three a linear program in which each production function is bounded by its unit cost function, for the last the Lagrange function in exact rationals (`new-proofs.md`).
+
+*Panel*, 30 s, one thread, the version before, the option off and on: 40 of the 1,609 library models reach the step or one of the new rules within 2 s. 26 are solved, 23 before and 23 with the option off: `arki0010`, `etamac` and `gancns` are the gains, in each of three runs of the new version, none is lost, and no bound is beyond a known value. `arki0009` is not counted: on one thread it is proved in 3 of 6 runs at 30 s, always with the same bound after 14.6 to 15.0 s, and in 6 of 6 at 60 s (16.1 to 16.9 s). The step ends at half of the time limit and its first local solve at a quarter, and this model needs about as much. A first run that had it at 14.7 s was read as a gain. With four threads it is proved in 4 of 4 runs. The 23 that all three solve take 8.5 and 8.6 s in all in two runs for 10.1 s in one (`gilbert` 1.5 -> 0.13 s), 8 of them without a node instead of one. On 187 convex models bounds and nodes are the same to the last digit, but for `smallinvDAXr2b200-220` in one of two runs: its node count depends on the load of the machine, in the version before as well (24 runs of each, six at a time: 1,367 to 2,057 nodes; alone 1,925 in 6 of 6 runs of both). That was not so at first: a factor of 1 multiplied as an interval widened every slope by a rounding error, which moved the last digits of 151 of them, and with these some node counts. Of 57 larger continuous models (1,000 variables and more, 45 s) the step is reached in three more: `dtoc5` is proved, and `torsion75` and `torsion100` still are.
+
+*Verdict*: on by default.
+
+## 316. A budget over many things: every row priced, every variable by itself (2027-01-01)
+
+*Question*: `pricing050` has 50 variables in `[0, 10]` and 5 rows, each a sum of `c x`, `c x exp(-b x)`, `c x exp(-b x^2)` and `c x exp(-b x^3)`. The best listed bound is 15 % from the best point. Every term is relaxed by itself, and 295 small gaps add up.
+
+*Entry experiment*: with the rows priced, every variable stands alone. The best multipliers on a grid give a bound within 2e-7 of the best point. That the gap of such a sum is small where it has many terms and few rows is known (Aubin and Ekeland 1976).
+
+*Built* in `linked.rs`, next to the phases of section 311 and with the same switch `faces`: if every row can be priced so that each variable that is not linear stands alone, all are continuous and a row that is not linear reads more than one, then the multipliers come from the best point and each variable goes to its global minimum in a small search of its own. `blocks::split` no longer puts such variables into one block. Before that search each function is looked at in 400 points: if what these give is already below the best point by more than the gap, the step ends.
+
+*Measured*: `pricing050` in 0.3 s with 9 nodes, bound -1813.8290775 for -1813.8290785 (maximised). Of 292 library models whose variables stand alone once all rows are priced, 19 are continuous with such a row. All were run with the version before and this one, 30 s, one thread: `pricing050` is gained, 16 end as before with the same status and value and at most one node more, and two are open in both. These two, `kriging_peaks-full200` and `-full500`, had 3 and 6 % fewer nodes in that run; with the step on and off they have the same number in 12 s. Without the look at 400 points `ann_peaks_tanh` took 12.4 s for 6.8.
+
+*Verdict*: on by default. One new proof, and a class that was tried on no model before: section 311 priced linear rows only.
+
+*Looked at next*: the hanging chains `chain50` to `chain400` (97 % open) are linked stage by stage by one number, the height, and by one row over all, the length. With that row priced, dynamic programming over the height gives at most 4.69 for `chain50` with the best price of several, and 4.41 at the multipliers of the best point, for 5.0723: another path is better once the length costs the same everywhere. So the length has to be a second state. Not built.
+
+Two entry experiments outside the solver show a way for two other groups of chains in time. Neither is built, and none of these models is counted as proved.
+
+- `catmix100` to `catmix800` (listed bounds 38 % to 3,000 % from the best point): for given controls the two states follow linear dynamics, so the least cost to come from a state is a minimum of linear functions: concave, homogeneous, and with that a function of one ratio. Chords of it on a grid lie below it, and dynamic programming gives -0.0480708, -0.0480604, -0.0480579 and -0.0480577 in 3, 8, 10 and 13 s, for best known values of -0.0480694, -0.0480591, -0.0480565 and -0.0480558: 2.6e-5 to 3.8e-5 apart. The control was sampled at 101 to 401 values, so these are estimates until the values in between are covered.
+- `lnts50` to `lnts400` (0.3 to 0.5 % open for all but the first): minimal time with a free step `h`. Speeds over `h` and heights over `h^2` have linear dynamics in the cosines and sines of the angles, and three end conditions in `s = 1/h` remain: `100 sum w_k cos u_k = 45 s`, `100 sum w_k sin u_k = 0`, `100 sum W_k sin u_k = 5 s^2`. At given prices each angle is chosen by itself, and the bound on `s` is the root of a quadratic. It is within 1e-8 of the best known time on all four.
+
+## 317. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
 
 What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
 
@@ -34236,11 +34277,11 @@ What section 304 left of the issue is the `p` form, where the quality of a pool 
 - *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
 - *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
 
-*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 316 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 318 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
 
-## 316. The first splits of a product: probe both children (2027-01-01, #3013)
+## 318. The first splits of a product: probe both children (2027-01-01, #3013)
 
-What section 315 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+What section 317 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
 
 *Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
 

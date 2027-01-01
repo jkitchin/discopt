@@ -1998,7 +1998,7 @@ mod tests {
     /// as its perspective: convex after the rewrite, and the same answer.
     #[test]
     fn congestion_is_convex() {
-        let run = |perspective: bool| {
+        let run = |perspective: bool, opts: &SolveOptions| {
             let mut m = Model::new();
             let mut cost = Expr::from(0.0);
             let mut total = Expr::from(0.0);
@@ -2018,14 +2018,24 @@ mod tests {
             }
             m.add_constraint(1.2, total, f64::INFINITY).unwrap();
             m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
-            crate::solve(&repr(&m), &SolveOptions::default()).unwrap()
+            crate::solve(&repr(&m), opts).unwrap()
         };
         // Both open at load 0.6: `7 + 2 * 1.5`.
+        // The flow opens both, and what is left is continuous: `linked` and `one_sided` come
+        // before the rewrite and solve it too.
+        let mut alone = SolveOptions::default();
+        alone.extra.faces = false;
+        alone.extra.one_sided = false;
         for perspective in [false, true] {
-            let s = run(perspective);
-            assert_eq!(s.status, SolveStatus::Optimal);
-            assert_eq!(s.method, crate::SolveMethod::Convex, "{perspective}");
-            assert!((s.objective.unwrap() - 10.0).abs() < 1e-3, "{s:?}");
+            for opts in [&alone, &SolveOptions::default()] {
+                let s = run(perspective, opts);
+                assert_eq!(s.status, SolveStatus::Optimal);
+                assert!((s.objective.unwrap() - 10.0).abs() < 1e-3, "{s:?}");
+                assert!((s.bound.unwrap() - 10.0).abs() < 1e-3, "{s:?}");
+                if !opts.extra.faces {
+                    assert_eq!(s.method, crate::SolveMethod::Convex, "{perspective}");
+                }
+            }
         }
     }
 

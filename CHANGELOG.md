@@ -66,6 +66,14 @@ The release procedure that produces these entries is documented in
   the rest. Eleven more of MINLPLib's 33 such models are proved in 30 s on one thread, and one is proved to have no point. With
   `transswitch0030r` and `0030p`, which need more threads or time, eleven of them are models that no solver listed there has
   closed. The option `semidefinite = 0` of the Rust solver switches it off.
+- **Models of growth and control are proved by the multipliers of their best point.** Where every equation of a continuous model
+  has a convex side and the objective is convex, the Rust solver leaves the other sides out. If the best point of the rest
+  satisfies the model, its multipliers and the tangents there are the proof, without a search, for 100,000 variables as well.
+  `etamac`, `arki0009`, `arki0010` and `dtoc5` of MINLPLib, which no solver listed there has closed, take 0.02 to 20 s with four
+  threads. The option `one_sided = 0` of the Rust solver switches it off.
+- **A budget over many things is solved by its prices.** If each variable stands alone once all rows are priced, it goes to its
+  global minimum by itself, also where the rows are not linear. This proves `pricing050`, 15 % open until now, in 0.3 s. It
+  belongs to the option `faces`.
 
 - **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
   its big-M row was refused, and is now searched case by case.

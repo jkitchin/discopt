@@ -70,6 +70,8 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   each phase is searched on the faces of its box only.
 - Power flow in networks, also in polar coordinates and with lines that can be switched, by
   semidefinite relaxations with proved bounds, in a tree over the switches.
+- Equations with a convex side each, as in models of growth with production functions: a proof by
+  the multipliers of the best point and no search, where the objective presses on those sides.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints, SOS sets, logical constraints
   (and, or, not, implication, counts, all different), `if` and the remainder. Functions that a
