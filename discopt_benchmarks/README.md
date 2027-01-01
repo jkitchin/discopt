@@ -112,6 +112,13 @@ uncontrolled local Python environment for those solver-dependent examples.
 | `subsolver` | LP/NLP subsolver-only benchmarks     | varies    | 300s       |
 | `nightly`   | CI regression suite                  | ~100      | 1800s      |
 
+## GEKKO-bench: the solvers of GEKKO, SCIP and POUNCE
+
+[`GEKKO_BENCH.md`](GEKKO_BENCH.md) documents the comparison with the solvers of GEKKO 2.0
+(CPOPT, EOPT, APOPT, IPOPT) and SCIP on GEKKO-bench: the rules, how to run it, and the results
+on 1,225 MINLPLib models at 30 s and on the core suite at 10 s. The scripts are
+`scripts/gekko_bench_panel.py` and `scripts/gekko_bench_figure.py`.
+
 ## GDPlib (Generalized Disjunctive Programming) benchmarks
 
 Benchmark discopt against the [SECQUOIA GDPlib](https://github.com/SECQUOIA/gdplib)

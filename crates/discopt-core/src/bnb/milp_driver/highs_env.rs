@@ -136,6 +136,9 @@ pub(super) struct Limits {
     pub work_size: usize,
     /// Nodes the driver created before the search.
     pub nodes_before: usize,
+    /// The nodes without a lower bound after which the search stops
+    /// ([`super::WithoutBound::StopAfter`]).
+    pub boundless_nodes: usize,
 }
 
 /// `DISCOPT_HIGHS_HEUR_EFFORT`: gate the search's node heuristics (rounding, RENS,
@@ -179,6 +182,8 @@ pub(super) enum Stop {
     Work,
     /// [`super::stop_without_exact_point`].
     NoExactPoint,
+    /// [`super::WithoutBound::StopAfter`].
+    NoBound,
     /// HiGHS's `performRestart` ([`restart_enabled`]): the driver re-presolves on the
     /// global box this search leaves in [`take_restart_request`] and searches again.
     Restart,
@@ -2026,6 +2031,8 @@ pub(super) struct HighsEnv<'a, 'b> {
     shares_tree: bool,
     /// Open subtrees on the search's node stack at the last limit check.
     open_on_stack: usize,
+    /// Open nodes evaluated so far that had no lower bound.
+    boundless: usize,
     /// Node separation's cuts (globally valid Gomory cuts found at nodes), offered to
     /// later nodes' separation; with signatures for deduplication.
     pool: Vec<GomoryCut>,
@@ -3204,7 +3211,13 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
         if self.nodes as usize >= self.node_cap {
             self.stop = Some(Stop::Nodes);
         } else if super::no_exact_point() {
+            // Before the next one, whose caller may search again: that search is not to find
+            // this answer, which can be one on presolved rows.
             self.stop = Some(Stop::NoExactPoint);
+        } else if self.boundless >= self.lim.boundless_nodes {
+            // A worker's stop ends its round, and the coordinator looks at the whole tree.
+            self.boundless = 0;
+            self.stop = Some(Stop::NoBound);
         } else if super::reduced_abort_now(
             // #2720: a claim-mode reduced search that can no longer prove infeasibility.
             self.best.is_some(),
@@ -3844,6 +3857,8 @@ impl SearchEnv for HighsEnv<'_, '_> {
             }
         }
         let r = self.apply_bound_hook(node, r);
+        let boundless = r == SearchResult::Open && node.lower_bound == f64::NEG_INFINITY;
+        self.boundless += usize::from(boundless);
         self.tell_relaxed(node, r, self.eval.lp_iters - iters0);
         self.sync();
         r
@@ -4473,6 +4488,7 @@ impl<'a, 'b> HighsEnv<'a, 'b> {
             stall_redive_done: false,
             shares_tree: false,
             open_on_stack: 0,
+            boundless: 0,
             pool: Vec::new(),
             pool_sigs: std::collections::HashSet::new(),
             sep_calls: 0,

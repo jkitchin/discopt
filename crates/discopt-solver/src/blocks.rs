@@ -137,9 +137,11 @@ pub(crate) fn split(
     }
     let busy: BTreeSet<usize> = rows.iter().flat_map(|r| &r.1).copied().collect();
     let free = |j: usize| !shared.contains(&j) && !busy.contains(&j);
-    // Columns that no row reads make one block, unless a term joins them to another.
+    // Columns that no row reads and no term joins to another make one block.
     let mut roots: Vec<usize> = (0..model.n_vars).map(|j| root_of(&mut parent, j)).collect();
-    let used: BTreeSet<usize> = busy.iter().map(|&j| roots[j]).collect();
+    let mut used: BTreeSet<usize> = busy.iter().map(|&j| roots[j]).collect();
+    let mut met = BTreeSet::new();
+    used.extend((0..model.n_vars).filter_map(|j| (!met.insert(roots[j])).then_some(roots[j])));
     if let Some(first) = (0..model.n_vars).find(|&j| free(j) && !used.contains(&roots[j])) {
         let first = roots[first];
         for j in (0..model.n_vars).filter(|&j| !shared.contains(&j)) {

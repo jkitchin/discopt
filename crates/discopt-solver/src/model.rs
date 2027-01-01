@@ -105,6 +105,13 @@ pub enum ModelError {
     NotCombined(String),
     /// The solve found no point.
     NoPoint,
+    /// The call is for a linear model, or for one with integers beside; this is the part of
+    /// the model that it does not take.
+    NotLinear(String),
+    /// There is no optimal basis, or it has no such part.
+    NoBasis(String),
+    /// Arrays whose lengths or indices do not fit together, or with an entry given twice.
+    BadArrays(String),
 }
 
 impl fmt::Display for ModelError {
@@ -139,6 +146,9 @@ impl fmt::Display for ModelError {
             ModelError::NoPart(why) => write!(f, "not split: {why}"),
             ModelError::NotCombined(why) => write!(f, "disjunctions not combined: {why}"),
             ModelError::NoPoint => f.write_str("the solve found no point"),
+            ModelError::NotLinear(what) => write!(f, "not a linear program: {what}"),
+            ModelError::NoBasis(why) => write!(f, "no basis: {why}"),
+            ModelError::BadArrays(why) => write!(f, "not a model as arrays: {why}"),
         }
     }
 }
@@ -167,6 +177,9 @@ impl ModelError {
             ModelError::Refused(why) => why.kind.name(),
             ModelError::NotCombined(_) => "not_combined",
             ModelError::NoPoint => "no_point",
+            ModelError::NotLinear(_) => "not_linear",
+            ModelError::NoBasis(_) => "no_basis",
+            ModelError::BadArrays(_) => "bad_arrays",
         }
     }
 }
@@ -1040,7 +1053,7 @@ impl Number for Exact {
     }
 }
 
-fn usable(v: f64) -> bool {
+pub(crate) fn usable(v: f64) -> bool {
     v.abs() < INF
 }
 
@@ -1201,7 +1214,7 @@ pub struct Model {
     /// What the last search left. A solve takes it out, so that another at the same time
     /// begins without.
     pub(crate) memory: Mutex<Option<SearchMemory>>,
-    keep_search: bool,
+    pub(crate) keep_search: bool,
     /// Edits so far.
     pub(crate) edits: u64,
 }
@@ -1212,7 +1225,7 @@ impl Default for Model {
     }
 }
 
-fn check_ends(lower: f64, upper: f64) -> Result<(), ModelError> {
+pub(crate) fn check_ends(lower: f64, upper: f64) -> Result<(), ModelError> {
     let past = |v: f64| v.is_finite() && !usable(v);
     if lower.is_nan() || upper.is_nan() || past(lower) || past(upper) {
         return Err(ModelError::BadNumber(format!("[{lower}, {upper}]")));
@@ -1330,7 +1343,7 @@ impl Model {
     }
 
     /// [`add_constraint`](Self::add_constraint) for each, or for none.
-    pub(crate) fn add_rows(
+    pub(crate) fn add_each(
         &mut self,
         rows: impl Iterator<Item = (f64, Expr, f64)>,
     ) -> Result<Vec<Constr>, ModelError> {
@@ -1588,10 +1601,14 @@ impl Model {
         objective: impl Into<Expr>,
     ) -> Result<(), ModelError> {
         let body = self.body(&objective.into())?;
+        self.replace_objective(sense, body);
+        Ok(())
+    }
+
+    pub(crate) fn replace_objective(&mut self, sense: ObjectiveSense, body: Body) {
         let own = std::mem::replace(&mut self.objective, body).has_own();
         self.sense = sense;
         self.touch(if own { Part::All } else { Part::Objective });
-        Ok(())
     }
 
     /// Set the coefficient of `v` in the linear part of the objective, as
@@ -1653,6 +1670,7 @@ impl Model {
     /// | `shrink` | 1 | 0 searches a nonlinear model as it is, without fixed and implied columns and rows taken out first |
     /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
     /// | `relaxation_milp` | 1 | 0 leaves out the MILP of the relaxation, which a search with integers and an objective solves beside its tree for a bound and points |
+    /// | `faces` | 1 | 0 searches the box of a nonconvex model with at most 8 continuous variables also where all of it grows with a power of a factor on them, and so the faces of the box would do |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
@@ -1849,14 +1867,18 @@ impl Model {
     /// Solve the model to global optimality.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
         let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
-        if !self.keep_search {
+        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = held().take();
+        // Without `keep_search` there is only a basis that was given.
+        if !self.keep_search && memory.is_none() {
             return self.solve_by(search);
         }
-        let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-        let memory = held().take().unwrap_or_default();
+        let memory = memory.unwrap_or_default();
         memory.turn();
         let out = self.solve_by(|model, opts| solve_again(model, opts, &memory, search));
-        *held() = Some(memory);
+        if self.keep_search {
+            *held() = Some(memory);
+        }
         out
     }
 
@@ -2000,6 +2022,18 @@ impl Model {
         self.row_names.insert(slot, name.into());
         self.forget_copy();
         Ok(())
+    }
+
+    /// What the variable of a slot is called in the solver.
+    pub(crate) fn column_name(&self, slot: usize) -> String {
+        let name = self.names.get(&slot).cloned();
+        name.unwrap_or_else(|| format!("x{slot}"))
+    }
+
+    /// As [`Self::column_name`], for a constraint.
+    pub(crate) fn row_name(&self, slot: usize) -> String {
+        let name = self.row_names.get(&slot).cloned();
+        name.unwrap_or_else(|| format!("c{slot}"))
     }
 
     /// The next solve writes its working copy anew.

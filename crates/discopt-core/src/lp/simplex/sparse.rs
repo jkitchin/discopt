@@ -9,7 +9,7 @@
 
 /// CSC storage of an `m × n` matrix: `col_ptr[j..j+1]` bounds column `j`'s
 /// nonzeros in `row_idx`/`vals`.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SparseCols {
     col_ptr: Vec<usize>,
     row_idx: Vec<usize>,

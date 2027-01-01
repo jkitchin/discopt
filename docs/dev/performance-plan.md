@@ -33871,8 +33871,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 308 has what does.)
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 308 it takes 1.)
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 312 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 312 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -33970,7 +33970,138 @@ A lot-sizing model (300 columns, 60 binary, 165 rows) whose first right side is 
 
 *Still open*, all the same before and after. 3 of the 800 have no proof. In one, a row of integers only is missed by 1e-7: the engine takes the point, and the check, which allows such a row nothing, does not. In another the LP has points at 1e10 that the rounding of its rows lets in. The third, moved off by 1e-4, ends `unresolved` with a point that the check takes and no bound. And on one model moved off by 1e-6 the answer is 904.12 at the root, where HiGHS has 1031.90: each is a point within the tolerances of its solver, and which of them counts is a matter of 1e-6.
 
-## 308. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+## 308. Open MINLPLib models: where the gaps are, and elimination at larger sizes (2026-12-31)
+
+*Which models.* A model counts as open here if no solver listed on its minlplib.org page has a bound within 1e-4 of the best-known value. `minlplib.solu` does not tell: its `=bestdual=` is the third-best bound. 198 models of the GEKKO-bench set were open. At 30 s the default solve (0.1.0) proves none of them. On five it has a better bound than every solver listed: `ndcc14persp`, `ndcc16persp`, `chain50`, `chain100` and `chain200`.
+
+*Where the gaps are* (192 of them, 15 s each, from the root bound, the last bound, the nodes and the incumbent):
+
+- The bound does not move in thousands of nodes: `ex8_3_*` (products of flows and mole fractions), `transswitch*p`, `powerflow*p`, `kall_circles*`, `sfacloc*`, `wastepaper*`, `waterno2_*`, `heatexch_gen*`, `ex8_6_*`. More time does not help here; the relaxation lacks something.
+- No bound at all, from an LP that does not finish or variables without a range: `autocorr_bern45` and up, `catmix*`, `glider*`, `nuclear25*`, `eg_*_s`, `ringpack_30*`.
+- 0/1 products whose linear relaxation is weak: `chimera_*`, `faclay*`, `hadamard_*`, `sonet*`, `qapw`, `sporttournament*`.
+- A few nodes and no point: `pooling_spp*`, `crudeoil*`, `multiplants*`.
+
+**`sporttournament*` was no gap of a relaxation.** The model is a polynomial over 0/1 variables without constraints, and the graph of its products is about N/2 + 1 wide along its layers, so elimination solves it. `boolean.rs` had that method and refused N of 36 and more, because it kept the choices of all steps at once and counted the entries of a table once per variable. **Now** (1) the tables hold 16-, 32- or 64-bit integers, whichever the sum of the coefficients allows, (2) the order is split into parts, a first pass keeps only the table at the start of each part, and the choices are made part by part from the end, (3) several threads fill one table, in pieces that the next free thread takes, and (4) the entries and bytes are known before the start and are compared with the time left. No switch: the answer is exact in integers, and the value of the point is asserted to be that of the tables.
+
+| N | optimum | best bound listed | time, threads | memory |
+|---|---|---|---|---|
+| 40 | 746 | 756 | 2.1 s, 1 | |
+| 42 | 850 | 862 | 4.9 s, 1 | 0.44 GB |
+| 44 | 922 | 931.9997 | 7.7 s, 4 | 0.61 GB |
+| 46 | 1034 | 1048 | 18 s, 4 | 0.70 GB |
+| 48 | 1154 | 1170 | 59 s, 2 | 1.00 GB |
+| 50 | 1198 | 1218 | 107 s, 2 | 1.98 GB |
+
+One run each, on 4 cores of which another program used two. The optima are MINLPLib's best points, which are worth exactly these values in integers. A second program, in C and with the same method, has all six values, and a third with another order and another algorithm has 38 (682, known), 40 and 42. No proof in the literature was found for them, which does not say that there is none.
+
+*Panel*: the 112 MINLPLib models without constraints and with only 0/1 variables, the command, 10 s, one thread, one run: main (`776b1347`) proves 65 and the change 71 (`autocorr_bern30-30`, `autocorr_bern35-26`, `autocorr_bern50-25`, `sporttournament36`, `38` and `40`). None is lost and none of the 65 values differs. Main and an earlier build of the change ran in turns, with a time ratio of 0.93 where both prove (0.87 on the 44 that both eliminate; geometric means); the final build ran afterwards, two models at a time, and takes 0.96 of that build's time.
+
+*Falsified on the way: used tables kept for their memory.* Four threads were slower than two (3.9 s against 2.8 s at N = 42), and pages mapped under a lock seemed to be why. Reusing the tables changed nothing (3.9 s). The reason was one fixed share of the table per thread while another program held two cores; small pieces for whoever is free give 2.9 s.
+
+**`ex6_2_5`, `ex6_2_7`, `ex6_2_13`: a dual over the mass balances, not in the solver yet.** The objective is a sum of one function per phase, and only the mass balances, which are linear, tie the phases together. With multipliers on the balances each phase is minimised by itself, over 2 or 3 variables, and the function is homogeneous, so the outer faces of its box are enough. Interval bounds with outward rounding give -70.75349 against the best point -70.75208 (gap 2e-5), -0.1608557 against -0.1608476 (5e-5) and -0.2162202 against -0.2162094 (5e-5), in under a second each. The best bounds listed are off by 57%, 563% and 0.0101%. These are phase-equilibrium problems of a well-known collection, for which special codes have probably had proofs for long; that was not checked.
+
+*The structure is rare.* Of the 155 open models with a `.nl` file under 250 kB, these three are the only ones whose nonlinear blocks have at most 12 variables and are tied by linear rows alone. The dual is a method for that class, not for the others that are open. The nearest are `ndcc*persp` (nonlinear rows over 3 variables on a network).
+
+**Two files, one problem.** `ndcc14persp` and `ndcc16persp` are `ndcc14` and `ndcc16` with the delay row of each arc in its perspective form. All 252 and 318 linear rows and all bounds are equal, and on each arc both forms allow the same flows and delays, with the switch on and off. Gurobi has closed the plain files, at 110.3275823 and 112.0714830. Their points satisfy the perspective files to 4e-10 and are better than the best ones listed there (111.26974 and 113.5459483), so those two are closed as well, by Gurobi's bound and not by one of ours. They are not in the count below. `pooling_sppa0stp` looks like a third (`pooling_sppa0pq` is closed at the same value); its rows were not compared.
+
+That makes 9 open models with a proof, 6 of them from the solver itself. Section 309 has nine more.
+
+## 309. Dense 0/1 polynomials: fixing signs (2026-12-31)
+
+*Hypothesis.* Where nearly all variables of a 0/1 polynomial meet, elimination takes 2^n and the linear relaxation of the products is worthless (`autocorr_bern50-50` after 10 s: bound -6177600 and a point worth 0, where the optimum is -168296). In variables of -1 and 1 the bound `constant - sum of |other coefficients|` costs a few additions per monomial and rises by itself as fixed variables merge monomials.
+
+*Entry experiment*, a program in C on the real files: it reproduces the known optima of 9 closed `autocorr_bern` models. On the 40-variable one nothing is cut before place 26, and then the tree ends within 4 places, about 2^(0.65 n) nodes. It proves five models that no solver listed has closed. A second program with another order, without the reversal symmetry, and on polynomials expanded separately and compared term by term has the same five values:
+
+| model | optimum | best bound listed | nodes | second program, 4 threads |
+|---|---|---|---|---|
+| `autocorr_bern35-35fix` | -41068 | -71355.8 | 6.2e6 | 0.2 s |
+| `autocorr_bern40-40` | -68064 | -78364.8 | 7.1e7 | 2.7 s |
+| `autocorr_bern45-45` | -112916 | -142414.8 | 5.5e8 | 28 s |
+| `autocorr_bern50-38` | -233432 | -270364.0 | 6.1e9 | 216 s |
+| `autocorr_bern50-50` | -168296 | -246094.1 | 5.3e9 | 422 s |
+
+The last two and part of the third shared the machine with a build. The models with both numbers equal are *not* the low-autocorrelation problem whose optima are published up to length 66: they have more quartic terms, and their optima are not its optima.
+
+**Now** `spins.rs` is asked where elimination refuses or would take over a second, and the cheaper one runs. It orders the variables by their weight in the monomials already touched, fixes one variable for each independent flip of signs that changes no monomial (the kernel of a matrix over GF(2)), starts from the point of a tabu search, estimates its work by 400 random dives (Knuth 1975) against half of the time left, and shares the first 12 places out over the threads. At most 64 variables, whole numbers of 32 bits, no switch: the answer is exact, and the point's value is asserted.
+
+*Panel*, 10 s, one thread, elimination alone against both:
+
+| models | proved before | now | lost | values that differ |
+|---|---|---|---|---|
+| 24 random dense ones (degree 2 to 4, 25 to 60 variables, coefficients to 20) | 6 | 17 | 0 | 0 |
+| 112 of MINLPLib without constraints, all 0/1 | 71 | 72 | 0 | 0 |
+
+The gain is on the random models, so it is not one of a benchmark. All 13 values of theirs that come from fixing signs were confirmed by the second program. In 60 s `autocorr_bern40-40` takes 4.1 s on four threads, and `40-30` 4.8 s on one, where elimination took 17 s. No model of the 112 became slower by 0.3 s.
+
+*Falsified on the way*, all on the 40-variable model: packing frustrated triangles into the bound cuts the nodes 32-fold and takes 7 times as long; exact minima of the part not yet fixed (Russian dolls) save a quarter of the nodes for 72 s of preparation; bounds from the quadratic form of each lag are better at the root and hardly move when variables are fixed.
+
+*Not solved*: 55 variables would take about an hour and 60 most of a day. That needs a bound that cuts before two thirds of the variables are fixed.
+
+**`hadamard_6` to `hadamard_9`.** The objective is the determinant of a 0/1 matrix. A search over its rows, with the determinant of their Gram matrix as the bound, proves 9, 32, 56 and 144 in under 40 s. These are the long known maximal determinants (OEIS A003432). That method fits nothing else, so it stays out of the solver. Fixing signs proves `hadamard_6` too, in 5.5 s on two threads.
+
+**The speed was set too low** (corrected in section 310's change). `autocorr_bern50-50` was turned down at a limit of 1500 s and the general search ran to the limit. The estimate was right: six seeds with 400 dives are within 7 % of the mean with 40000. The speed was not: 3.3e9 to 5e9 coefficients per second and thread were measured, and 2e9 was assumed on top of the rule that half of the time has to do. It is 3.5e9 now. With four threads and enough time the solver itself proves `45-45` in 38 s, `50-38` in 244 s and `50-50` in 551 s (the last one beside a build).
+
+Open models with a proof: 18, of which 12 come from the solver itself (six `sporttournament`, five `autocorr_bern`, `hadamard_6`), and 11 have no proof elsewhere that is known here.
+
+## 310. Points for 0/1 polynomials that stay open (2026-12-31)
+
+*Found*: of the 40 models of section 309's class that are open after 10 s, not one had the best known value, and the median was 20.9 % away. The tabu search in front of `spins.rs` had better points, but they were dropped with the method when that was turned down.
+
+**Now** where both exact methods are turned down, a search for a point gets a twentieth of the time, at most 5 s (`flips.rs`, `thin.rs`). A pool of ten points is mixed (Lu, Glover and Hao 2010). What improves a point depends on the graph:
+
+- *Dense*: flips of one variable at a time with a tabu list, any degree.
+- *Sparse*: a few variables are fixed so that the others are narrow, and the best values of all others follow at once by elimination, in tables of up to 2^18 numbers. Sixteen such sets take turns, and one that was often free is rather fixed the next time (Hamze and de Freitas 2004, Selby 2014). It is used where at least a third of the variables is free.
+
+Decimal data whose exact fractions have no common scale are rounded to 50 bits for this search only. The point is checked and valued on the model.
+
+*Panel*, the 112 models, 10 s, one thread, before against after:
+
+| | before | after |
+|---|---|---|
+| proved | 72 | 72, none lost, no value differs |
+| points of the 40 open ones at the best known value | 0 | 11 |
+| median distance to it | 20.9 % | 0.21 % |
+| points better / worse | | 37 / 0 |
+
+Four proofs take 0.3 to 0.8 s longer, which is the search's share. With its full 5 s it is within 1.6 % on all 30 models it was tried on alone, and flips alone are not enough on sparse graphs: with them three `chimera` models got worse than before.
+
+*Falsified: the point as the start of the MILP.* `chimera_mis-01` and `-02` were lost that way, 7.8 s against 28.3 s, although the start was the optimum. A seeded solve skips the engine's presolve and its restarts (`solve_milp_node_hooked_at`, `search_with_restarts`), because a seed is in the columns before presolve. So the MILP search is not told of the point, and the answer has the better of the two. **Open**: the same holds for a start that a caller gives. `solve_presolved` can map a seed already, but opening the two gates needs a panel on MILPs, and `DISCOPT_HIGHS_RESTART_INCUMBENT` shows that a seed can hurt. The population that `DISCOPT_MILP_SYM_SEEDED` waits for is this one.
+
+**A deadline that was not kept**, found on the way: the path and tableau separators (`highs_cutgen/separators.rs`) had no look at the clock, and at one node of `hadamard_7` the first took 15 s past a limit of 10 s. They now stop between two rows, as the mod-k one does: 24.6 s became 10.2 s. `hadamard_9` (363,000 products of nine variables) still takes 17 s for a limit of 10 s, as before: its log says nothing between reading the model and the end. Why was not looked at.
+
+## 311. Phase equilibrium: functions without a scale, and the rows that link them (2026-12-31)
+
+*Found*: `ex6_2_5`, `_7` and `_13` (3 or 2 phases, 3 components each, a Gibbs energy over linear balances) are open after 10 s with bounds of -167.5 for -70.75, -1.71 for -0.161 and -0.2165 for -0.2162, and no solver listed for them has closed them to 1e-4 (for `_13` the best listed bound misses that by a hair, at 1.01e-4). They were proved outside the solver by the tangent plane criterion (Michelsen 1982): price the balances at the multipliers of the best point, and show for each phase that its energy lies nowhere below the plane.
+
+*Hypothesis 1*: the existing pricing (`Model::solve_lagrangian`) does that by itself. **False.** With the three balances priced its bounds after 30 s are -209.5, -3.14 and -0.434, all worse than the tree's. Two reasons, and both had to go:
+
+- *A priced phase does not close.* The energy of a phase grows with its amount, `f(t x) = t f(x)`, so where its least value 0 is taken, it is taken on a whole ray. The tree splits that ray to the end: 56,000 to 76,000 nodes in 30 s and a gap left. But by the same property the least value over a box is 0 or lies on the far ends of the variables. The 24 faces of the priced phases of the three models close in 1 to 1,365 nodes, 0.006 to 0.57 s.
+- *Column generation from 0 is slow to find the multipliers.* With the phases closed it was still at -193, -2.81 and -0.43 after 60 s. The multipliers of the best point, which is there after the first node, decide in one round.
+
+**Now** `scale.rs` finds such functions. It gives every expression the power by which it grows and what is left with a logarithm: `x ln x + y ln y - (x + y) ln (x + y)` has degree 1 although none of its terms has. What rounding leaves of these logarithms goes into the bound. Rows count where they go on holding further out. The faces are searched for up to 8 continuous variables. `linked.rs` handles several such functions that linear rows hold together: one node for a point, multipliers by weighted least squares there, one solve per phase, a third of the time at most. What does not close goes to the search with the bound and the point.
+
+*Panel*, 10 s, one thread, commit `92266eef` against this change; the random models have 2 or 3 components, `NRTL` and so on 2 or 3 phases, and `priced` stands for a single phase with a linear part:
+
+| models | applies to | proved before | now | lost | total time before | now |
+|---|---|---|---|---|---|---|
+| 25 `NRTL` | 25 | 11 | 24 | 0 | 147.9 s | 18.9 s |
+| 25 `UNIQUAC` | 25 | 15 | 20 | 0 | 119.1 s | 63.8 s |
+| 25 Redlich-Kister | 25 | 5 | 19 | 0 | 213.3 s | 84.6 s |
+| 75 priced, 25 of each | 75 | 70 | 72 | 0 | 83.6 s | 47.7 s |
+| 25 quadratic forms over a box, 3 to 8 variables | 15 | 25 | 25 | 0 | 0.5 s | 0.9 s |
+| 10 `ex6_2` | 9 | 7 | 10 | 0 | 33.2 s | 5.8 s |
+
+No value differs and no bound lies above a point of the other arm. Of the 140 that both prove, 27 are faster by at least 0.3 s and 7 slower, by 3.3 s at most (4.2 to 7.5 s); `ex6_2_6` takes 2.0 s for 1.3 s, as a gap of 1e-6 is as large as its value and the one round just misses it. The gain is on random models of the kind, so it is not one of a benchmark. The method comes after the rewriting that shows a model to be convex, which is the better way where both apply. It is a narrow kind, though: of 867 models of MINLPLib with at most 200 variables 16 have this form, nine of the ten `ex6_2` and seven that take under 0.1 s in any case. `ex6_2_5`, `_7` and `_13` take 0.8, 0.8 and 0.5 s, and their values are those of the first proof, which bounded each phase with outward rounding.
+
+*Falsified: the same for blocks of any kind.* 522 nonconvex models of the library have at least two nonlinear blocks and linear rows between them. On 72 that were open after 30 s, with blocks of 2 to 30 variables, all linking rows were priced by column generation for 20 s. The bound was better than the tree's on one (`sonetgr17`: -10070.6 for -28756.5, optimum -9594, which others have closed). The threshold set beforehand was five, so there is no such route. It agrees with section 204.
+
+*Two mistakes on the way, each with a test now.* The part of the way that a point has gone at least, needed where the least value is positive, was the wrong way round for variables that are negative throughout, and the bound too high. And the multiplier of an inequality was taken with any sign, which makes no bound.
+
+*Not solved*: 15 of the random models are open after 10 s. More than 8 variables in a phase, and models with a phase that has a scale, take the old way.
+
+Open models with a proof: 18, of which 15 come from the solver itself now, and 11 have no proof elsewhere that is known here.
+
+## 312. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
 
 What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
 
@@ -34008,11 +34139,11 @@ What section 304 left of the issue is the `p` form, where the quality of a pool 
 - *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
 - *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
 
-*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 309 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 313 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
 
-## 309. The first splits of a product: probe both children (2027-01-01, #3013)
+## 313. The first splits of a product: probe both children (2027-01-01, #3013)
 
-What section 308 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+What section 312 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
 
 *Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
 

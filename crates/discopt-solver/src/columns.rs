@@ -51,7 +51,7 @@ mod steady;
 
 use dive::Probed;
 use sets::Within;
-use steady::{Round, Steady};
+use steady::{signed, Round, Steady};
 
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
@@ -212,6 +212,22 @@ pub(crate) fn knapsack_copies(model: &ModelRepr, coupling: &BTreeSet<usize>) -> 
         let part = p.part(blocks[0], &root, &root.u, false);
         blocks.len() > 1 && part.is_some_and(|part| knapsack::price(&part).is_some())
     })
+}
+
+/// The blocks of `model` without the rows `coupling`, one of each kind and how many it stands
+/// for, with these rows at the multipliers `u`.
+pub(crate) fn blocks(
+    model: &ModelRepr,
+    coupling: &BTreeSet<usize>,
+    u: &[f64],
+) -> Option<Vec<(ModelRepr, usize)>> {
+    let options = DantzigWolfeOptions::default();
+    let how = How::plain(&options, model.n_vars);
+    let p = Pricing::new(model, coupling, &how)?;
+    let root = Node::root(p.sides.len());
+    (p.kinds(&root).iter())
+        .map(|blocks| Some((p.part(blocks[0], &root, u, false)?, blocks.len())))
+        .collect()
 }
 
 /// The terms of block `k` among those of a coupling row, written.
@@ -644,7 +660,8 @@ impl<'a> Pricing<'a> {
         let (mut violations, mut penalty) = (false, 0.0f64);
         let mut next = node.u.clone();
         let mut steady = Steady::new(self.how.options.stabilization, &node.u);
-        for round in 0..ROUNDS {
+        let rounds = if self.how.at.is_some() { 1 } else { ROUNDS };
+        for round in 0..rounds {
             out.stopped = run.over();
             if out.stopped.is_some() {
                 break;
@@ -1102,6 +1119,7 @@ pub(crate) fn solve(
     how: &How,
 ) -> Result<Solution, BuildRefusal> {
     let mut run = Run::new(opts);
+    run.part_gap = how.at.as_ref().map(|at| at.gap);
     let mut check = PointCheck::new(model).map_err(|detail| BuildRefusal {
         kind: RefusalKind::Function,
         detail,
@@ -1128,7 +1146,12 @@ pub(crate) fn solve(
     if broken {
         return Ok(run.finish(model, SolveStatus::Infeasible, f64::INFINITY, None));
     }
-    let mut open = vec![Node::root(p.sides.len())];
+    let mut root = Node::root(p.sides.len());
+    if let Some(at) = &how.at {
+        let given = p.sides.iter().zip(&at.u);
+        root.u = given.map(|(s, &u)| signed(u, s.0)).collect();
+    }
+    let mut open = vec![root];
     // The least bound of what was closed without a proof that it holds nothing better.
     let mut closed = f64::INFINITY;
     let mut status = SolveStatus::Infeasible;
@@ -1149,7 +1172,7 @@ pub(crate) fn solve(
         let found = p.price(&mut node, cutoff, cuts, &mut run)?;
         let mean = found.weights.as_ref().map(|w| p.mean(&node, w));
         let mut cutoff = cutoff;
-        if let Some((mean, heavy)) = &mean {
+        if let (Some((mean, heavy)), true) = (&mean, how.at.is_none()) {
             let points = p.points(mean, heavy, &mut run)?;
             cutoff = keep(&mut p, &mut check, &mut best, points);
         }

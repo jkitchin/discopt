@@ -397,6 +397,9 @@ pub struct PathSeparator {
     randgen: HighsRandom,
     /// `numCalls`.
     pub num_calls: i64,
+    /// When to stop, between two rows (discopt's addition; HiGHS has no time check here).
+    /// The cuts found until then are kept. `None`, which the replays use, never stops.
+    pub deadline: Option<crate::clock::Instant>,
 }
 
 impl PathSeparator {
@@ -405,6 +408,7 @@ impl PathSeparator {
         PathSeparator {
             randgen: HighsRandom::new(random_seed as u32),
             num_calls: 0,
+            deadline: None,
         }
     }
     /// Resume with a recorded generator state (replay tests).
@@ -412,6 +416,7 @@ impl PathSeparator {
         PathSeparator {
             randgen: HighsRandom::from_state(state),
             num_calls: 0,
+            deadline: None,
         }
     }
     /// The generator state.
@@ -548,6 +553,9 @@ impl PathSeparator {
         };
 
         for i in 0..num_row {
+            if crate::clock::over(self.deadline) || crate::work::over_limit() {
+                break;
+            }
             let scales: [f64; 2] = match rowtype[i] {
                 RowType::Unusable => continue,
                 RowType::Eq => {
@@ -992,6 +1000,9 @@ pub struct TableauSeparator {
     pub num_tries: i64,
     /// `numCalls` (incremented by `HighsSeparator::run` before each call).
     pub num_calls: i64,
+    /// When to stop, between two basic variables (discopt's addition; HiGHS has no time check here).
+    /// The cuts found until then are kept. `None`, which the replays use, never stops.
+    pub deadline: Option<crate::clock::Instant>,
 }
 
 impl TableauSeparator {
@@ -1131,6 +1142,9 @@ impl TableauSeparator {
         let best_score_fac = [0.0025, 0.01];
         let mip_cols = ctx.num_cols();
         for fv in &frac {
+            if crate::clock::over(self.deadline) || crate::work::over_limit() {
+                break;
+            }
             if pool.num_cuts() - num_cuts0 >= 1000 {
                 break;
             }

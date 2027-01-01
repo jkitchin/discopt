@@ -415,6 +415,28 @@ impl PersistentLp {
     }
 }
 
+/// A basis of `sp x = b, l <= x <= u` to start from, made of the statuses of its `n` columns
+/// alone (#3020). They need not be those of a basis: dependent columns leave it, and slacks
+/// enter where one is missing. `None` where that gives none.
+pub fn start_from_statuses(
+    sp: &SparseCols,
+    m: usize,
+    n: usize,
+    l: &[f64],
+    u: &[f64],
+    col_status: &[i8],
+) -> Option<Basis> {
+    if col_status.len() != n {
+        return None;
+    }
+    let start = Basis {
+        dse: None,
+        col_status: col_status.to_vec(),
+        basic_vars: (0..n).filter(|&j| col_status[j] == BASIC).collect(),
+    };
+    completed_start(sp, m, n, l, u, &start)
+}
+
 /// `start` with every nonbasic column on a finite bound where it has one.
 fn on_finite_bounds(mut start: Basis, l: &[f64], u: &[f64]) -> Basis {
     for (j, s) in start.col_status.iter_mut().enumerate() {

@@ -43,6 +43,12 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   with a side or a bound (`sensitivity`), the best few solutions (`solve_pool`), a local solve that
   claims nothing (`solve_local`), and a smallest set of constraints that has no solution
   (`infeasible_subsystem`).
+- A whole LP, MILP or QP from sparse arrays (`Model::from_arrays`), a block of rows in the same form
+  (`add_rows`), and the model that presolve leaves, as arrays again (`presolve`).
+- For a linear program, its basis out and in (`solve_lp`, `set_basis`), the rays that prove it unbounded
+  or infeasible, the rows and columns of its tableau (`Tableau`), and how far each cost, bound and side
+  can go before the basis changes (`Ranging`).
+- Several objectives by priority and weight, each with a tolerance (`solve_objectives`).
 - Benders, Dantzig-Wolfe and Lagrangian decomposition with valid bounds, outer approximation
   over several trees for convex models (`solve_outer_approximation`) and as a search for
   points of any model (`solve_outer_point`), and two searches for functions known by values
@@ -50,6 +56,13 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Bounds from one relaxation of the products of variables (`solve_relaxation`): Shor's or a linear
   one with products of rows. They can settle a nonconvex model without a search, power flow
   among them. The option `relaxation` tries one before each solve.
+- Polynomials over 0/1 variables without constraints (QUBO, max-cut, spin glasses and higher
+  degrees) solved exactly and in whole numbers where their structure allows it: by eliminating
+  the variables where few of them meet at a time, and by fixing signs where nearly all meet
+  and there are at most 64. Where it does not, they start from a good point.
+- Phase equilibrium, and other models made of functions without a scale of their own, by the
+  tangent plane criterion: the balances are priced at the multipliers of the best point, and
+  each phase is searched on the faces of its box only.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
   as they are (`solve_nl`), with complementarity constraints and SOS sets.
 

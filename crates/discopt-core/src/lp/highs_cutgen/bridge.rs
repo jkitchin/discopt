@@ -1196,6 +1196,7 @@ impl RootSeparation {
         {
             let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsTableau);
             self.tableau.num_calls += 1;
+            self.tableau.deadline = r.deadline;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
                 pool: &mut self.pool,
@@ -1217,6 +1218,7 @@ impl RootSeparation {
         {
             let _t = crate::profile::Timer::new(crate::profile::Phase::SepHsPath);
             self.path.num_calls += 1;
+            self.path.deadline = r.deadline;
             let seed = self.random_seed as i64 + self.lp_iterations + self.pool.num_cuts();
             let mut sink = PoolSink {
                 pool: &mut self.pool,
@@ -1671,6 +1673,7 @@ pub fn separate_node(r: &StdFormRound<'_>, p: &NodeSepa<'_>) -> Vec<GomoryCut> {
     {
         let mut tableau = TableauSeparator {
             num_calls: 1,
+            deadline: r.deadline,
             ..Default::default()
         };
         let mut sink = PoolSink {
@@ -1688,6 +1691,7 @@ pub fn separate_node(r: &StdFormRound<'_>, p: &NodeSepa<'_>) -> Vec<GomoryCut> {
     {
         let mut path = PathSeparator::new(0);
         path.num_calls += 1;
+        path.deadline = r.deadline;
         let seed = p.seed + pool.num_cuts();
         let mut sink = PoolSink {
             pool: &mut pool,
@@ -1788,5 +1792,78 @@ mod begin_search_tests {
         assert_ne!(hs.separator_state(), fresh);
         hs.begin_search();
         assert_eq!(hs.separator_state(), fresh);
+    }
+}
+
+#[cfg(test)]
+mod node_deadline_tests {
+    use super::*;
+
+    /// The tableau and the path separator had no look at the clock, and one node of a model
+    /// with many rows ran 15 s past the limit of its solve.
+    #[test]
+    fn a_node_makes_no_cut_after_the_deadline() {
+        // max y on 3 x + 2 y <= 6 and -3 x + 2 y <= 0 in whole numbers: x = 1, y = 3 / 2.
+        // The tableau separator cuts it off. max 5 x + 6 y on 5 x + 7 y <= 6 in binaries:
+        // x = 1, y = 1 / 7. The path separator does.
+        let made = |deadline| {
+            let two = StdFormRound {
+                csc: &SparseCols::from_csc(
+                    vec![0, 2, 4, 5, 6],
+                    vec![0, 1, 0, 1, 0, 1],
+                    vec![3.0, -3.0, 2.0, 2.0, 1.0, 1.0],
+                ),
+                m: 2,
+                n: 4,
+                ns: 2,
+                b: &[6.0, 0.0],
+                l: &[0.0; 4],
+                u: &[5.0, 5.0, LP_INF, LP_INF],
+                is_int: &[true, true, false, false],
+                x: &[1.0, 1.5, 0.0, 0.0],
+                y: &[-0.25, -0.25],
+                basic_vars: &[0, 1],
+                deadline,
+                open_nodes: None,
+                col_dual: None,
+                dse: None,
+            };
+            let one = StdFormRound {
+                csc: &SparseCols::from_csc(vec![0, 1, 2, 3], vec![0; 3], vec![5.0, 7.0, 1.0]),
+                m: 1,
+                n: 3,
+                ns: 2,
+                b: &[6.0],
+                l: &[0.0; 3],
+                u: &[1.0, 1.0, LP_INF],
+                is_int: &[true, true, false],
+                x: &[1.0, 1.0 / 7.0, 0.0],
+                y: &[-6.0 / 7.0],
+                basic_vars: &[1],
+                deadline,
+                open_nodes: None,
+                col_dual: None,
+                dse: None,
+            };
+            [two, one].map(|round| {
+                let node = NodeSepa {
+                    node_l: &round.l[..2],
+                    node_u: &round.u[..2],
+                    model_rows: round.m,
+                    model_nnz: 2 * round.m,
+                    vbounds: None,
+                    seed: 1,
+                    top_level: false,
+                    max_cuts: 100,
+                };
+                separate_node(&round, &node).len()
+            })
+        };
+        let now = crate::clock::Instant::now();
+        let later = now.checked_add(std::time::Duration::from_secs(3600));
+        for made in [made(None), made(later)] {
+            assert!(made[0] > 0 && made[1] > 0, "{made:?}");
+        }
+        assert_eq!(made(Some(now)), [0, 0]);
     }
 }
