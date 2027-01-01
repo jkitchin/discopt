@@ -602,8 +602,9 @@ const ONE_FACTOR_THREAD: (&str, &str) = ("feral_num_threads", "1");
 /// Whether the factorizations of `nlp` are to run on this thread
 /// ([`parallel::factors_alone`]). A variable of the environment stands.
 fn factors_alone(nlp: &mut NlTnlp) -> bool {
-    let set = |name: &str| std::env::var_os(name).is_some();
-    if set("POUNCE_FERAL_NUM_THREADS") || set("FERAL_PARALLEL") {
+    if std::env::var_os("POUNCE_FERAL_NUM_THREADS").is_some()
+        || std::env::var_os("FERAL_PARALLEL").is_some()
+    {
         return false;
     }
     // The variables, then a slack and a multiplier for each constraint.
