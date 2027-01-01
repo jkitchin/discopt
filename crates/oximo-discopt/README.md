@@ -91,7 +91,8 @@ says so. A nonlinear row with two sides is two constraints of oximo, each with i
 
 `Discopt::new().persistent()` keeps the solver's model between solves. A changed bound,
 parameter, coefficient or side, or a constraint switched on or off, is made on that model,
-and a solve starts from the last solution. `build_count` and `reuse_count` tell how often it
+and a solve starts from the last solution, or from the variables' initial values if one of those
+was changed since. `build_count` and `reuse_count` tell how often it
 was built and kept.
 
 ```rust
