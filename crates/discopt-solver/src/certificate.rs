@@ -6,20 +6,26 @@
 //! If `L` is, its tangent at any `s` lies below it, and the least value of the tangent on
 //! the box is a bound for the model.
 //!
-//! `L = y'My + g'y + c` is summed exactly, in fractions, so the sum needs no allowance. `M`
+//! `L = y'My + g'y + c` is summed exactly ([`crate::dyadic`]), so the sum needs no allowance. `M`
 //! is singular at a tight solution, and a proof in doubles then only shows
 //! `M >= -d I`. With `w` the widths of the box and `D = diag(w)`, `D M D >= -d I` costs `d` per
 //! variable: `(y - s)' M (y - s) >= -d sum_j ((y_j - s_j) / w_j)^2`. The bound pays
 //! for that. A variable without bounds needs a definite block, which may cost it nothing.
 //!
+//! A variable that no product joins with another, or only with one, needs no allowance and no
+//! tangent: its least value is found in fractions, whether that part of `M` is semidefinite or not.
+//!
 //! So the multipliers and `s` can come from anywhere. After `_relax/convexity/lagrangian.py`,
 //! which has the credits: sufficiency by Moré (1993) and Jeyakumar, Rubinov and Wu (2007), the
 //! shift from Adjiman et al. (1998), and the use on a whole model from J. Zhang (2026).
 
+use crate::dyadic::Dyadic;
 use crate::poly::{exact, Monomial, Poly};
 use discopt_core::bnb::convex_quad_cuts::certify_pd;
+use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::{One, ToPrimitive, Zero};
+use std::collections::hash_map::{Entry, HashMap};
 use std::collections::BTreeMap;
 
 type Q = BigRational;
@@ -172,10 +178,137 @@ fn shortfall(a: &[f64], k: usize, size: f64) -> Option<f64> {
     Some(d)
 }
 
+/// A variable with a square, or two that a product joins: the least value is found exactly, at the
+/// edge of the box or where the slope is 0.
+struct Small {
+    vars: Vec<usize>,
+    /// The factors of `y0^2`, `y1^2` and `y0 y1`.
+    of: [Dyadic; 3],
+    /// `4 of[0] of[1] - of[2]^2`, if these are positive definite. If not, the least value on a box
+    /// is at its edge.
+    bowl: Option<Dyadic>,
+}
+
+/// The ways to the ends of a side of the box, `None` for an open one.
+type Ends = (Option<Dyadic>, Option<Dyadic>);
+
+impl Small {
+    /// `None` where there may be no least value.
+    fn new(
+        vars: &[usize],
+        entries: &[(usize, usize, &Dyadic)],
+        closed: impl Fn(usize) -> bool,
+    ) -> Option<Small> {
+        let mut of = [Dyadic::zero(), Dyadic::zero(), Dyadic::zero()];
+        for &(i, j, c) in entries {
+            let k = if i != j { 2 } else { usize::from(i != vars[0]) };
+            of[k] += c;
+        }
+        let bowl = match vars.len() {
+            1 => of[0].is_positive().then(Dyadic::zero),
+            _ => Some(&(&of[0] * &of[1]).shifted(2) - &(&of[2] * &of[2]))
+                .filter(|det| of[0].is_positive() && det.is_positive()),
+        };
+        // With one side open and a positive square there, the value grows along it for all values
+        // of the other variable.
+        let open: Vec<usize> = (0..vars.len()).filter(|&k| !closed(vars[k])).collect();
+        let held = match open[..] {
+            [] => true,
+            [k] => of[k].is_positive(),
+            _ => bowl.is_some(),
+        };
+        held.then(|| Small {
+            vars: vars.to_vec(),
+            of,
+            bowl,
+        })
+    }
+
+    /// No more than the least of `a t^2 + b t` for `t` between the ends; `None` if there is none.
+    fn on_line(a: &Dyadic, b: &Dyadic, (l, u): &Ends) -> Option<Dyadic> {
+        let at = |t: &Dyadic| &(&(a * t) + b) * t;
+        if a.is_positive() {
+            // The slope at an end says on which side of it the lowest point is.
+            let slope = |t: &Dyadic| &(a * t).shifted(1) + b;
+            return Some(match (l, u) {
+                (Some(l), _) if !slope(l).is_negative() => at(l),
+                (_, Some(u)) if !slope(u).is_positive() => at(u),
+                _ => (-&(b * b)).over_below(&a.shifted(2)),
+            });
+        }
+        Some(at(l.as_ref()?).min(at(u.as_ref()?)))
+    }
+
+    /// No more than the least value of the part and `slope` times the way from a point, `ends`
+    /// being the ways to the ends of the box.
+    fn least(&self, slope: &[Dyadic], ends: &[Ends]) -> Option<Dyadic> {
+        let [a, b, c] = &self.of;
+        if let ([g], [ends]) = (slope, ends) {
+            return Self::on_line(a, g, ends);
+        }
+        let (g, h) = (&slope[0], &slope[1]);
+        if let Some(det) = &self.bowl {
+            // The slope is 0 at `(y, z) / det`.
+            let y = &(c * h) - &(b * g).shifted(1);
+            let z = &(c * g) - &(a * h).shifted(1);
+            let inside = |t: &Dyadic, (l, u): &Ends| {
+                l.as_ref().is_none_or(|l| &(l * det) <= t)
+                    && u.as_ref().is_none_or(|u| t <= &(u * det))
+            };
+            if inside(&y, &ends[0]) && inside(&z, &ends[1]) {
+                return Some((&(g * &y) + &(h * &z)).over_below(&det.shifted(1)));
+            }
+        }
+        let mut least: Option<Dyadic> = None;
+        for (here, other, k) in [(a, b, 0), (b, a, 1)] {
+            for end in [&ends[k].0, &ends[k].1].into_iter().flatten() {
+                let own = &(&(here * end) + &slope[k]) * end;
+                let rest = Self::on_line(other, &(&(c * end) + &slope[1 - k]), &ends[1 - k])?;
+                let v = &own + &rest;
+                least = Some(match least {
+                    Some(w) => w.min(v),
+                    None => v,
+                });
+            }
+        }
+        least
+    }
+}
+
+/// A sum of monomials, each once.
+#[derive(Clone, Default)]
+pub(crate) struct Sum(HashMap<Monomial, Dyadic>);
+
+impl Sum {
+    fn put(&mut self, m: Monomial, by: &Dyadic) {
+        match self.0.entry(m) {
+            Entry::Occupied(mut e) => *e.get_mut() += by,
+            Entry::Vacant(e) => {
+                e.insert(by.clone());
+            }
+        }
+    }
+
+    /// Add `by (p - side)`; `None` where a number of these is no [`Dyadic`].
+    pub(crate) fn add(&mut self, p: &Poly, side: &Q, by: f64) -> Option<()> {
+        let by = Dyadic::of(by)?;
+        for (m, c) in &p.0 {
+            self.put(m.clone(), &(&Dyadic::of_fraction(c)? * &by));
+        }
+        if !side.is_zero() {
+            self.put(vec![], &-&(&Dyadic::of_fraction(side)? * &by));
+        }
+        Some(())
+    }
+}
+
 /// A quadratic function on a box, prepared for its bounds.
 pub(crate) struct Convexified<'a> {
-    terms: Vec<(Monomial, Q)>,
+    /// The function times `over`.
+    terms: Vec<(Monomial, Dyadic)>,
+    over: Option<Dyadic>,
     blocks: Vec<Block>,
+    small: Vec<Small>,
     cost: f64,
     lo: &'a [f64],
     hi: &'a [f64],
@@ -185,35 +318,66 @@ impl<'a> Convexified<'a> {
     /// `None` when a block is too large, or an open variable is in one that is not proven
     /// definite.
     pub(crate) fn new(of: Poly, lo: &'a [f64], hi: &'a [f64]) -> Option<Self> {
+        // What makes every coefficient a `Dyadic`.
+        let mut over = BigInt::one();
+        for c in of.0.values() {
+            let odd = c.denom() >> c.denom().trailing_zeros().unwrap_or(0);
+            if !(&over % &odd).is_zero() {
+                let (mut a, mut b) = (over.clone(), odd.clone());
+                while !b.is_zero() {
+                    (a, b) = (b.clone(), a % b);
+                }
+                over = over / a * odd;
+            }
+        }
+        let by = Q::from_integer(over.clone());
+        let mut sum = Sum::default();
+        for (m, c) in of.0 {
+            sum.0.insert(m, Dyadic::of_fraction(&(c * &by))?);
+        }
+        // Near 1, so that it does not take the numbers out of the doubles.
+        let bits = over.bits() as i64 - 1;
+        let over = (!over.is_one()).then(|| Dyadic::whole(&over).shifted(-bits));
+        if over.is_some() {
+            sum.0.values_mut().for_each(|c| *c = c.shifted(-bits));
+        }
+        Self::of_sum(sum, over, lo, hi)
+    }
+
+    /// [`Self::new`] for `sum`, divided by `over` if there is one.
+    pub(crate) fn of_sum(
+        of: Sum,
+        over: Option<Dyadic>,
+        lo: &'a [f64],
+        hi: &'a [f64],
+    ) -> Option<Self> {
         // A fixed variable is a number, and has no part in `M`.
-        let mut sum = Poly::default();
+        let mut sum = Sum::default();
         for (m, mut c) in of.0 {
             let mut rest = Monomial::new();
             for (j, power) in m {
                 if lo[j] == hi[j] {
-                    let v = exact(lo[j])?;
+                    let v = Dyadic::of(lo[j])?;
                     for _ in 0..power {
-                        c *= &v;
+                        c = &c * &v;
                     }
                 } else {
                     rest.push((j, power));
                 }
             }
-            sum.add(rest, c);
+            sum.put(rest, &c);
         }
-        let mut terms: Vec<(Monomial, Q)> = sum.0.into_iter().collect();
+        let all = sum.0.into_iter().filter(|(_, c)| !c.is_zero());
+        let mut terms: Vec<(Monomial, Dyadic)> = all.collect();
         terms.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut entries: Vec<(usize, usize, f64)> = Vec::new();
+        let mut entries: Vec<(usize, usize, &Dyadic)> = Vec::new();
         for (m, c) in &terms {
             match m[..] {
                 [] | [(_, 1)] => {}
-                [(j, 2)] => entries.push((j, j, near(c))),
-                [(i, 1), (j, 1)] => entries.push((i, j, near(c))),
+                [(j, 2)] => entries.push((j, j, c)),
+                [(i, 1), (j, 1)] => entries.push((i, j, c)),
                 _ => return None,
             }
-        }
-        if entries.iter().any(|e| !e.2.is_finite()) {
-            return None;
         }
         // Union by the smaller name.
         let mut root: BTreeMap<usize, usize> = BTreeMap::new();
@@ -238,19 +402,29 @@ impl<'a> Convexified<'a> {
         for j in all {
             groups.entry(find(&mut root, j)).or_default().push(j);
         }
-        let mut own: BTreeMap<usize, Vec<(usize, usize, f64)>> = BTreeMap::new();
+        let mut own: BTreeMap<usize, Vec<(usize, usize, &Dyadic)>> = BTreeMap::new();
         for e in entries {
             own.entry(find(&mut root, e.0)).or_default().push(e);
         }
         let mut blocks = Vec::with_capacity(groups.len());
+        let mut small = Vec::new();
         for (name, vars) in groups {
-            blocks.push(Block::new(vars, &own[&name], lo, hi)?);
+            if vars.len() <= 2 {
+                let closed = |j: usize| finite(lo[j]).is_some() && finite(hi[j]).is_some();
+                small.push(Small::new(&vars, &own[&name], closed)?);
+                continue;
+            }
+            let rounded = own[&name].iter().map(|&(i, j, c)| (i, j, c.near()));
+            let rounded: Vec<_> = rounded.collect();
+            blocks.push(Block::new(vars, &rounded, lo, hi)?);
         }
         let cost: f64 = blocks.iter().map(|b| b.cost).sum();
         Some(Convexified {
             cost: (cost * (1.0 + 2.0 * (blocks.len() + 1) as f64 * U)).next_up(),
             terms,
+            over,
             blocks,
+            small,
             lo,
             hi,
         })
@@ -273,44 +447,62 @@ impl<'a> Convexified<'a> {
         first.max(self.at(&better))
     }
 
-    /// The least value on the box of the tangent at `s`, a point of it, less the cost.
+    /// The least value on the box of the tangent at `s`, a point of it, less the cost, and of
+    /// the small blocks as they are.
     fn at(&self, s: &[f64]) -> f64 {
-        let mut value = Q::zero();
-        let mut slope: BTreeMap<usize, Q> = BTreeMap::new();
-        let mut point: BTreeMap<usize, Q> = BTreeMap::new();
+        self.value_at(s)
+            .map_or(f64::NEG_INFINITY, |v| match &self.over {
+                Some(by) => v.over_below(by).below(),
+                None => v.below(),
+            })
+    }
+
+    fn value_at(&self, s: &[f64]) -> Option<Dyadic> {
+        let mut value = Dyadic::zero();
+        let mut slope: BTreeMap<usize, Dyadic> = BTreeMap::new();
+        let mut point: HashMap<usize, Dyadic> = HashMap::new();
         for (m, _) in &self.terms {
             for &(j, _) in m {
-                if let std::collections::btree_map::Entry::Vacant(e) = point.entry(j) {
-                    let Some(v) = exact(s[j]) else {
-                        return f64::NEG_INFINITY;
-                    };
-                    e.insert(v);
+                if let Entry::Vacant(e) = point.entry(j) {
+                    e.insert(Dyadic::of(s[j])?);
                 }
             }
         }
-        let mut add = |j: usize, by: Q| *slope.entry(j).or_insert_with(Q::zero) += by;
+        let mut add = |j: usize, by: &Dyadic| *slope.entry(j).or_insert_with(Dyadic::zero) += by;
         for (m, c) in &self.terms {
             match m[..] {
                 [] => value += c,
                 [(j, 1)] => {
-                    value += c * &point[&j];
-                    add(j, c.clone());
+                    value += &(c * &point[&j]);
+                    add(j, c);
                 }
                 [(j, _)] => {
                     let half = c * &point[&j];
-                    value += &half * &point[&j];
-                    add(j, &half + &half);
+                    value += &(&half * &point[&j]);
+                    add(j, &half.shifted(1));
                 }
                 [(i, _), (j, _)] => {
                     let (a, b) = (c * &point[&j], c * &point[&i]);
-                    value += &a * &point[&i];
-                    add(i, a);
-                    add(j, b);
+                    value += &(&a * &point[&i]);
+                    add(i, &a);
+                    add(j, &b);
                 }
                 _ => unreachable!("no higher degree is taken"),
             }
         }
-        let curve: BTreeMap<usize, f64> = (self.blocks.iter())
+        let to = |end: f64, j: &usize| {
+            let end = Some(end).filter(|v| v.abs() < 1e20).and_then(Dyadic::of)?;
+            Some(&end - &point[j])
+        };
+        for block in &self.small {
+            let (mut own, mut ends) = (Vec::with_capacity(2), Vec::with_capacity(2));
+            for j in &block.vars {
+                own.push(slope.remove(j).unwrap_or_else(Dyadic::zero));
+                ends.push((to(self.lo[*j], j), to(self.hi[*j], j)));
+            }
+            value += &block.least(&own, &ends)?;
+        }
+        let curve: HashMap<usize, f64> = (self.blocks.iter())
             .flat_map(|b| b.vars.iter().copied().zip(b.curve.iter().copied()))
             .filter(|c| c.1 > 0.0)
             .collect();
@@ -323,19 +515,17 @@ impl<'a> Convexified<'a> {
             } else {
                 self.hi[j]
             };
-            let line = finite(end).map(|end| &g * (end - &point[&j]));
+            let line = to(end, &j).map(|way| &g * &way);
             // `g t + e t^2 >= -g^2 / 4e`
-            let bowl = (curve.get(&j).and_then(|&e| exact(e)))
-                .map(|e| -(&g * &g) / (e * Q::from_integer(4.into())));
-            value += match (line, bowl) {
+            let bowl = (curve.get(&j).and_then(|&e| Dyadic::of(e)))
+                .map(|e| (-&(&g * &g)).over_below(&e.shifted(2)));
+            value += &match (line, bowl) {
                 (Some(a), Some(b)) => a.max(b),
                 (Some(a), None) | (None, Some(a)) => a,
-                (None, None) => return f64::NEG_INFINITY,
+                (None, None) => return None,
             };
         }
-        let v = near(&value);
-        let v = v - 4.0 * U * v.abs();
-        (v - self.cost).next_down()
+        Some(&value - &Dyadic::of(self.cost)?)
     }
 
     /// A point from `s` towards the least value of the function, by Newton steps with the
@@ -344,7 +534,7 @@ impl<'a> Convexified<'a> {
         let mut linear: BTreeMap<usize, f64> = BTreeMap::new();
         for (m, c) in &self.terms {
             if let [(j, 1)] = m[..] {
-                linear.insert(j, near(c));
+                linear.insert(j, c.near());
             }
         }
         for b in self.blocks.iter().filter(|b| b.vars.len() <= MAX_POLISHED) {
@@ -505,6 +695,47 @@ mod tests {
         assert!(compared > 200 && tight > 10, "{compared} {tight}");
     }
 
+    /// One and two variables with any curvature: the least value on a grid is no lower than the
+    /// bound and close to it, also with factors that are no doubles.
+    #[test]
+    fn small_blocks_are_exact() {
+        let state = &mut 88172645463325252u64;
+        let mut compared = 0;
+        for case in 0..400 {
+            let n = 1 + case % 2;
+            let mut any = || exact((20.0 * random(state)).round() - 10.0).unwrap();
+            let third = exact([1.0, 3.0, 7.0][case % 3]).unwrap();
+            let mut p = Poly::constant(any() / &third);
+            for j in 0..n {
+                p.add(vec![(j, 2)], any() / &third);
+                p.add(vec![(j, 1)], any());
+            }
+            if n == 2 {
+                p.add(vec![(0, 1), (1, 1)], any() / &third);
+            }
+            let (lo, hi) = (vec![-1.0; n], vec![2.0; n]);
+            let f = Convexified::new(p.clone(), &lo, &hi).unwrap();
+            let value = |x: &[f64]| -> f64 {
+                let of = |m: &Monomial| m.iter().map(|t| x[t.0].powi(t.1 as i32)).product::<f64>();
+                p.0.iter().map(|(m, c)| near(c) * of(m)).sum()
+            };
+            let at = |k: usize| -1.0 + 3.0 * k as f64 / 150.0;
+            let mut best = f64::INFINITY;
+            for i in 0..=150 {
+                for j in 0..=if n == 2 { 150 } else { 0 } {
+                    best = best.min(value(&[at(i), at(j)][..n]));
+                }
+            }
+            let s: Vec<f64> = (0..n).map(|_| -1.0 + 3.0 * random(state)).collect();
+            let bound = f.least(&s);
+            assert!(bound <= best + 1e-12, "{bound} {best}");
+            // Half a step of 0.02 in each variable, where the slope is 0 or along an edge.
+            assert!(best - bound < 30.0 * 2.0 * 1e-4, "{bound} {best} {case}");
+            compared += 1;
+        }
+        assert_eq!(compared, 400);
+    }
+
     #[test]
     fn a_saddle_costs_what_it_can_be_worth() {
         // x y on [-1, 1]^2 is at least -1, and with an open box has no least value.
@@ -512,7 +743,14 @@ mod tests {
         p.add(vec![(0, 1), (1, 1)], exact(1.0).unwrap());
         let f = Convexified::new(p.clone(), &[-1.0; 2], &[1.0; 2]).unwrap();
         let b = f.least(&[0.0; 2]);
-        assert!((-5.0..=-1.0).contains(&b), "{b}");
+        assert!((-1.0 - 1e-15..=-1.0).contains(&b), "{b}");
+        // With a third variable it is one block, and pays for its shift: 1 for each variable in units
+        // of the box, where the least eigenvalue is `-2 sqrt(2)`, found to a fifth.
+        let mut three = p.clone();
+        three.add(vec![(1, 1), (2, 1)], exact(1.0).unwrap());
+        let f = Convexified::new(three, &[-1.0; 3], &[1.0; 3]).unwrap();
+        let b = f.least(&[0.0; 3]);
+        assert!((-10.2..=-2.0).contains(&b), "{b}");
         assert!(Convexified::new(p, &[-1.0; 2], &[1.0, f64::INFINITY]).is_none());
     }
 }

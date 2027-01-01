@@ -790,7 +790,7 @@ fn breakpoints_stop_where_they_say() {
     let says = [
         "break 5",
         "tbreak 9",
-        "break if gap<=0.3 and depth>=3",
+        "break if gap<=0.3 && depth>=3",
         "break var x5",
         "break",
         "continue",
@@ -813,7 +813,7 @@ fn breakpoints_stop_where_they_say() {
     assert!(
         reasons
             .iter()
-            .any(|r| r.contains("condition: ") || r.contains("split of x5")),
+            .any(|r| r.contains("condition: gap<=0.3 && depth>=3")),
         "{reasons:?}"
     );
 }

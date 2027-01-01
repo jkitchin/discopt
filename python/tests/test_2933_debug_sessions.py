@@ -152,23 +152,23 @@ def test_no_command_waits_without_an_end(server):
 @rust
 def test_pictures_have_text_numbers_and_a_page(server, tmp_path):
     trace = tmp_path / "run.jsonl"
-    start = server.start(path=str(DATA / "nvs05.nl"), max_nodes=300, trace=str(trace))
+    start = server.start(path=str(DATA / "nvs05.nl"), max_nodes=200, trace=str(trace))
     sid = start["session_id"]
     assert server.command(sid, "continue", timeout=60)["outcome"] == "over"
     small = server.viz(sid, "branching", page=True)
     assert small["ok"] and small["output"] and small["data"]["view"] == "branching"
     assert Path(small["page"]).read_text().startswith("<!doctype html>")
-    # A tree of 300 nodes is cut, and the whole of it is in a file.
+    # A tree of 200 nodes is cut, and the whole of it is in a file.
     tree = server.viz(sid, "tree")
     assert len(json.dumps(tree["data"])) <= sessions.DATA_CHARS
     assert tree["truncated"], tree
     whole = json.loads(Path(tree["full"]).read_text())
-    assert len(whole["data"]["nodes"]) == 300 > len(tree["data"]["nodes"])
+    assert len(whole["data"]["nodes"]) == 200 > len(tree["data"]["nodes"])
     assert not server.viz(sid, "nothing")["ok"]
     server.close(sid)
     # The trace answers like the solve.
     again = server.start(replay=str(trace))
-    assert again["state"] == "over" and again["at"]["nodes"] == 300
+    assert again["state"] == "over" and again["at"]["nodes"] == 200
     sid = again["session_id"]
     assert server.viz(sid, "branching")["data"] == small["data"]
     assert server.command(sid, "print node 7")["data"]["id"] == 7

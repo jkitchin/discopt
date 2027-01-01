@@ -893,7 +893,9 @@ mod tests {
         let mut m = Model::new();
         let x = m.add_var(VarType::Continuous, -1.0, 1.0).unwrap();
         m.set_objective(Minimize, -1.0 * x * x).unwrap();
-        let s = crate::solve(&whole(&m), &SolveOptions::default()).unwrap();
+        let mut opts = SolveOptions::default();
+        opts.extra.pairs = false; // which needs no node for it
+        let s = crate::solve(&whole(&m), &opts).unwrap();
         assert_eq!((s.status, s.nodes), (SolveStatus::Optimal, 2));
         assert_eq!(s.objective, Some(-1.0));
     }

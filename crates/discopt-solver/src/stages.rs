@@ -401,7 +401,9 @@ fn parts(arena: &ExprArena, (t, on): &Read, control: &[bool]) -> Option<Part> {
 }
 
 impl Chain {
-    fn of(model: &ModelRepr) -> Option<Chain> {
+    /// The first that there is; a model can have as many starts as it has stages, and each is tried
+    /// until the `deadline`.
+    fn of(model: &ModelRepr, deadline: Option<Instant>) -> Option<Chain> {
         if !model.variables.iter().all(|v| v.size == 1) {
             return None;
         }
@@ -440,6 +442,7 @@ impl Chain {
         (tried[0].iter().chain(second)).find_map(|side| {
             let equations = Equations::new(&kept, |j| side[j].map(|control| !control));
             (equations.starts().iter())
+                .take_while(|_| !clock::over(deadline))
                 .filter_map(|start| equations.grown(start))
                 .find_map(|stages| Chain::from(model, all, &stages))
         })
@@ -1317,10 +1320,10 @@ pub(crate) fn solve(
         return None;
     }
     let started = Instant::now();
-    let mut chain = Chain::of(model)?;
-    let _part = within("a chain of stages");
     let share = opts.time_limit.map(|t| clock::budget(t / SHARE));
     let deadline = share.and_then(|t| started.checked_add(t));
+    let mut chain = Chain::of(model, deadline)?;
+    let _part = within("a chain of stages");
     let sign = match model.objective_sense {
         ObjectiveSense::Minimize => 1.0,
         ObjectiveSense::Maximize => -1.0,
@@ -1457,6 +1460,8 @@ pub(crate) fn solve(
     // A point that misses a row by the tolerance can be a little better than all that do not.
     let bound = value.map_or(bound, |v| bound.min(v));
     found.bound = bound.is_finite().then_some(sign * bound);
+    // The rounds are finer and finer tables for all of the box, and no branches.
+    (found.root_bound, found.root_at) = (found.bound, Some(Instant::now()));
     found.nodes += rounds;
     Some(found)
 }
@@ -1691,7 +1696,7 @@ mod tests {
             ] {
                 let kind = (d, 7, rule);
                 let m = whole(&made(&mut r, kind, control, (sense, f64::INFINITY)));
-                let chain = Chain::of(&m).unwrap_or_else(|| panic!("no chain: {kind:?}"));
+                let chain = Chain::of(&m, None).unwrap_or_else(|| panic!("no chain: {kind:?}"));
                 let states: usize = chain.stages.iter().map(|s| s.states.len()).sum();
                 assert_eq!((states, chain.left.len()), (7 * d, 0));
                 let (of_tables, narrow) = check(&chain, &m, &mut r);
@@ -1712,7 +1717,7 @@ mod tests {
         for (d, rule) in [1, 2].into_iter().flat_map(|d| RULES.map(|rule| (d, rule))) {
             let free = (Minimize, f64::INFINITY);
             let m = whole(&made(&mut r, (d, 6, rule), VarType::Binary, free));
-            let chain = Chain::of(&m).unwrap();
+            let chain = Chain::of(&m, None).unwrap();
             let mut best = f64::INFINITY;
             for all in 0..1usize << 7 {
                 let mut k = 0;
@@ -1752,6 +1757,7 @@ mod tests {
             let (s, without) = (of(true), of(false));
             assert_eq!(s.status, SolveStatus::Optimal, "{rule:?}");
             assert_eq!(s.method, SolveMethod::Decomposition);
+            assert!(s.root_bound == s.bound && s.root_at.is_some());
             let (a, b) = (s.objective.unwrap(), without.objective.unwrap());
             let sign = if sense == Minimize { 1.0 } else { -1.0 };
             assert!(sign * s.bound.unwrap() <= sign * b + 1e-9);
@@ -1772,7 +1778,7 @@ mod tests {
                 VarType::Continuous,
                 (Minimize, f64::INFINITY),
             ));
-            let chain = Chain::of(&m).unwrap();
+            let chain = Chain::of(&m, None).unwrap();
             let x = point(&chain, &m, |v| 0.5 * (v.lb[0] + v.ub[0]));
             let path = chain.path(&m.arena, &x).unwrap();
             let units = chain.units(&path);
@@ -1822,7 +1828,7 @@ mod tests {
                 let first = all.next().unwrap();
                 all.fold(first, |a, b| a + b)
             };
-            let chain = Chain::of(&whole(&model)).unwrap();
+            let chain = Chain::of(&whole(&model), None).unwrap();
             let controls: Vec<usize> = chain.stages.iter().filter_map(|s| s.control).collect();
             let last = chain.stages.last().unwrap().states[0];
             // A budget, which reads every stage, and a row that only reads the last.
@@ -1833,7 +1839,7 @@ mod tests {
                 .add_constraint(0.2, 1.0 * vars[last], f64::INFINITY)
                 .unwrap();
             let m = whole(&model);
-            let mut chain = Chain::of(&m).unwrap();
+            let mut chain = Chain::of(&m, None).unwrap();
             let n = m.n_vars;
             let mut some = |n: usize| (0..n).map(|_| r.within(-0.1, 0.1)).collect::<Vec<_>>();
             let duals = Duals {
@@ -1903,7 +1909,7 @@ mod tests {
             let found = solve(&m, &opts(), &mut PounceLocal::new(&m).unwrap()).unwrap();
             let (x, value) = (found.x.unwrap(), found.objective.unwrap());
             assert!(found.bound.unwrap() >= value);
-            let chain = Chain::of(&m).unwrap();
+            let chain = Chain::of(&m, None).unwrap();
             assert!(chain.held(&m, &x));
             let path = chain.path(&m.arena, &x).unwrap();
             let moves = chain.moves(&m, 200, None).unwrap();
@@ -1930,13 +1936,13 @@ mod tests {
             let mut r = Random(4);
             let (mut m, vars) = system(&mut r, (1, 6, Rule::Forward), VarType::Continuous, free);
             change(&mut m, &vars);
-            Chain::of(&whole(&m)).is_some()
+            Chain::of(&whole(&m), None).is_some()
         };
         assert!(of(&|_, _| {}));
         let chain = {
             let mut r = Random(4);
             let m = made(&mut r, (1, 6, Rule::Forward), VarType::Continuous, free);
-            Chain::of(&whole(&m)).unwrap()
+            Chain::of(&whole(&m), None).unwrap()
         };
         let state = |k: usize| chain.stages[k].states[0];
         let control = |k: usize| chain.stages[k].control.unwrap();
@@ -1957,6 +1963,6 @@ mod tests {
         assert!(of(&|m, x| m.set_objective(Minimize, x[u] * x[a]).unwrap()));
         // Two stages, and three numbers between two stages.
         let short = made(&mut r, (1, 2, Rule::Forward), VarType::Continuous, free);
-        assert!(Chain::of(&whole(&short)).is_none());
+        assert!(Chain::of(&whole(&short), None).is_none());
     }
 }

@@ -760,6 +760,18 @@ pub struct Extra {
     /// these narrower ends of their own (`docs/dev/performance/3042-ratios.md`). Read by the
     /// solver crate.
     pub ratios: bool,
+    /// A continuous quadratic model in which no product joins more than two variables is tried with
+    /// one local solve and the exact least value of its Lagrangian
+    /// (`docs/dev/performance/3049-pairs.md`). Read by the solver crate.
+    pub pairs: bool,
+    /// A model whose cost weighs a running sum by what one row adds up, such as the height of a
+    /// chain by its length, gets its bound from a table over one number
+    /// (`docs/dev/performance/3049-running-sums.md`). Read by the solver crate.
+    pub running_sums: bool,
+    /// A continuous model of at most 400 variables is tried with one local solve and a matrix that
+    /// shows whether any point of the box can be better
+    /// (`docs/dev/performance/3049-second-order.md`). Read by the solver crate.
+    pub second_order: bool,
 }
 
 impl Default for Extra {
@@ -782,13 +794,16 @@ impl Default for Extra {
             timestep: true,
             stages: true,
             ratios: true,
+            pairs: true,
+            running_sums: true,
+            second_order: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 17] = [
+    pub const NAMES: [&'static str; 20] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -806,6 +821,9 @@ impl Extra {
         "timestep",
         "stages",
         "ratios",
+        "pairs",
+        "running_sums",
+        "second_order",
     ];
 
     /// The switch of the method called `name`.
@@ -828,6 +846,9 @@ impl Extra {
             "timestep" => Some(&mut self.timestep),
             "stages" => Some(&mut self.stages),
             "ratios" => Some(&mut self.ratios),
+            "pairs" => Some(&mut self.pairs),
+            "running_sums" => Some(&mut self.running_sums),
+            "second_order" => Some(&mut self.second_order),
             _ => None,
         }
     }

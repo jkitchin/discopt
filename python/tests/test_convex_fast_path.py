@@ -86,6 +86,19 @@ class TestConvexFastPathDetection:
         assert result.node_count == 0
 
 
+def _assert_proved_as_nonconvex(result):
+    """The nonconvex class has it, with a bound on the right side of the value.
+
+    Not that it branches: the least value of a quadratic over each pair of variables is exact, so
+    a quadratic model without rows is proved at the root (``docs/dev/performance/3049-pairs.md``).
+    """
+    assert result.algorithm_route.startswith("rust-spatial")
+    assert result.gap_certified is True
+    # The value is 1 in size, and the minimum of the one model and the maximum of the other.
+    assert 1.0 <= abs(result.bound) <= 1.0 + 1e-6
+    assert result.root_bound == result.bound
+
+
 class TestNonconvexContinuousSpatialRegressions:
     """Regression tests for nonconvex pure-continuous spatial dispatch."""
 
@@ -121,7 +134,7 @@ class TestNonconvexContinuousSpatialRegressions:
         assert result.convex_fast_path is False
         assert result.objective == pytest.approx(-1.0, abs=1e-6)
         assert abs(float(result.value(x))) == pytest.approx(1.0, abs=1e-6)
-        assert result.node_count > 0
+        _assert_proved_as_nonconvex(result)
 
     def test_nonconvex_continuous_qp_maximize_uses_spatial_bb(self):
         m = Model("nonconvex_qp_max")
@@ -134,6 +147,24 @@ class TestNonconvexContinuousSpatialRegressions:
         assert result.convex_fast_path is False
         assert result.objective == pytest.approx(1.0, abs=1e-6)
         assert abs(float(result.value(x))) == pytest.approx(1.0, abs=1e-6)
+        _assert_proved_as_nonconvex(result)
+
+    def test_nonconvex_continuous_nlp_uses_spatial_bb(self):
+        """A model that no single local solve proves: the spatial search has to branch."""
+        m = Model("two_waves")
+        x = m.continuous("x", lb=-3.0, ub=3.0)
+        y = m.continuous("y", lb=-3.0, ub=3.0)
+        m.minimize(dm.sin(3.0 * x) * y + 0.1 * (x - y) ** 2)
+
+        result = m.solve(time_limit=30.0)
+
+        assert result.status == "optimal"
+        assert result.convex_fast_path is False
+        t = np.linspace(-3.0, 3.0, 1201)
+        xs, ys = np.meshgrid(t, t)
+        grid = float((np.sin(3.0 * xs) * ys + 0.1 * (xs - ys) ** 2).min())
+        assert result.bound <= grid + 1e-9
+        assert result.objective == pytest.approx(grid, abs=1e-3)
         assert result.node_count > 0
 
     def test_skip_convex_check_nonconvex_continuous_qp_minimize_uses_spatial_bb(self):

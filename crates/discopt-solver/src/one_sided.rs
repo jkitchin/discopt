@@ -131,8 +131,8 @@ pub(crate) fn solve(
     }
     if let Some(log) = &opts.log {
         log.line(&format!(
-            "the convex sides of the rows alone: bound {:.9e}, best point {value:.9e}",
-            found.bound.unwrap_or(f64::NAN)
+            "the convex sides of the rows alone: bound {}, best point {value:.9e}",
+            crate::shown(found.bound)
         ));
     }
     if closed(found.bound) {

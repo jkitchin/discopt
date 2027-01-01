@@ -34,6 +34,7 @@ mod cuts_tests;
 mod debug_tests;
 mod direct;
 mod disjunct;
+mod dyadic;
 mod eliminate;
 mod exact_sums;
 #[cfg(test)]
@@ -71,6 +72,7 @@ mod once;
 mod one_sided;
 mod outer;
 mod outer_point;
+mod pairs;
 mod pieces;
 mod piecewise;
 mod polar;
@@ -82,10 +84,13 @@ mod products;
 mod program;
 mod ranging;
 mod ratios;
+mod reach;
 mod relaxation;
 mod rewrite;
 mod routes;
+mod running;
 mod scale;
+mod second_order;
 mod separate;
 mod shares;
 mod shrink;
@@ -101,6 +106,7 @@ mod tasks;
 mod thin;
 mod through;
 mod timestep;
+mod twins;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -250,6 +256,10 @@ pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     own.extra.shrink &= !summed.loose && summed.off == 0.0;
     let mut answer = search(model, &own);
     if let Ok(s) = &mut answer {
+        // Without a branch the bound is the one of the root, whichever method found it.
+        if s.nodes == 0 && s.root_bound.is_none() && s.status != SolveStatus::Unbounded {
+            (s.root_bound, s.root_at) = (s.bound, s.bound.map(|_| Instant::now()));
+        }
         as_given(s, given, &summed, opts);
     }
     if let Ok(s) = &mut answer {
@@ -1350,6 +1360,29 @@ fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
 
 fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    // Before anything that reads all of a large model again.
+    if let Some(first) = pairs::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.pairs = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
+    if let Some(first) = running::solve(model, &remaining(opts, started)) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.running_sums = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
     if let Some(first) = made_smaller(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -1361,11 +1394,41 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
             search_nonlinear(model, &whole)
         }));
     }
+    // After it, so that it has the fewest variables that there are.
+    if let Some(first) = second_order::solve(model, &remaining(opts, started)) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.second_order = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
     let opts = &remaining(opts, started);
     if let Some(found) = fewer_columns(model, opts) {
         return Ok(found);
     }
     search_as_is(model, &remaining(opts, started), true)
+}
+
+/// Most iterations of a local solve for a proof by its multipliers. All such proofs on MINLPLib are
+/// found with these, and a model without a feasible point can take far more for nothing.
+const BRIEF: usize = 100;
+
+/// A bound in a line of the log.
+fn shown(bound: Option<f64>) -> String {
+    bound.map_or_else(|| "none".into(), |b| format!("{b:.9e}"))
+}
+
+/// The options of the local solver for one solve that is worth a few iterations.
+fn briefly(opts: &SolveOptions) -> Vec<(String, String)> {
+    let mut options = opts.local_options.clone();
+    if !options.iter().any(|o| o.0 == "max_iter") {
+        options.push(("max_iter".into(), BRIEF.to_string()));
+    }
+    options
 }
 
 /// The search on the model that [`Small`] makes of it; `None` where it makes none, or where the
@@ -1584,10 +1647,21 @@ fn search_as_is(
     opts: &SolveOptions,
     rewrite: bool,
 ) -> Result<Solution, BuildRefusal> {
+    search_with(model, None, opts, rewrite)
+}
+
+/// [`search_as_is`], with a form of `model` that the local solver is to read, if that is another:
+/// with the same variables and a row for each of its rows.
+fn search_with(
+    model: &ModelRepr,
+    for_local: Option<&ModelRepr>,
+    opts: &SolveOptions,
+    rewrite: bool,
+) -> Result<Solution, BuildRefusal> {
     check_nesting(model)?;
     let started = Instant::now();
     let refusal = |kind| move |detail| BuildRefusal { kind, detail };
-    let mut local = PounceLocal::new(model)
+    let mut local = PounceLocal::new(for_local.unwrap_or(model))
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
         .map_err(refusal(RefusalKind::Option))?;
@@ -1796,8 +1870,14 @@ fn then_search(
         first.status = SolveStatus::NodeLimit;
         return first;
     }
-    let Ok(second) = second(&rest) else {
-        return first;
+    let second = match second(&rest) {
+        Ok(second) => second,
+        Err(why) => {
+            if why.kind == RefusalKind::Deadline && first.status == SolveStatus::Unresolved {
+                first.status = SolveStatus::TimeLimit;
+            }
+            return first;
+        }
     };
     let mut both = combine(first, second, sense);
     // The bound of the one may meet the point of the other.
@@ -1847,10 +1927,30 @@ fn by_the_tree(
     let Some(other) = Rewritten::of(model, deadline) else {
         return spatial(model, &remaining(opts, started), local);
     };
+    // Rows as they were can close a side that the shorter ones leave open. The box is for the
+    // variables of `model` alone: a point of it that is best is there, and with the values of the
+    // other columns it is one of the rewritten model. What those stand for may not be the same in
+    // two rewritten models, even if they have as many.
+    let mut rest = remaining(opts, started);
+    let found = (other.is_shorter()).then(|| closed_sides(model, &rest));
+    let narrow = found.flatten().map(|found| {
+        let (boxed, moved) = on_box(model, found, rest.clone());
+        rest = SolveOptions {
+            time_limit: remaining(opts, started).time_limit,
+            ..moved
+        };
+        let mut own = other.model().clone();
+        for (v, w) in own.variables.iter_mut().zip(&boxed.variables) {
+            (v.lb[0], v.ub[0]) = (v.lb[0].max(w.lb[0]), v.ub[0].min(w.ub[0]));
+        }
+        own
+    });
     // A number of the rewritten model may be too large for the search.
-    let rest = other.with_points(remaining(opts, started));
+    let rest = other.with_points(rest);
     let part = (within("rewritten"), other.stands_for(model));
-    let found = search_as_is(other.model(), &rest, false);
+    let _form = (narrow.as_ref()).map(|own| stands_as_it_is(own, other.model()));
+    let own = narrow.as_ref().unwrap_or(other.model());
+    let found = search_with(own, other.for_local(), &rest, false);
     drop(part);
     match found {
         Ok(found) => Ok(other.judge(found, opts, deadline)),
@@ -2243,6 +2343,26 @@ mod tests {
     }
 
     /// Every method says when it knew the bound of its root, and none after its end.
+    #[test]
+    fn a_bound_without_a_branch_is_the_one_of_the_root() {
+        // By every pair of variables, and by the second derivatives.
+        for power in [2.0, 4.0] {
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.1, 2.0).unwrap();
+            let cost = match power {
+                2.0 => -1.0 * x.pow(2.0),
+                _ => x.pow(4.0) - x.pow(2.0),
+            };
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let began = Instant::now();
+            let s = solve(&model, &SolveOptions::default()).unwrap();
+            assert_eq!((s.status, s.nodes), (SolveStatus::Optimal, 0));
+            assert!(s.bound.is_some() && s.root_bound == s.bound, "{power}");
+            assert!(s.root_time(began).is_some_and(|t| t <= began.elapsed()));
+        }
+    }
+
     #[test]
     fn the_time_of_the_root_is_known() {
         let sin = |x: Var| (3.0 * x).sin();
