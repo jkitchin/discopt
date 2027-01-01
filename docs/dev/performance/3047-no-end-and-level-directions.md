@@ -41,7 +41,7 @@ once it has no bound at the root, and again after 20 nodes without one (`SolveOp
 nothing. One whose root has none pays about 8 ms, and the whole look is limited to 1/20 of the time and 0.5 s.
 
 **No change elsewhere.** 186 `.nl` models of `python/tests/data` with `time_limit=2 deterministic=1 threads=1`: every model that ends
-before the limit has the same status, objective, bound and nodes, 19.9 s and 19.6 s together. None of them uses the new parts.
+before the limit has the same status, objective, bound and nodes, 18.6 s and 18.8 s together. None of them uses the new parts.
 
 **What stays open.** Decimal data over unbounded integers, where 0.1 and 1/3 tie only nearly in the numbers stored (seeds 134, 170,
 100044). `tan(x)` at its pole. Equations that are nonlinear in every column that could follow. A nonconvex model that is bounded, but

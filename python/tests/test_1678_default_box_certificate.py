@@ -9,8 +9,9 @@ problem is unbounded (``z = 0``, ``x -> -inf``): a false certificate.
 The contract now:
 
 * the default box means "no bound". An LP/MILP that runs off along it is proved
-  ``unbounded``. Any other result whose point sits on it is ``feasible`` with no
-  dual bound, never ``optimal``, and a warning names the variable.
+  ``unbounded``, and so is a nonlinear model by the Rust solver. Any other result
+  whose point sits on it is ``feasible`` with no dual bound, never ``optimal``, and
+  a warning names the variable.
 * a bound the user *wrote*, however large (``1e17``, ``9.9e19``), is honoured as
   posed, so the corner certificate of #850 still stands for it.
 * models whose answer does not touch the default box are unaffected.
@@ -71,7 +72,21 @@ def _max_nlp():
     return m
 
 
-@pytest.mark.parametrize("build", [_nlp_1678, _minlp, _nonconvex_qp, _max_nlp])
+_RUNS_OFF = [_nlp_1678, _minlp, _nonconvex_qp, _max_nlp]
+
+
+@pytest.mark.parametrize("build", _RUNS_OFF)
+def test_a_model_that_runs_off_is_unbounded(build):
+    """The Rust solver proves it, by a direction in exact arithmetic."""
+    r, msgs = _solve(build())
+    assert r.status == "unbounded", (r.status, r.objective, r.bound)
+    assert r.bound is None and not r.gap_certified
+    assert r.solver_stats.get("certificate/default_box_withheld") is None
+    assert not any(_MATCH in m for m in msgs), msgs
+
+
+@pytest.mark.usefixtures("python_routes")
+@pytest.mark.parametrize("build", _RUNS_OFF)
 def test_no_certificate_on_the_default_box(build):
     r, msgs = _solve(build())
     assert r.status != "optimal", (r.status, r.objective, r.bound)

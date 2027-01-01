@@ -42,6 +42,7 @@ def test_requested_abs_gap_is_reached(atol):
         assert r.objective - r.bound <= atol + 1e-15
 
 
+@pytest.mark.usefixtures("python_routes")
 def test_failed_refinement_keeps_the_bound_without_certifying(monkeypatch):
     # Disable every refinement: only the first tangent bound (-1.25e-9) exists.
     monkeypatch.setattr(solver_mod, "_newton_support_points", lambda *a, **k: [])

@@ -58,16 +58,19 @@ pub(crate) struct Level {
     back: Arc<Back>,
 }
 
+/// Entries by column or row.
+type Entries = Vec<(usize, f64)>;
+
 /// The way between the points of the two.
 struct Back {
     /// The columns fixed at 0 or taken down to fewer values, each with that number, 0 for a fixed
     /// one, and the step that does it: 1 in the first case. In this order.
-    steps: Vec<(usize, f64, Vec<(usize, f64)>)>,
+    steps: Vec<(usize, f64, Entries)>,
     /// The direction of the rows that were left out, whole in the integers.
-    up: Vec<(usize, f64)>,
+    up: Entries,
     /// These rows, each with what its body gains along that, and the same for bounds.
-    rows: Vec<(usize, f64)>,
-    bounds: Vec<(usize, f64)>,
+    rows: Entries,
+    bounds: Entries,
 }
 
 /// A column written by others, by column: what [`eliminate`] finds.
@@ -560,7 +563,7 @@ mod tests {
         }
         let mut objective = sum(&cost, &x);
         if r.below(2) == 0 {
-            objective = objective + sum(&square, &x).pow(2.0);
+            objective += sum(&square, &x).pow(2.0);
         }
         m.set_objective(ObjectiveSense::Minimize, objective)
             .unwrap();

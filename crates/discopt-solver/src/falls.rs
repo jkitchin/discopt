@@ -50,8 +50,9 @@ pub(crate) fn is_judged() -> bool {
 const SHARE: u32 = 20;
 const MOST: Duration = Duration::from_secs(1);
 
-/// The answer for a model that has such a direction: a point of it, or that it has none. `None` where no direction is found, or no point that the model accepts, and
-/// while someone judges the points ([`asks_on_the_way`]).
+/// The answer for a model that has such a direction: a point of it, or that it has none. `None`
+/// where no direction is found, or no point that the model accepts, and while someone judges the
+/// points ([`asks_on_the_way`]).
 pub(crate) fn no_end(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
     let started = Instant::now();
     if opts.judge.is_some() || JUDGED.get() {

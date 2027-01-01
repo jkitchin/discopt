@@ -121,8 +121,9 @@ def test_a_divisor_next_to_0_is_no_crash(options):
 
 def test_a_term_past_the_lp_infinity_goes_to_the_route_that_can():
     """``1 / (k (1 + x**2))`` is past 1e20 in every box, so the Rust tree has no envelope of it
-    at any node. The default route leaves it to one that has; ``solver="rust"`` has no other,
-    and gives its point without a proof where it raised a ``ValueError``."""
+    at any node. The default route leaves it to one that has; ``solver="rust"`` has no other. It
+    raised a ``ValueError``, then gave its point without a proof, and has bounds in exact
+    arithmetic now."""
 
     def model():
         k = 2.0**-70
@@ -136,7 +137,7 @@ def test_a_term_past_the_lp_infinity_goes_to_the_route_that_can():
     assert r.objective == pytest.approx(0.1, abs=1e-3)
     assert not r.algorithm_route.startswith("rust"), r.algorithm_route
     r = model().solve(time_limit=20, max_nodes=50, solver="rust")
-    assert r.objective == pytest.approx(0.1, abs=1e-6) and not r.gap_certified
+    assert r.objective == pytest.approx(0.1, abs=1e-6)
     assert r.bound is None or r.bound <= 0.1
 
 

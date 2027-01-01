@@ -235,6 +235,8 @@ def test_one_local_solve_that_proves_nothing_is_not_shown(monkeypatch, tmp_path)
         ended.append((raw["status"], raw["debug"]["steps"]))
         return raw
 
+    # The crate's search for convex models is asked next and would be shown (next test).
+    monkeypatch.setattr(_rust, "solve_if_convex_py", lambda *args, **kw: None)
     plain = build().solve(gap_tolerance=0.0, abs_gap_tolerance=0.0)
     monkeypatch.setattr(_rust, "solve_convex_once_py", told)
     program = Program("continue")
@@ -246,6 +248,21 @@ def test_one_local_solve_that_proves_nothing_is_not_shown(monkeypatch, tmp_path)
         )
     assert ended == [("unresolved", 0)]
     assert _facts(seen) == _facts(plain) and not program.heard
+
+
+def test_the_search_after_an_open_local_solve_is_shown(tmp_path):
+    """The crate's search for convex models is asked next. With both gaps at 0 it proves nothing
+    either, and the debugger says whose search it saw."""
+    m = dm.Model("open")
+    x = m.continuous("x", lb=-5, ub=5)
+    y = m.continuous("y", lb=-5, ub=4)
+    m.minimize(x**2 + dm.exp(y))
+    m.subject_to(x + y >= 1)
+    session = Program("continue").session(trace=tmp_path / "t.jsonl")
+    with pytest.warns(UserWarning, match="what the debugger saw is the search of the Rust solver"):
+        r = m.solve(gap_tolerance=0.0, abs_gap_tolerance=0.0, debug=session)
+    assert session.checkpoints_seen > 0
+    assert r.x is not None and r.bound <= r.objective
 
 
 def test_an_attached_debugger_without_a_tree_is_told_so(monkeypatch):
