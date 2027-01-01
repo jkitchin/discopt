@@ -73,6 +73,10 @@ The release procedure that produces these entries is documented in
 - **A search that goes on after its point is moved keeps its tree (#2610).** When the point of a nonconvex model is moved onto its
   rows and the proof no longer closes, the Rust solver searched the model a second time from the start. It goes on from the tree
   it has first, and begins anew only where that does not do.
+- **A point near a pole is not accepted for a bound that it misses by a rounding.** With `z + w <= t` and `z / t >= 2`, which
+  exclude each other for `w >= 0`, the point `z = 2e-12, t = 1e-12, w = -1e-12` passed: each row held, one of them by the miss
+  of the bound alone. A solve of such a model with a `dm.external` function could return a point, with the status `time_limit`.
+  The rows near a pole are now judged inside the bounds as well.
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.

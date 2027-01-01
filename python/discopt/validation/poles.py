@@ -12,6 +12,11 @@ rows of a model that it has a form of. Two kinds of model have more than that:
   Each stands as a column with the value it has at the point. What a row with one is missed
   by moves the other columns of the row, as anywhere else; the function itself does not move.
 
+A point may be off its bounds by a tolerance too, and a row may hold by that alone:
+``z + w <= t`` and ``z / t >= 2`` with ``w = -1e-12``, where ``w >= 0``. The rows are judged at
+the point and at the one of the box next to it, as ``PointCheck::check`` moves a value onto its
+bound first.
+
 Where that cannot be done for a model that can come near a pole (:class:`NotJudged`), as with an
 extension older than this package, a point is kept and ``Model.solve`` gives it no certificate.
 """
@@ -55,8 +60,16 @@ class JointRows:
         self.n_rows = int(check.shape[0])
 
     def undecided(self, x, lb, ub, on: Optional[np.ndarray] = None) -> Optional[str]:
-        """Why the rows say nothing together at ``x``, or ``None``; ``on`` has a flag per row."""
+        """Why the rows say nothing together at ``x`` or at the point of the box next to it, or
+        ``None``; ``on`` has a flag per row."""
         x, lb, ub = (np.array(v, dtype=np.float64).ravel() for v in (x, lb, ub))
+        inside = np.clip(x, lb, ub)
+        why = self._undecided_at(x, lb, ub, on)
+        if why is None and not np.array_equal(inside, x):
+            why = self._undecided_at(inside, lb, ub, on)
+        return why
+
+    def _undecided_at(self, x, lb, ub, on) -> Optional[str]:
         if self._held:
             held = [np.asarray(f(x), dtype=np.float64).ravel() for f in self._held]
             x, lb, ub = (np.concatenate([v, *held]) for v in (x, lb, ub))
