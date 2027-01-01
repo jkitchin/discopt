@@ -64,3 +64,9 @@ there is none.
 
 Not counted: `powerflow0300r` has no feasible point, by the second program, but its twin in polar coordinates is listed as
 infeasible already. Looked at and not proved: `ex8_3_*`, section 313.
+
+`polygon25`, `50`, `75` and `100` (the largest polygon in which no two corners are more than 1 apart) are settled by a theorem and not by
+discopt, so they are not counted either. By Reinhardt (1922) the area is at most `n/2 cos(pi/n) tan(pi/(2n))`, and for odd `n` the regular
+polygon has it. The points listed for them are not the best: the regular polygon has 0.780232079 and 0.784823993 for 25 and 75
+corners (listed 0.779751048 and 0.784463757), and a regular one with a further corner 0.784069543 and 0.785070627 for 50 and 100
+(listed 0.783875108 and 0.785056138), at most 4.7e-5 below the limit. All hold every row of the `.gms` text to 5e-16.
