@@ -347,7 +347,9 @@ point take the rows into the objective, and each phase is solved by itself
 (`3 blocks at the multipliers of the best point`). If the gap closes, that point is proved to be
 the equilibrium; this is the tangent plane criterion {cite:p}`Michelsen1982`, which others have
 used for global optimization of the same models {cite:p}`McDonaldFloudas1997`. If not, the search
-goes on from that bound and point. The option `faces` of the Rust solver switches both off.
+goes on from that bound and point. The same is done for a budget spread over many things, where every
+row is a sum of functions of one variable each: with the rows priced, each variable goes to its
+global minimum by itself. The option `faces` of the Rust solver switches all of this off.
 
 Power flow in a network is quadratic in the real and imaginary parts of the voltages, and its
 Shor relaxation is exact for many networks {cite:p}`Lavaei2012`. Two forms of it hide that. In polar
@@ -360,6 +362,19 @@ A tree over the switches does the rest, with a few of them tried at each node
 `bound by 69 semidefinite relaxations`. It applies to any quadratic model with such parts,
 unless all of them are convex. Where more than 5 % of the value is open after the first relaxation,
 the search takes over at once. The option `semidefinite` of the Rust solver switches it off.
+
+A nonlinear equation is never convex, but often only one side of it matters. In a model of growth,
+`y = F(k, l)` with a concave production function `F` and an objective that wants more of `y`, the side
+`y <= F(k, l)` is convex and the other one is never pressed on. Where every equation of a continuous
+model has a convex side and the objective is convex, the other sides are left out and a local solve
+gives the best point of what remains. If that point satisfies the whole model, its multipliers
+and the tangents there are a proof, without a search
+(`the convex sides of the rows alone: bound ..`), for thousands of variables too. If not, the
+search starts from it. Variables without bounds get theirs from the rows and the value of the
+point, and where one stays open, the multipliers are taken from a model that differs by a small
+fraction of the allowed gap. Production functions count as concave with their exponents as they are
+printed, with 15 digits, and the bound has room for what those add up to above 1. The option
+`one_sided` of the Rust solver switches the step off.
 
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of

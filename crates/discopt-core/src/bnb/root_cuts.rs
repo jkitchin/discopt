@@ -164,6 +164,7 @@ pub(super) fn add(
         more: true,
         split: false,
         rows: true,
+        any_goal: true,
     };
     let (lo, hi) = (&spec.global_lo[..n], &spec.global_hi[..n]);
     let open = |v: &f64| {

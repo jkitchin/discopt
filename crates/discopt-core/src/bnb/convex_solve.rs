@@ -28,7 +28,9 @@ use crate::bnb::support_cuts::supports;
 use crate::caller_cuts::{self, Asking};
 use crate::clock::Instant;
 use crate::debug::{self, within};
-use crate::expr::{ConstraintRepr, ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use crate::expr::{
+    BinOp, ConstraintRepr, ConstraintSense, ExprNode, ModelRepr, ObjectiveSense, VarType,
+};
 use crate::lp::gomory::GomoryCut;
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::SimplexOptions;
@@ -328,6 +330,7 @@ pub fn prove_convex_with(
         more: extra.curvature,
         split: extra.split,
         rows: false,
+        ..Proof::default()
     };
     let convex = ConvexModel::prove(model, &lo, &hi, how, deadline)?;
     Ok(convex.map(|convex| ProvenConvex {
@@ -337,6 +340,168 @@ pub fn prove_convex_with(
         hi,
         convex,
     }))
+}
+
+/// The convex part of a model: its objective and, of each row, the sides that are proven convex.
+/// An equation that is not linear has one such side at most, and a row may have none.
+///
+/// Its least value is a bound for the model. Where the objective only ever pushes `y` up in
+/// `y = f(x)` with a concave `f`, it is the model's own: the side left out holds at the optimum
+/// by itself. Then a local solver finds it in the part, which is convex, and with the multipliers
+/// from there the bound takes no search ([`NearPart::bound_from`]).
+pub struct ConvexPart<'a> {
+    whole: &'a ModelRepr,
+    /// `whole` with an inequality for each equation that has one convex side. Rows without one
+    /// are left out.
+    part: ModelRepr,
+    kept: Vec<[bool; 2]>,
+    how: Proof,
+}
+
+impl<'a> ConvexPart<'a> {
+    /// `None` where the objective is not proven convex or nothing nonlinear is left. The proof
+    /// has every method there is, as with [`Extra::curvature`].
+    pub fn of(
+        model: &'a ModelRepr,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Self>, BuildRefusal> {
+        check_nesting(model)?;
+        let Some((lo, hi)) = root_box(model, deadline) else {
+            return Ok(None);
+        };
+        let how = Proof {
+            more: true,
+            ..Proof::default()
+        };
+        let sides = Proof { rows: true, ..how };
+        let Some(convex) = ConvexModel::prove(model, &lo, &hi, sides, deadline)? else {
+            return Ok(None);
+        };
+        let mut kept = vec![[false; 2]; model.constraints.len()];
+        for &(i, side) in convex.from.iter().flatten() {
+            kept[i][usize::from(side < 0.0)] = true;
+        }
+        let mut part = model.clone();
+        let mut sides = kept.iter();
+        part.constraints.retain_mut(|c| {
+            c.sense = match sides.next() {
+                Some([true, true]) => c.sense,
+                Some([true, false]) => ConstraintSense::Le,
+                Some([false, true]) => ConstraintSense::Ge,
+                _ => return false,
+            };
+            true
+        });
+        Ok(Some(ConvexPart {
+            whole: model,
+            part,
+            kept,
+            how,
+        }))
+    }
+
+    /// The sides of each row that the part has: `body <= rhs`, `body >= rhs`.
+    pub fn kept(&self) -> &[[bool; 2]] {
+        &self.kept
+    }
+
+    /// The part as a model. Its rows are those of [`Self::kept`] that have a side, in order.
+    pub fn model(&self) -> &ModelRepr {
+        &self.part
+    }
+
+    /// [`Self::model`] with `t x_j` for each `(j, t)` of `tilt` added to its objective as it is
+    /// minimised. The variables are scalars.
+    pub fn tilted(&self, tilt: &[(usize, f64)]) -> ModelRepr {
+        let mut out = self.part.clone();
+        let sign = match out.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let mut terms = vec![out.objective];
+        for &(j, t) in tilt {
+            let left = out.arena.add(ExprNode::Constant(sign * t));
+            let right = out.arena.add(ExprNode::Variable {
+                name: out.variables[j].name.clone(),
+                index: j,
+                size: 1,
+                shape: Vec::new(),
+            });
+            let op = BinOp::Mul;
+            terms.push(out.arena.add(ExprNode::BinaryOp { op, left, right }));
+        }
+        out.objective = out.arena.add(ExprNode::SumOver { terms });
+        out
+    }
+
+    /// The part over a box of the points that are no worse than `value`, the objective of a
+    /// point, and that meet both sides of every row. No other point is better. `x` is a point of
+    /// the part near its optimum.
+    pub fn near(&self, x: &[f64], value: f64, deadline: Option<Instant>) -> Option<NearPart> {
+        let (mut lo, mut hi) = root_box(&no_worse(self.whole, value), deadline)?;
+        let open = |lo: &[f64], hi: &[f64]| lo.iter().chain(hi).any(|v| v.abs() >= INF);
+        if open(&lo, &hi) && level_box_enabled() {
+            let plain = Proof::default();
+            let proof = ConvexModel::prove(&self.part, &lo, &hi, plain, deadline);
+            if proof.ok().flatten().is_some_and(|c| c.as_given) {
+                let closed = level_box(&self.part, (&lo, &hi), x, value, deadline);
+                (lo, hi) = closed.unwrap_or((lo, hi));
+            }
+        }
+        let proof = ConvexModel::prove(&self.part, &lo, &hi, self.how, deadline);
+        let convex = proof.ok().flatten()?;
+        Some(NearPart { convex, value })
+    }
+}
+
+/// `weight` without the traces that an interior point method leaves on rows that are slack: a
+/// variable without a bound takes no slope at all.
+fn clean(weight: &[f64]) -> Vec<f64> {
+    let least = MULTIPLIER_NOISE * weight.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+    let own = |&v: &f64| if v.abs() > least { v } else { 0.0 };
+    weight.iter().map(own).collect()
+}
+
+/// What [`ConvexPart::near`] gives.
+pub struct NearPart {
+    convex: ConvexModel,
+    value: f64,
+}
+
+impl NearPart {
+    /// The variables without an upper (`true`) or without a lower side that have a slope with the
+    /// multipliers `weight` and the tangents at `x`, without the traces among the first. One
+    /// that can move for nothing has none.
+    pub fn open(&self, weight: &[f64], x: &[f64]) -> Vec<(usize, bool)> {
+        let n = self.convex.n_vars;
+        if x.len() != n {
+            return Vec::new();
+        }
+        let mut w = Scratch::default();
+        let (_, on) = self.convex.reduced(&clean(weight), x, None, &mut w);
+        let sides = |j: usize| (self.convex.lo[j] <= -INF, self.convex.hi[j] >= INF);
+        (0..n)
+            .filter(|&j| on[j] != (0.0, 0.0) && (sides(j).0 != sides(j).1))
+            .map(|j| (j, sides(j).1))
+            .collect()
+    }
+
+    /// A bound on the objective, in the model's sense, from the multipliers `weight` of the rows of
+    /// [`ConvexPart::model`] (positive where the upper side holds the objective up) and the
+    /// tangents at `x`. It is valid whatever those are.
+    pub fn bound_from(&self, weight: &[f64], x: &[f64]) -> Option<f64> {
+        if x.len() != self.convex.n_vars {
+            return None;
+        }
+        let mut w = Scratch::default();
+        let bound = [weight, &clean(weight)]
+            .into_iter()
+            .map(|by| self.convex.dual_bound(by, x, None, &mut w))
+            .filter(|b| b.is_finite())
+            .max_by(f64::total_cmp)?;
+        let sign = self.convex.sign;
+        Some(sign * bound.min(sign * self.value))
+    }
 }
 
 /// `sum coefficient * variable <= rhs`
@@ -426,10 +591,7 @@ impl<'a> ProvenConvex<'a> {
         if !bound.is_finite() {
             // An interior point method leaves a trace of a multiplier on each slack row, and
             // one is enough where a variable has no bound and no cost.
-            let least = MULTIPLIER_NOISE * weight.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            let clean = |&v: &f64| if v.abs() > least { v } else { 0.0 };
-            let weight: Vec<f64> = weight.iter().map(clean).collect();
-            bound = convex.dual_bound(&weight, x, within, &mut w);
+            bound = convex.dual_bound(&clean(weight), x, within, &mut w);
         }
         // No other point is better than `value`.
         (bound.is_finite()).then(|| bound.min(self.convex.sign * value))

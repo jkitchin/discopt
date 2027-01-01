@@ -51,7 +51,8 @@ mod steady;
 
 use dive::Probed;
 use sets::Within;
-use steady::{signed, Round, Steady};
+pub(crate) use steady::signed;
+use steady::{Round, Steady};
 
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
