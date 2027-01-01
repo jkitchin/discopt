@@ -91,6 +91,11 @@ pub fn is_convex_with(model: &ModelRepr, extra: Extra, deadline: Option<Instant>
     matches!(prove_convex_with(model, extra, deadline), Ok(Some(_)))
 }
 
+/// Whether the proof of convexity reads `model` and does not find it convex.
+pub fn is_open(model: &ModelRepr, extra: Extra, deadline: Option<Instant>) -> bool {
+    matches!(prove_convex_with(model, extra, deadline), Ok(None))
+}
+
 /// Whether bound propagation alone proves that `model` has no point.
 pub fn is_empty(model: &ModelRepr, deadline: Option<Instant>) -> bool {
     root_box(model, deadline).is_none()

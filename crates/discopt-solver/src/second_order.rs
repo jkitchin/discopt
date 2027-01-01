@@ -14,6 +14,7 @@
 
 use crate::linear::gap_closed;
 use crate::{PounceLocal, Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::convex_solve::is_open;
 use discopt_core::bnb::point_check::PointCheck;
 use discopt_core::bnb::second_order::{Stationary, MOST};
 use discopt_core::bnb::spatial_solve::{LocalSolver, SolveMethod};
@@ -41,6 +42,9 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     let started = Instant::now();
     let time = opts.time_limit.map(|t| clock::budget(t / SHARE));
     let deadline = time.and_then(|t| started.checked_add(t));
+    if !is_open(model, opts.extra, deadline) {
+        return None; // one for the convex solver, or one that no search reads
+    }
     let _part = within("the second-order test of a local solution");
     let sign = match model.objective_sense {
         ObjectiveSense::Minimize => 1.0,
@@ -494,20 +498,22 @@ mod tests {
     /// What is not for this step: integers, more variables than it takes, and a switch.
     #[test]
     fn other_models() {
-        let build = |kind: VarType, n: usize| {
+        // `x^4 - x^2` bends down below 0.41, and `x^4 + x^2` nowhere.
+        let build = |kind: VarType, n: usize, sign: f64| {
             let mut m = Model::new();
             let x: Vec<Var> = (0..n).map(|_| m.add_var(kind, 0.1, 2.0).unwrap()).collect();
-            let sum = (x.iter()).fold(Expr::from(0.0), |s, &x| s + x.pow(3.0) - x);
+            let sum = (x.iter()).fold(Expr::from(0.0), |s, &x| s + x.pow(4.0) - sign * x.pow(2.0));
             m.set_objective(ObjectiveSense::Minimize, sum).unwrap();
             repr(&m)
         };
-        let small = build(VarType::Continuous, 3);
+        let small = build(VarType::Continuous, 3, 1.0);
         let found = solve(&small, &opts(true)).unwrap();
         assert_eq!(found.status, SolveStatus::Optimal);
-        let least = 3.0 * (3f64.powf(-1.5) - 3f64.powf(-0.5));
-        assert!((found.objective.unwrap() - least).abs() < 1e-6);
+        assert!((found.objective.unwrap() + 0.75).abs() < 1e-6);
         assert!(solve(&small, &opts(false)).is_none());
-        assert!(solve(&build(VarType::Integer, 3), &opts(true)).is_none());
-        assert!(solve(&build(VarType::Continuous, MOST + 1), &opts(true)).is_none());
+        assert!(solve(&build(VarType::Integer, 3, 1.0), &opts(true)).is_none());
+        assert!(solve(&build(VarType::Continuous, MOST + 1, 1.0), &opts(true)).is_none());
+        let convex = solve(&build(VarType::Continuous, 3, -1.0), &opts(true));
+        assert!(convex.is_none(), "one for the convex solver");
     }
 }
