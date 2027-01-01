@@ -7,6 +7,7 @@
 //! [`Model::solve_with`] does. Either way the last point is asked about once more, as
 //! the caller sees it.
 
+use crate::cases::Way;
 use crate::model::evaluate;
 use crate::{linear, unstarted, Expr, Model, ModelError, Outcome, SolveStatus, Var};
 use discopt_core::bnb::milp_driver::{
@@ -173,14 +174,15 @@ impl Model {
     /// Solve the model together with constraints that `separator` writes where they are
     /// needed. This is [`solve_with`](Self::solve_with) inside the search: a linear model
     /// whose rows stay linear is one tree, and [`Separator::cut`] is also asked at points
-    /// of the relaxation. Any other model is solved in rounds, and gets no such cuts.
+    /// of the relaxation. Any other model is solved in rounds, and gets no such cuts; so is
+    /// one with conditions that have no finite bounds.
     ///
     /// The constraints that were needed stay in the model. A point that breaks one when a
     /// limit is reached is not reported.
     pub fn solve_separated(&mut self, separator: &dyn Separator) -> Result<Outcome, ModelError> {
         let begun = Instant::now();
         let (mut said, mut linear) = (Said::default(), true);
-        let tree = self.solve_placed(|model, opts, places| {
+        let tree = self.solve_placed(Way::Rows, |model, opts, places| {
             let kinds = model.variables.iter().map(|v| v.var_type);
             let integer = (kinds.enumerate()).filter(|k| k.1 != VarType::Continuous);
             let hooks = Hooks {
@@ -195,7 +197,12 @@ impl Model {
             said = inner.unwrap_or_else(PoisonError::into_inner);
             linear = found.is_some();
             Ok(found.transpose()?.unwrap_or_else(|| unstarted(model, opts)))
-        })?;
+        });
+        let tree = match tree {
+            // Conditions that are no rows are no tree of the MILP engine either.
+            Err(ModelError::NoFiniteBound(_)) => return self.solve_with(|s| ask(separator, s)),
+            tree => tree?,
+        };
         if let Some(Some(why)) = said.stopped {
             return Err(why);
         }

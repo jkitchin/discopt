@@ -78,9 +78,9 @@ impl<'a> Run<'a> {
         crate::direct::over(self.deadline).then_some(SolveStatus::TimeLimit)
     }
 
-    /// A part, minimised.
-    pub(crate) fn solve(&mut self, part: &ModelRepr) -> Result<Solution, BuildRefusal> {
-        let opts = SolveOptions {
+    /// The options of a part.
+    pub(crate) fn of_part(&self) -> SolveOptions {
+        SolveOptions {
             time_limit: (self.deadline).map(|d| d.saturating_duration_since(Instant::now())),
             max_nodes: (self.opts.max_nodes.saturating_sub(self.nodes)).min(self.part_nodes),
             rel_gap: FINER * self.opts.rel_gap,
@@ -89,8 +89,12 @@ impl<'a> Run<'a> {
             log: None,
             first_point: None, // a part's is none of the model
             ..self.opts.clone()
-        };
-        let s = crate::solve(part, &opts)?;
+        }
+    }
+
+    /// A part, minimised.
+    pub(crate) fn solve(&mut self, part: &ModelRepr) -> Result<Solution, BuildRefusal> {
+        let s = crate::solve(part, &self.of_part())?;
         self.nodes += s.nodes;
         Ok(s)
     }

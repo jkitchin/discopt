@@ -7,6 +7,7 @@
 //! that holds the objective up only (Kocis and Grossmann 1987). A choice of integers that was
 //! tried is left out of the later MILPs.
 
+use crate::cases::Way;
 use crate::logic::{implied_bounds, Writer};
 use crate::pounce_local::PounceLocal;
 use crate::{Model, ModelError, Outcome};
@@ -88,7 +89,7 @@ impl Model {
             let why = "it is a share from 0 to below 1";
             return Err(bad("reduction", how.reduction, why));
         }
-        self.solve_by(|model, opts| {
+        self.solve_way(Way::Point, |model, opts| {
             if crate::linear::is_linear(model) {
                 return crate::solve(model, opts);
             }

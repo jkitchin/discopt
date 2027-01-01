@@ -18,6 +18,7 @@
 //! `enumerate.py` does, is this one without its bounds.
 
 use crate::benders::{near, sign, Run};
+use crate::conditions::as_cases;
 use crate::disjunct::Writing;
 use crate::formula::{settle, Node as Formula};
 use crate::logic::{
@@ -25,7 +26,7 @@ use crate::logic::{
 };
 use crate::separate::CUT_TOL;
 use discopt_core::bnb::spatial_build::BuildRefusal;
-use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock::Instant;
 use discopt_core::expr::{ModelRepr, VarInfo, VarType};
 use discopt_core::presolve::fbbt::{any_empty_beyond, fbbt_until, Interval, FEAS_TOL};
@@ -88,6 +89,64 @@ pub(crate) struct Search<'a> {
     /// The indicators and sets, which every node has.
     pub(crate) others: Vec<Logic>,
     pub(crate) opts: &'a SolveOptions,
+    /// What solves the model of a node, if it is not [`solve`](crate::solve).
+    pub(crate) by: Option<&'a By<'a>>,
+}
+
+/// A way to solve a model without conditions.
+pub(crate) type By<'a> = dyn Fn(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal> + 'a;
+
+/// What is wanted where conditions have no finite bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Way {
+    /// Nothing: that is an error.
+    Rows,
+    /// The answer over all cases, with a bound.
+    Bound,
+    /// The first good point.
+    Point,
+    /// The best point of samples in some cases.
+    Samples,
+}
+
+/// Most choices of cases that are tried for a first point.
+const LOOKED_AT: usize = 100;
+/// The choices of cases that are sampled.
+const SAMPLED: usize = 16;
+
+/// Give the cases of those of `logic` that have no finite bounds to `with`, which solves the
+/// models of its nodes with `by`. `what` is one without a bound.
+pub(crate) fn by_cases(
+    base: &ModelRepr,
+    logic: Vec<Logic>,
+    what: String,
+    opts: &SolveOptions,
+    by: Option<&By>,
+    with: impl FnOnce(&Search) -> Result<Solution, Refusal>,
+) -> Result<Solution, Refusal> {
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
+    let (open, rest) = as_cases(base, logic, deadline);
+    let base = with_names(base.clone(), &open);
+    let opts = SolveOptions {
+        time_limit: deadline.map(|d| d.saturating_duration_since(Instant::now())),
+        // That is for the answer as a whole: there are many parts, and each is solved once.
+        memory: None,
+        ..opts.clone()
+    };
+    let mut search = Search::new(&base, open, None, &opts);
+    search.others.extend(rest);
+    search.by = by;
+    if search.eithers.is_empty() {
+        return Err(Refusal::NoFiniteBound(what));
+    }
+    with(&search)
+}
+
+/// How a node's conditions can be written.
+enum Written {
+    Rows(Lowered),
+    /// Not as rows: the node's model, its conditions, and the one without a finite bound.
+    Open(ModelRepr, Vec<Logic>, String),
 }
 
 /// What a node's model says, in the sense of a minimisation.
@@ -164,6 +223,7 @@ impl<'a> Search<'a> {
             eithers,
             others,
             opts,
+            by: None,
         }
     }
 }
@@ -220,6 +280,11 @@ impl Search<'_> {
                 }
                 _ => self.open_groups(&node.choice).first().copied(),
             };
+            // The caller's, or what solves the nodes was told to stop.
+            if found.status == SolveStatus::Interrupted {
+                (status, rest) = (found.status, rest.min(bound));
+                break;
+            }
             let Some((e, g)) = split else {
                 if found.status == SolveStatus::Unbounded {
                     let s = run.finish(self.base, found.status, bound, found.point);
@@ -384,18 +449,20 @@ impl Search<'_> {
 
     /// [`Self::part`] with the constraints that are no rows; `None` where propagation refutes
     /// it.
-    fn lowered(&self, choice: &Choice, run: &Run) -> Result<Option<Lowered>, Refusal> {
+    fn lowered(&self, choice: &Choice, run: &Run) -> Option<Written> {
         let (mut part, mut others) = (self.part(choice), self.others.clone());
         if (others.iter()).any(|o| matches!(o, Logic::Either { .. })) {
-            let Some(known) = self.implied(part.clone(), run) else {
-                return Ok(None);
-            };
+            let known = self.implied(part.clone(), run)?;
             (part, others) = self.left(part, &known);
         }
-        match Lowered::new(part, others, run.deadline) {
-            Ok(lowered) => Ok(Some(lowered)),
-            Err(_) if self.refuted(choice, run) => Ok(None),
-            Err(what) => Err(Refusal::NoFiniteBound(what)),
+        if others.is_empty() {
+            let lowered = Lowered::new(part, others, run.deadline);
+            return Some(Written::Rows(lowered.expect("nothing needs a bound")));
+        }
+        match Lowered::new(part.clone(), others.clone(), run.deadline) {
+            Ok(lowered) => Some(Written::Rows(lowered)),
+            Err(_) if self.refuted(choice, run) => None,
+            Err(what) => Some(Written::Open(part, others, what)),
         }
     }
 
@@ -416,16 +483,30 @@ impl Search<'_> {
             bound,
             point: None,
         };
-        let lowered = match (self.lowered(choice, run), run.over()) {
-            (Ok(Some(lowered)), _) => lowered,
-            (Ok(None), _) => return Ok(without(SolveStatus::Infeasible, f64::INFINITY)),
-            (Err(Refusal::NoFiniteBound(_)), Some(why)) => {
-                return Ok(without(why, f64::NEG_INFINITY))
+        let (part, others, what) = match self.lowered(choice, run) {
+            None => return Ok(without(SolveStatus::Infeasible, f64::INFINITY)),
+            Some(Written::Open(part, others, what)) => (part, others, what),
+            Some(Written::Rows(lowered)) => {
+                let s = match self.by {
+                    None => run.solve(lowered.model()),
+                    Some(by) => by(lowered.model(), &run.of_part()).inspect(|s| {
+                        run.nodes += s.nodes;
+                    }),
+                };
+                return Ok(self.answer(&lowered, s.map_err(Refusal::Model)?, run));
             }
-            (Err(why), _) => return Err(why),
         };
-        let s = run.solve(lowered.model()).map_err(Refusal::Model)?;
-        Ok(self.answer(&lowered, s, run))
+        if let Some(why) = run.over() {
+            return Ok(without(why, f64::NEG_INFINITY));
+        }
+        let s = by_cases(&part, others, what, &run.of_part(), self.by, |s| s.run())?;
+        run.nodes += s.nodes;
+        let sign = sign(self.base);
+        Ok(Answer {
+            status: s.status,
+            bound: bound_said(s.status, s.bound.map(|b| sign * b)),
+            point: s.objective.map(|v| sign * v).zip(s.x),
+        })
     }
 
     /// The first point the local solver finds for `choice`, as value and point.
@@ -434,17 +515,146 @@ impl Search<'_> {
         choice: &Choice,
         run: &Run,
     ) -> Result<Option<(f64, Vec<f64>)>, Refusal> {
-        let Some(lowered) = self.lowered(choice, run)? else {
-            return Ok(None);
-        };
         let opts = SolveOptions {
             time_limit: (run.deadline).map(|d| d.saturating_duration_since(Instant::now())),
             start: None,
             log: None,
             ..self.opts.clone()
         };
-        let s = crate::tasks::local(lowered.model(), &opts).map_err(Refusal::Model)?;
-        Ok(self.answer(&lowered, s, run).point)
+        match self.lowered(choice, run) {
+            None => Ok(None),
+            Some(Written::Rows(lowered)) => {
+                let s = crate::tasks::local(lowered.model(), &opts).map_err(Refusal::Model)?;
+                Ok(self.answer(&lowered, s, run).point)
+            }
+            Some(Written::Open(..)) if run.over().is_some() => Ok(None),
+            Some(Written::Open(part, others, what)) => {
+                let by: &By = &crate::tasks::local;
+                let look = |s: &Search| s.look(None, Way::Point);
+                let s = by_cases(&part, others, what, &opts, Some(by), look)?;
+                let sign = sign(self.base);
+                Ok(s.objective.map(|v| sign * v).zip(s.x))
+            }
+        }
+    }
+
+    /// Solve with [`Self::by`] for a good point, in the cases from the nearest to `start` on,
+    /// or to what the local solver finds without the cases. There is no bound, except for a
+    /// linear model that a [`Way::Point`] solves as a whole.
+    pub(crate) fn look(&self, start: Option<&[f64]>, way: Way) -> Result<Solution, Refusal> {
+        if way == Way::Point && self.is_linear() {
+            return self.run();
+        }
+        let mut run = Run::new(self.opts);
+        let near = match start {
+            Some(x) => x.to_vec(),
+            // A model that the local solver cannot read has no such point, which is no fault.
+            None => (self.ask_local(&self.nothing(), &run).ok().flatten()).map_or_else(
+                || {
+                    let ends = self.base.variables.iter().map(|v| (v.lb[0], v.ub[0]));
+                    ends.map(|(l, u)| 0f64.max(l).min(u)).collect()
+                },
+                |p| p.1,
+            ),
+        };
+        let most = match way {
+            Way::Samples => SAMPLED,
+            _ => LOOKED_AT,
+        };
+        let choices = self.choices(&near, most, &run);
+        let sign = sign(self.base);
+        let mut method = SolveMethod::Local;
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        for (k, choice) in choices.iter().enumerate() {
+            if run.over().is_some() || (way == Way::Point && best.is_some()) {
+                break;
+            }
+            let opts = run.of_part();
+            // The first ones are the likeliest for a point, and the best of all is kept of
+            // samples.
+            let after = choices.len() - k - 1;
+            let share = match way {
+                Way::Point => after.min(1) as u32 + 1,
+                _ => after as u32 + 1,
+            };
+            let time_limit = opts.time_limit.map(|t| t / share);
+            let found = match self.lowered(choice, &run) {
+                None => continue,
+                Some(Written::Rows(lowered)) => {
+                    let opts = SolveOptions {
+                        start: Some(lowered.extend(near.clone())),
+                        time_limit,
+                        ..opts
+                    };
+                    let s = match self.by {
+                        None => crate::solve(lowered.model(), &opts),
+                        Some(by) => by(lowered.model(), &opts),
+                    };
+                    lowered.judge(s.map_err(Refusal::Model)?, self.opts, run.deadline)
+                }
+                Some(Written::Open(part, others, what)) => {
+                    let opts = SolveOptions { time_limit, ..opts };
+                    let look = |s: &Search| s.look(Some(&near), way);
+                    by_cases(&part, others, what, &opts, self.by, look)?
+                }
+            };
+            run.nodes += found.nodes;
+            method = found.method;
+            let point = found.objective.map(|v| sign * v).zip(found.x);
+            if let Some((v, x)) = point {
+                if best.as_ref().is_none_or(|b| v < b.0) {
+                    best = Some((v, x));
+                }
+            }
+        }
+        let status = match (&best, run.over()) {
+            (Some(_), _) if way == Way::Point => SolveStatus::Feasible,
+            (_, Some(why)) => why,
+            (Some(_), None) => SolveStatus::Feasible,
+            (None, None) => SolveStatus::Unresolved,
+        };
+        Ok(Solution {
+            method,
+            ..run.finish(self.base, status, f64::NEG_INFINITY, best)
+        })
+    }
+
+    /// Whether the model is linear in every case.
+    fn is_linear(&self) -> bool {
+        let plain = |rows: &[LogicRow]| rows.iter().all(|r| r.rest.is_none());
+        let of = |o: &Logic| match o {
+            Logic::Indicator { row, .. } => row.rest.is_none(),
+            Logic::Either { alternatives, .. } => alternatives.iter().all(|a| plain(a)),
+            _ => true,
+        };
+        (self.eithers.iter()).all(|e| e.alternatives.iter().all(|a| plain(a)))
+            && self.others.iter().all(of)
+            && crate::linear::is_linear(self.base)
+    }
+
+    /// Up to `most` whole choices that propagation does not refute, from the cases nearest to
+    /// `x` on.
+    fn choices(&self, x: &[f64], most: usize, run: &Run) -> Vec<Choice> {
+        let mut out = Vec::new();
+        let mut open = vec![self.nothing()];
+        while let Some(choice) = open.pop() {
+            if out.len() >= most || run.over().is_some() {
+                break;
+            }
+            if self.refuted(&choice, run) {
+                continue;
+            }
+            let Some(&(e, g)) = self.open_groups(&choice).first() else {
+                out.push(choice);
+                continue;
+            };
+            for k in self.by_distance((e, g), x).into_iter().rev() {
+                let mut with = choice.clone();
+                with[e][g] = Some(k);
+                open.push(with);
+            }
+        }
+        out
     }
 
     /// The groups that need a case and have none, as disjunction and group.

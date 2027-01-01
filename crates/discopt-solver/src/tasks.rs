@@ -1,7 +1,7 @@
 //! What a [`Model`] can be asked besides one global solve: multipliers, constraints added
 //! as they are needed, the best few solutions, a local solve, and why it is infeasible.
 
-use crate::cases::{with_names, Refusal, Search};
+use crate::cases::{with_names, Refusal, Search, Way};
 use crate::conditions::Conditions;
 use crate::direct::{over, Direct, DirectOptions};
 use crate::kept::{Kept, Part, Places};
@@ -428,7 +428,7 @@ impl Model {
     /// no claim that the point is the best, or that there is none. A linear model is
     /// solved as by [`solve`](Self::solve).
     pub fn solve_local(&self) -> Result<Outcome, ModelError> {
-        self.solve_by(local)
+        self.solve_way(Way::Point, local)
     }
 
     /// Look for a good point by evaluating the model at points alone, with the DIRECT method:
@@ -437,14 +437,18 @@ impl Model {
     /// [`solve_local`](Self::solve_local): there is no bound. The variables need finite
     /// bounds, and more than about six make it slow. Evaluations are counted as nodes.
     pub fn solve_direct(&self, how: &DirectOptions) -> Result<Outcome, ModelError> {
-        self.solve_by(|model, opts| sampled(model, opts, &How::Direct(how)))
+        self.solve_way(Way::Samples, |model, opts| {
+            sampled(model, opts, &How::Direct(how))
+        })
     }
 
     /// [`solve_direct`](Self::solve_direct) for a model that is expensive to evaluate: most of
     /// the work goes into the choice of the next point, by a function put through the points
     /// so far. Tens of evaluations, at most a few hundred.
     pub fn solve_surrogate(&self, how: &SurrogateOptions) -> Result<Outcome, ModelError> {
-        self.solve_by(|model, opts| sampled(model, opts, &How::Surrogate(how)))
+        self.solve_way(Way::Samples, |model, opts| {
+            sampled(model, opts, &How::Surrogate(how))
+        })
     }
 
     /// Solve the model by branch and bound over the cases of its disjunctions
@@ -523,7 +527,7 @@ impl Model {
         let first = (first.iter())
             .map(|&v| self.var(v))
             .collect::<Result<Vec<usize>, _>>()?;
-        self.solve_placed(|model, opts, places| {
+        self.solve_placed(Way::Bound, |model, opts, places| {
             let first = first.iter().map(|&slot| places.column[slot]).collect();
             benders::solve(model, opts, first)
         })
