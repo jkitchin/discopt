@@ -903,4 +903,3 @@ fn joint(
     let stopped = [second, first].into_iter().find(limit);
     stopped.unwrap_or(SolveStatus::Unresolved)
 }
-}
