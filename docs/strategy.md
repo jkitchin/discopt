@@ -41,6 +41,79 @@ adds what the words mean and why the solver did what it did: what a bound is and
 a point, why this method was chosen, what is behind each finding, how an irreducible set of
 constraints was found and how to read it. The numbers are the same.
 
+### An example
+
+Two oils are blended. The product may have 1.2 % of sulfur, and 50 units of it are needed:
+
+```python
+# blend.py
+import discopt.modeling as dm
+
+model = dm.Model("blend")
+crude = model.continuous("crude", lb=0, ub=40)
+light = model.continuous("light", lb=0, ub=25)
+run = model.binary("run")
+sulfur = model.continuous("sulfur", lb=0, ub=3)
+model.subject_to(crude + light >= 50, name="demand")
+model.subject_to(crude <= 40 * run, name="crude_needs_the_unit")
+model.subject_to((crude + light) * sulfur == 2.8 * crude + 0.4 * light, name="sulfur_balance")
+model.subject_to(sulfur <= 1.2, name="quality")
+model.subject_to(crude + 2 * light <= 90, name="storage")
+model.minimize(30 * crude + 55 * light + 200 * run)
+```
+
+`discopt report blend.py --time-limit 10` writes:
+
+> **blend: infeasible**
+>
+> The model has no solution. That is proved.
+>
+> | | |
+> |---|---|
+> | status | infeasible |
+> | nodes | 0 |
+> | time, s | 0.111 |
+> | method | rust-spatial: discopt-solver |
+> | point checked | there is none |
+>
+> **Why there is no solution**
+>
+> These 4 contradict each other. Without any one of them the rest has a solution, so a repair has to change at least one. Another set may be in conflict as well: run this again after the repair.
+>
+> - constraint: demand: `(50 - (crude + light)) <= 0`
+> - constraint: sulfur_balance: `(((crude + light) * sulfur) - ((2.8 * crude) + (0.4 * light))) == 0`
+> - constraint: quality: `(sulfur - 1.2) <= 0`
+> - bound: light <= 25
+>
+> **What the model is made of**
+>
+> - `nearly-convex`: 1 of 5 constraints are not proved convex: sulfur_balance.
+> - `quadratic`: every function is at most quadratic.
+> - `few-cases`: the 1 integers have at most 2 combinations.
+> - `nonlinear-equations`: 1 equations are not linear, e.g. sulfur_balance.
+> - `few-degrees-of-freedom`: 3 continuous variables and 1 equations: about 2 are free.
+> - `on-off`: 1 continuous variables stand in a row with one 0/1 variable alone: crude.
+> - `two-sided-products`: 2 variables (crude, light) are only multiplied by 1 others (sulfur).
+> - `linear-after-fixing`: with 1 of 4 variables fixed the rest is linear: sulfur.
+>
+> **How this was made**
+>
+> - model: blend.py
+> - discopt 0.19.1.dev0
+> - time limit 10 s on 4 processors
+
+The four lines are the whole argument. The balance and the quality together allow at most half as
+much crude as light oil. With 25 of the light oil that makes 37.5, and the demand is 50. The storage,
+the unit and the supply of crude are not in the list, so to change only them does not help. To buy
+more of the light oil does: with `ub=35` the same command reports a plan with 33.3 of it and 16.7 of crude.
+
+`--explain` adds paragraphs such as this one, which stands before the list:
+
+> They were found by leaving things out. In 12 solves, one part of the model after the other was taken
+> away. What is still infeasible without a part does not need it, so the part stays out. Read the list
+> as one argument: each line is true of every solution, and together they cannot be. Then ask which
+> line is wrong about the real thing. It is often a bound or a unit.
+
 ## The structure
 
 ```bash

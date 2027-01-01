@@ -72,6 +72,24 @@ def test_an_infeasible_model_has_the_lines_that_contradict_each_other():
     assert {"radius <= 2", "height <= 3"} <= set(says)
 
 
+def _example() -> tuple[dm.Model, list[str]]:
+    """The model of the example in ``docs/strategy.md``, and the lines of its report there."""
+    page = (ROOT / "docs" / "strategy.md").read_text(encoding="utf-8").split("### An example")[1]
+    page = page.split("`--explain` adds")[0]
+    names: dict = {}
+    exec(page.split("```python\n")[1].split("```")[0], names)
+    return names["model"], [x[2:] for x in page.split("\n") if x.startswith("> ") and x[2:]]
+
+
+def test_the_example_of_the_docs_is_what_the_command_writes():
+    model, shown = _example()
+    says = report_on(model, time_limit=10).markdown().split("## How this was made")[0]
+    shown = shown[: shown.index("**How this was made**")]
+    shown = [x for x in shown if not x.startswith("| time")]
+    says = [re.sub(r"^#+ (.*)", r"**\1**", x) for x in says.split("\n")]
+    assert len(shown) > 20 and [x for x in shown if x not in says] == []
+
+
 def test_integers_are_in_the_conflict_where_the_model_is_linear():
     m = dm.Model("parity")
     a = m.integer("a", lb=0, ub=5)
