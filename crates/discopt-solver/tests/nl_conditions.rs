@@ -6,6 +6,7 @@ use discopt_solver::{
     solve_nl, Function, ModelError, ModelFile, Operator, SolveOptions, SolveStatus,
 };
 use std::fmt::Write;
+use std::path::PathBuf;
 
 fn dice(state: &mut u64, n: u64) -> u64 {
     *state ^= *state << 13;
@@ -431,10 +432,19 @@ fn binary(text: &str) -> Vec<u8> {
     out
 }
 
+fn temporary(name: &str) -> PathBuf {
+    // WASI has neither of the two, and panics.
+    let (folder, id) = match cfg!(target_family = "wasm") {
+        true => (PathBuf::from("/tmp"), 0),
+        false => (std::env::temp_dir(), std::process::id()),
+    };
+    folder.join(format!("discopt-conditions-{id}-{name}"))
+}
+
 #[test]
 fn a_binary_file_is_the_same_model() {
     let mut s = 0xb1_2610;
-    let path = std::env::temp_dir().join(format!("discopt-{}.nl", std::process::id()));
+    let path = temporary("binary.nl");
     for _ in 0..40 {
         let hold: Vec<Tree> = (0..2).map(|_| truth(&mut s, 3, 3)).collect();
         let text = file(&[(-2.0, 3.0); 3], 3, &[1.0, -2.0, 3.0], &hold);
@@ -477,7 +487,7 @@ fn an_imported_function_comes_from_the_caller() {
     // max x with square(x) <= 2.
     let text = file(&[(-3.0, 3.0)], 0, &[-1.0], &[Tree::N(1)]);
     let text = text.replace("L0\nn1\n", "F0 1 1 square\nL0\no23\nf0 1\nv0\nn2\n");
-    let path = std::env::temp_dir().join(format!("discopt-f{}.nl", std::process::id()));
+    let path = temporary("function.nl");
     std::fs::write(&path, &text).unwrap();
     let why = ModelFile::read(&path).unwrap_err().to_string();
     assert!(why.contains("square"), "{why}");
