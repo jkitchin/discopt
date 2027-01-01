@@ -38,8 +38,8 @@ pub fn build_spatial_spec_py<'py>(
         Ok(build) => {
             // The array form, which `Model.solve()` and the kernel's binding share, has
             // no code for these; the Rust solver never goes through it.
-            let coded = |a: &Univariate| !matches!(a, Univariate::Elementary(_));
-            if !build.spec.uni_terms.iter().all(|t| coded(&t.atom)) {
+            let uncoded = |a| matches!(a, Univariate::Elementary(_) | Univariate::SignedPower(_));
+            if !build.spec.uni_terms.iter().all(|t| !uncoded(t.atom)) {
                 return Ok((None, Some("function: not in the array form".into())));
             }
             Ok((Some(encode(py, build)?), None))
@@ -189,7 +189,9 @@ fn encode(py: Python<'_>, build: SpatialBuild) -> PyResult<Bound<'_, PyDict>> {
             Univariate::Tanh => (11.0, 0.0),
             Univariate::Expm1 => (12.0, 0.0),
             Univariate::Erf => (13.0, 0.0),
-            Univariate::Elementary(_) => unreachable!("checked by the caller"),
+            Univariate::Elementary(_) | Univariate::SignedPower(_) => {
+                unreachable!("checked by the caller")
+            }
             Univariate::Custom(_) => unreachable!("a Python model has no operators of its own"),
         };
         uni.push(&t.cols, &t.coeffs);

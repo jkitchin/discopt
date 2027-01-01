@@ -20,8 +20,10 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 
 - Expressions of `+ - * /`, powers (a variable exponent needs a base that is not
   negative), `min`, `max`, `abs`, `sign`, exponentials, logarithms, roots, the
-  trigonometric and hyperbolic functions and their inverses, `erf`, `sigmoid` and
-  `softplus`, and functions of your own (`Function`, `Operator`).
+  trigonometric and hyperbolic functions and their inverses, `erf`, `sigmoid`,
+  `softplus`, the signed power `sign(t) |t|^p` (`signed_pow`, `cbrt`), the normal
+  distribution function with its lower tail (`norm_cdf`, `log_norm_cdf`), and functions of
+  your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
   run `check_operator` on them in your tests.
 - Arrays of variables, numbers and expressions (`Array`, `add_vars`, `add_constraints`) with

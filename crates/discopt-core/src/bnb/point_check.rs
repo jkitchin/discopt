@@ -864,8 +864,16 @@ impl<'m> PointCheck<'m> {
                             if a > 0.0 { a.powf(b) * a.ln() } else { 0.0 },
                         ),
                     };
-                    adj[left.0] += w * da;
-                    adj[right.0] += w * db;
+                    // A slope too large for a number may be small by what the chain makes of it.
+                    let (by_left, by_right) = match op {
+                        BinOp::Div if db.is_infinite() => (w * da, -(w * (a / b)) / b),
+                        BinOp::Pow if da.is_infinite() && a != 0.0 => {
+                            (w * a.powf(b) * (b / a), w * db)
+                        }
+                        _ => (w * da, w * db),
+                    };
+                    adj[left.0] += by_left;
+                    adj[right.0] += by_right;
                 }
                 ExprNode::UnaryOp { op, operand } => {
                     adj[operand.0] += match op {
@@ -893,7 +901,20 @@ impl<'m> PointCheck<'m> {
                 }
                 ExprNode::FunctionCall { func, args } => {
                     let f = Func::of(*func).expect("checked by `operands`");
-                    adj[args[0].0] += w * f.atom().fp(val[args[0].0]);
+                    let slope = f.atom().fp(val[args[0].0]);
+                    // These rise everywhere. Where that has no digit left, `sqrt(e^t)` does not
+                    // move either, although the root has an infinite slope at 0.
+                    let rises = matches!(
+                        func,
+                        MathFunc::Exp
+                            | MathFunc::Sigmoid
+                            | MathFunc::Softplus
+                            | MathFunc::NormCdf
+                            | MathFunc::LogNormCdf
+                    );
+                    if slope != 0.0 || !rises {
+                        adj[args[0].0] += w * slope;
+                    }
                 }
                 _ => {}
             }
@@ -1150,7 +1171,15 @@ impl<'m> PointCheck<'m> {
                         _ if known(&[*left, *right]) => (v, 0.0),
                         _ => match a.powf(b) {
                             p if p.is_nan() => ended(&[*left, *right]),
-                            p => (p, times(da, b * p / a) + times(db, p * a.ln())),
+                            p => {
+                                let slope = b * p / a;
+                                // Too large for a number next to a pole, where `da` is small.
+                                let by_base = match slope.is_infinite() {
+                                    true => times(da / a, b * p),
+                                    false => times(da, slope),
+                                };
+                                (p, by_base + times(db, p * a.ln()))
+                            }
                         },
                     },
                 }
@@ -1858,6 +1887,7 @@ pub(crate) fn declared_bounds(v: &crate::expr::VarInfo, k: usize) -> (f64, f64) 
 mod tests {
     use super::*;
     use crate::expr::{ConstraintRepr, ExprArena, ObjectiveSense, VarInfo};
+    use crate::signed_power::SignedPower;
 
     /// `min x*y  s.t.  body(x, y) <sense> rhs` with `x` continuous, `y` as given.
     fn model(
@@ -2874,7 +2904,7 @@ mod tests {
         a.add(ExprNode::FunctionCall { func, args })
     }
 
-    const FUNCTIONS: [MathFunc; 12] = [
+    const FUNCTIONS: [MathFunc; 14] = [
         MathFunc::Exp,
         MathFunc::Expm1,
         MathFunc::Log,
@@ -2887,12 +2917,15 @@ mod tests {
         MathFunc::Erf,
         MathFunc::Abs,
         MathFunc::Entropy,
+        MathFunc::NormCdf,
+        MathFunc::LogNormCdf,
     ];
 
     /// Values against the model's own evaluator, slopes against a difference quotient.
     #[test]
     fn every_function_has_its_value_and_slope() {
-        for func in FUNCTIONS {
+        let signed = SignedPower::new(1.852).unwrap();
+        for func in FUNCTIONS.into_iter().chain([MathFunc::SignedPower(signed)]) {
             // f(x / y)
             let m = model(
                 VarType::Continuous,
@@ -3622,5 +3655,93 @@ mod tests {
             }
         }
         assert!(said > 500 && held > 100_000, "{said} {held}");
+    }
+
+    /// `ln(u^p)` and `ln(1 / u)` of a tiny `u`: the slope of the inner function is no number, and
+    /// that of the whole is small.
+    #[test]
+    fn a_slope_past_all_numbers_inside_of_a_small_one() {
+        let call = |a: &mut ExprArena, func, t| {
+            let args = vec![t];
+            a.add(ExprNode::FunctionCall { func, args })
+        };
+        let mut compared = 0;
+        for p in [-0.5, -1.0, -1.5, 0.0] {
+            for x in [1.0, 20.0, 300.0, 450.0] {
+                let sides = [(0.0, 700.0), (0.0, 1.0)];
+                let at = |rhs| {
+                    model(
+                        VarType::Continuous,
+                        sides,
+                        ConstraintSense::Le,
+                        rhs,
+                        |a, x, _| {
+                            let minus = a.add(ExprNode::UnaryOp {
+                                op: UnOp::Neg,
+                                operand: x,
+                            });
+                            let tiny = call(a, MathFunc::Exp, minus);
+                            let inner = if p == 0.0 {
+                                let one = a.add(ExprNode::Constant(1.0));
+                                bin(a, BinOp::Div, one, tiny)
+                            } else {
+                                let p = a.add(ExprNode::Constant(p));
+                                bin(a, BinOp::Pow, tiny, p)
+                            };
+                            call(a, MathFunc::Log, inner)
+                        },
+                    )
+                };
+                let rate = if p == 0.0 { 1.0 } else { -p };
+                let m = at(rate * x);
+                let (value, slopes) = PointCheck::new(&m).unwrap().linearize(Some(0), &[x, 0.5]);
+                assert!(
+                    (value - rate * x).abs() <= 1e-12 * value,
+                    "{p} {x}: {value}"
+                );
+                let slope = slopes.iter().find(|s| s.0 == 0).expect("it reads `x`").1;
+                assert!((slope - rate).abs() <= 1e-12, "{p} {x}: {slope}");
+                PointCheck::new(&m).unwrap().check(&[x, 0.5]).unwrap();
+                let m = at(0.99 * rate * x);
+                PointCheck::new(&m).unwrap().check(&[x, 0.5]).unwrap_err();
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 16);
+    }
+
+    /// A root of `e^t` where that is too small for a number: the infinite slope of the root is
+    /// that of nothing, and the other terms decide.
+    #[test]
+    fn the_root_of_what_has_no_digit_left_does_not_move() {
+        let mut compared = 0;
+        for func in [MathFunc::Exp, MathFunc::NormCdf, MathFunc::Sigmoid] {
+            for root in [0.5, 0.25] {
+                let m = model(
+                    VarType::Continuous,
+                    [(0.0, 5000.0), (0.0, 9.0)],
+                    ConstraintSense::Eq,
+                    3.0,
+                    |a, x, y| {
+                        let minus = a.add(ExprNode::UnaryOp {
+                            op: UnOp::Neg,
+                            operand: x,
+                        });
+                        let args = vec![minus];
+                        let tiny = a.add(ExprNode::FunctionCall { func, args });
+                        let p = a.add(ExprNode::Constant(root));
+                        let root = bin(a, BinOp::Pow, tiny, p);
+                        bin(a, BinOp::Add, root, y)
+                    },
+                );
+                let mut c = PointCheck::new(&m).unwrap();
+                let (value, slopes) = c.linearize(Some(0), &[4000.0, 3.0]);
+                assert_eq!((value, slopes), (3.0, vec![(0, 0.0), (1, 1.0)]));
+                c.check(&[4000.0, 3.0 + 1e-9]).unwrap();
+                c.check(&[4000.0, 3.01]).unwrap_err();
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 6);
     }
 }

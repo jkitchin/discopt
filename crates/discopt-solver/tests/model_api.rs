@@ -890,7 +890,7 @@ fn entropies_are_closed_at_zero() {
 #[test]
 fn each_function_is_solved_to_its_grid_optimum() {
     type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
-    let cases: [F; 20] = [
+    let cases: [F; 26] = [
         ("tan", Expr::tan, f64::tan, -1.2, 1.3),
         ("asin", Expr::asin, f64::asin, -1.0, 0.9),
         ("acos", Expr::acos, f64::acos, -0.9, 1.0),
@@ -927,6 +927,36 @@ fn each_function_is_solved_to_its_grid_optimum() {
             0.0,
             2.5,
         ),
+        ("norm_cdf", Expr::norm_cdf, norm_cdf, -3.0, 2.0),
+        (
+            "log_norm_cdf",
+            Expr::log_norm_cdf,
+            |t| norm_cdf(t).ln(),
+            -3.0,
+            2.0,
+        ),
+        (
+            "signed_pow above 1",
+            |x| x.signed_pow(1.852),
+            |t| t * t.abs().powf(0.852),
+            -1.5,
+            2.0,
+        ),
+        (
+            "signed_pow below 1",
+            |x| x.signed_pow(0.54),
+            |t| t.signum() * t.abs().powf(0.54),
+            -1.5,
+            2.0,
+        ),
+        (
+            "signed_pow of 2",
+            |x| x.signed_pow(2.0),
+            |t| t * t.abs(),
+            -2.0,
+            1.0,
+        ),
+        ("cbrt", Expr::cbrt, f64::cbrt, -2.0, 1.0),
         ("max", |x| x.max(0.4), |t| t.max(0.4), -1.0, 2.0),
         (
             "min",
@@ -964,6 +994,126 @@ fn each_function_is_solved_to_its_grid_optimum() {
             assert!(b >= best - tol, "{name}: {b} {best}");
         }
     }
+}
+
+/// `(1 + erf(t / sqrt(2))) / 2` by the series of `erf`, for `|t| <= 3`.
+fn norm_cdf(t: f64) -> f64 {
+    let (mut term, mut sum) = (t, t);
+    for k in 1..60 {
+        term *= -t * t / (2.0 * f64::from(k));
+        sum += term / f64::from(2 * k + 1);
+    }
+    0.5 + sum / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// The exponent of a signed power decides what it is, and the logarithm of a normal distribution
+/// has a value where the distribution function has none.
+#[test]
+fn signed_powers_and_normal_distributions_by_value() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -50.0, 50.0).unwrap();
+    m.set_objective(Minimize, 0.0 * x).unwrap();
+    let mut at = |t: f64| {
+        m.set_bounds(x, t, t).unwrap();
+        let s = m.solve().unwrap();
+        move |e: Expr| s.evaluate(&e).unwrap()
+    };
+    let near = |a: f64, b: f64| assert!((a - b).abs() <= 1e-13 * b.abs(), "{a} is not {b}");
+    for t in [-8.0, -0.3, 0.0, 0.3, 8.0] {
+        let of = at(t);
+        near(of(x.signed_pow(1.0)), t);
+        near(of(x.signed_pow(3.0)), t * t * t);
+        near(of(x.signed_pow(2.0)), t * t.abs());
+        near(of(x.cbrt()), t.cbrt());
+    }
+    // By mpmath.
+    let of = at(-10.0);
+    near(of(x.norm_cdf()), 7.619_853_024_160_527e-24);
+    near(of(x.log_norm_cdf()), -53.231_285_150_512_47);
+    near(of(x.norm_cdf().log()), -53.231_285_150_512_47);
+    let of = at(-40.0);
+    assert_eq!(of(x.norm_cdf()), 0.0);
+    near(of(x.log_norm_cdf()), -804.608_442_013_753_8);
+    near(of(x.norm_cdf().log()), -804.608_442_013_753_8);
+    let ln_10 = std::f64::consts::LN_10;
+    near(of(x.norm_cdf().log10()), -804.608_442_013_753_8 / ln_10);
+    for p in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        let refused = m.add_constraint(0.0, x.signed_pow(p), 1.0);
+        assert!(matches!(refused, Err(ModelError::BadNumber(_))), "{p}");
+    }
+}
+
+/// The flows of a looped water network by the Hazen-Williams law, with pipes whose direction is
+/// not known beforehand: the heads lost around the loop add up to 0.
+#[test]
+fn flows_in_a_loop_balance_their_heads() {
+    let mut m = Model::new();
+    let ab = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let ac = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let bc = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    // 5 in at a, 2 out at b and 3 at c.
+    m.add_constraint(5.0, ab + ac, 5.0).unwrap();
+    m.add_constraint(2.0, ab - bc, 2.0).unwrap();
+    let lost = |q: Var, k: f64| k * q.signed_pow(1.852);
+    m.add_constraint(0.0, lost(ab, 1.0) + lost(bc, 2.0) - lost(ac, 0.5), 0.0)
+        .unwrap();
+    // The flow on the third pipe, by bisection.
+    let law = |q: f64| q.signum() * q.abs().powf(1.852);
+    let (mut low, mut high) = (-10.0, 10.0);
+    for _ in 0..100 {
+        let q = 0.5 * (low + high);
+        match law(q + 2.0) + 2.0 * law(q) - 0.5 * law(3.0 - q) < 0.0 {
+            true => low = q,
+            false => high = q,
+        }
+    }
+    for sense in [Minimize, Maximize] {
+        m.set_objective(sense, bc).unwrap();
+        let s = optimal(&m, low);
+        near(&s, bc, low);
+    }
+}
+
+/// Multipliers of the new functions are slopes, and where a slope is infinite there are none.
+#[test]
+fn multipliers_of_signed_powers_and_tails() {
+    let slope = |f: fn(Expr) -> Expr, lo: f64, hi: f64| {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, lo, hi).unwrap();
+        m.set_objective(Minimize, f(x.into())).unwrap();
+        let s = m.solve().unwrap();
+        m.multipliers(&s).and_then(|d| d.reduced_cost(x))
+    };
+    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-3 * b.abs(), "{a} is not {b}");
+    close(slope(|x| x.cbrt(), -8.0, 1.0).unwrap(), 1.0 / 12.0);
+    close(slope(|x| x.signed_pow(1.5), 4.0, 9.0).unwrap(), 3.0);
+    // `1 / F(-6)` is 1e9, and its cube root has a slope of 2e3.
+    let rate = slope(|x| -(1.0 / (-x).norm_cdf()).cbrt(), 1.0, 6.0);
+    close(rate.unwrap(), -2_062.088_214_624_774);
+    // At 0, held by a bound and by a row.
+    for (lo, by_row) in [(0.0, false), (-1.0, true)] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, lo, 1.0).unwrap();
+        if by_row {
+            m.add_constraint(0.0, x, 0.0).unwrap();
+        }
+        m.set_objective(Minimize, x.cbrt()).unwrap();
+        let s = optimal(&m, 0.0);
+        assert_eq!(s.value(x).unwrap(), 0.0);
+        let none = m.multipliers(&s);
+        assert!(matches!(none, Err(ModelError::NoPoint)), "{lo}: {none:?}");
+    }
+}
+
+/// A chance constraint far in the tail: `P(a x + z > 20) <= 1e-9`, whose answer is a quantile.
+#[test]
+fn a_chance_constraint_reaches_its_quantile() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 30.0).unwrap();
+    let risk = (x - 20.0).norm_cdf().log10();
+    m.add_constraint(-INF, risk, -9.0).unwrap();
+    m.set_objective(Maximize, x).unwrap();
+    optimal(&m, 20.0 - 5.997_807_015_007_687);
 }
 
 /// Free variables in products, an objective without a bound of its own, a product of

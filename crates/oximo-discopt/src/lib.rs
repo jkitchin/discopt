@@ -3,11 +3,9 @@
 
 mod expression;
 mod iis;
-mod normal_cdf;
 mod options;
 mod persistent;
 mod result;
-mod signed_power;
 mod solve;
 mod translate;
 

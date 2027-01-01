@@ -3,15 +3,13 @@
 //! A list can be compared with the one of an earlier solve, which an [`Expr`] cannot. It holds
 //! numbers where the arena has parameters.
 
-use crate::normal_cdf::LogNormalCdf;
-use crate::signed_power::SignedPower;
-use discopt_solver::{Expr, Function, Var};
+use discopt_solver::{Expr, Var};
 use oximo_expr::{evaluate, EvalContext, EvalError, WithParameters, CENTROPY_Z};
 use oximo_expr::{
     BinaryOp, ExprArena, ExprId, ExprNode, ParamId, ParameterSnapshot, UnaryOp, VarId,
 };
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, LN_10, LN_2};
+use std::f64::consts::{FRAC_PI_2, LN_2};
 
 /// Most steps of one expression once its shared parts are written out. An arena is a graph and
 /// the solver takes a tree, so nested sharing grows exponentially.
@@ -41,9 +39,6 @@ pub(crate) enum Step {
     RelativeEntropy,
     /// `t ln(t)`
     TimesLog,
-    Erf,
-    /// The logarithm of the normal distribution's function.
-    LogNormalCdf,
     Of(UnaryOp),
 }
 
@@ -74,16 +69,8 @@ impl EvalContext for Constants {
 
 enum Work {
     Read(ExprId),
-    /// The same for a part of which only sums, multiples and products are taken: an error of it
-    /// is at most this many times as large in the whole expression.
-    Part(ExprId, f64),
     Write(Step),
 }
-
-/// From here down `(1 + erf) / 2` has few digits of its own, or none. Its error is 1e-16.
-const TAIL: f64 = -5.0;
-/// The most that error may grow by.
-const GROWTH: f64 = 1e6;
 
 impl<'a> Reader<'a> {
     pub(crate) fn new(arena: &'a ExprArena, ranges: &'a [(f64, f64)]) -> Self {
@@ -106,33 +93,29 @@ impl<'a> Reader<'a> {
             ));
         }
         let mut out = Vec::with_capacity(steps as usize);
-        let mut work = vec![Work::Part(root, 1.0)];
+        let mut work = vec![Work::Read(root)];
         let mut next = Vec::new();
         while let Some(item) = work.pop() {
-            let (id, growth) = match item {
-                Work::Write(step) => {
-                    out.push(step);
-                    continue;
+            match item {
+                Work::Write(step) => out.push(step),
+                Work::Read(id) => {
+                    self.expand(id, &mut next)?;
+                    work.extend(next.drain(..).rev());
                 }
-                Work::Read(id) => (id, f64::INFINITY),
-                Work::Part(id, growth) => (id, growth),
-            };
-            self.expand(id, growth, &mut next)?;
-            work.extend(next.drain(..).rev());
+            }
         }
         Ok(out)
     }
 
-    /// What to do for the node `id`, in order; `growth` is that of [`Work::Part`].
-    fn expand(&mut self, id: ExprId, growth: f64, out: &mut Vec<Work>) -> Result<(), String> {
+    /// What to do for the node `id`, in order.
+    fn expand(&mut self, id: ExprId, out: &mut Vec<Work>) -> Result<(), String> {
         use Work::{Read, Write};
         let arena = self.arena;
-        let part = |id| Work::Part(id, growth);
         match arena.get(id) {
             ExprNode::Const(v) => out.push(Write(number(*v)?)),
             ExprNode::Param(p) => out.push(Write(number(arena.param_value(*p))?)),
             ExprNode::Var(v) => out.push(Write(self.variable(*v)?)),
-            ExprNode::Add(parts) => fold(out, parts.iter().map(|&p| vec![part(p)]), Step::Add, 0.0),
+            ExprNode::Add(parts) => fold(out, parts.iter().map(|&p| vec![Read(p)]), Step::Add, 0.0),
             ExprNode::Mul(parts) => {
                 // A repeated factor becomes a power, which is convex where a product is not.
                 let mut factors: Vec<(ExprId, u32)> = Vec::with_capacity(parts.len());
@@ -142,26 +125,18 @@ impl<'a> Reader<'a> {
                         None => factors.push((part, 1)),
                     }
                 }
-                let sizes: Vec<f64> = factors.iter().map(|f| self.size(f.0)).collect();
-                let others = |k: usize| {
-                    let sizes = sizes.iter().enumerate().filter(|(i, _)| *i != k);
-                    sizes.map(|(_, size)| size).product::<f64>()
-                };
-                let factors = factors
-                    .iter()
-                    .enumerate()
-                    .map(|(k, &(id, times))| match times {
-                        1 => vec![Work::Part(id, growth * others(k))],
-                        _ => vec![Read(id), Write(Step::Power(f64::from(times)))],
-                    });
+                let factors = factors.iter().map(|&(id, times)| match times {
+                    1 => vec![Read(id)],
+                    _ => vec![Read(id), Write(Step::Power(f64::from(times)))],
+                });
                 fold(out, factors, Step::Multiply, 1.0);
             }
             ExprNode::Min(parts) if !parts.is_empty() => {
-                fold(out, parts.iter().map(|&p| vec![part(p)]), Step::Least, 0.0)
+                fold(out, parts.iter().map(|&p| vec![Read(p)]), Step::Least, 0.0)
             }
             ExprNode::Max(parts) if !parts.is_empty() => fold(
                 out,
-                parts.iter().map(|&p| vec![part(p)]),
+                parts.iter().map(|&p| vec![Read(p)]),
                 Step::Greatest,
                 0.0,
             ),
@@ -190,21 +165,11 @@ impl<'a> Reader<'a> {
                 }
                 fold(out, terms.into_iter(), Step::Add, 0.0);
             }
-            ExprNode::Div(a, b) => match self.tail_of(*b) {
-                Some(t) => {
-                    out.push(Read(*a));
-                    out.extend(tail_to(t, -1.0));
-                    out.push(Write(Step::Multiply));
-                }
-                None => out.extend([Read(*a), Read(*b), Write(Step::Divide)]),
-            },
+            ExprNode::Div(a, b) => out.extend([Read(*a), Read(*b), Write(Step::Divide)]),
             ExprNode::Pow(base, power) => match self.constant(*power) {
                 Some(p) => {
                     number(p)?;
-                    match self.tail_of(*base) {
-                        Some(t) => out.extend(tail_to(t, p)),
-                        None => out.extend([Read(*base), Write(Step::Power(p))]),
-                    }
+                    out.extend([Read(*base), Write(Step::Power(p))]);
                 }
                 None if self.range(*base).0 >= 0.0 => {
                     out.extend([Read(*base), Read(*power), Write(Step::PowerOf)]);
@@ -218,28 +183,12 @@ impl<'a> Reader<'a> {
                 }
             },
             ExprNode::Atan2(y, x) => self.angle(id, *y, *x, out)?,
-            ExprNode::Unary(UnaryOp::Neg, t) => out.extend([part(*t), Write(Step::Negate)]),
-            ExprNode::Unary(UnaryOp::NormCdf, t) => match self.tail_of(id) {
-                Some(t) if growth > GROWTH || growth.is_nan() => out.extend(tail_to(t, 1.0)),
-                _ => self.unary(UnaryOp::NormCdf, *t, out)?,
-            },
-            ExprNode::Unary(op, t) => {
-                let logarithm = |t| [Read(t), Write(Step::LogNormalCdf)];
-                let over = |v| [Write(Step::Number(v)), Write(Step::Divide)];
-                match (op, self.tail_of(*t)) {
-                    (UnaryOp::Log, Some(t)) => out.extend(logarithm(t)),
-                    (UnaryOp::Log2, Some(t)) => {
-                        out.extend(logarithm(t).into_iter().chain(over(LN_2)))
-                    }
-                    (UnaryOp::Log10, Some(t)) => {
-                        out.extend(logarithm(t).into_iter().chain(over(LN_10)))
-                    }
-                    (UnaryOp::Sqrt, Some(t)) => out.extend(tail_to(t, 0.5)),
-                    _ => self.unary(*op, *t, out)?,
-                }
-            }
+            ExprNode::Unary(UnaryOp::Neg, t) => out.extend([Read(*t), Write(Step::Negate)]),
+            ExprNode::Unary(op, t) => unary(*op, *t, out)?,
             ExprNode::Binary(BinaryOp::SignPow, t, p) => match self.constant(*p) {
-                Some(p) if p > 0.0 && p.is_finite() => self.signed_power(*t, p, out),
+                Some(p) if p > 0.0 && p.is_finite() => {
+                    out.extend([Read(*t), Write(Step::SignedPower(p))]);
+                }
                 _ => return Err("a signed power needs a constant positive exponent".into()),
             },
             ExprNode::Binary(BinaryOp::CEntropy, a, b) => {
@@ -253,75 +202,6 @@ impl<'a> Reader<'a> {
             ExprNode::Binary(op @ BinaryOp::Rem, ..) => return Err(discontinuous(op.name())),
         }
         Ok(())
-    }
-
-    fn unary(&mut self, op: UnaryOp, t: ExprId, out: &mut Vec<Work>) -> Result<(), String> {
-        use Work::{Read, Write};
-        let number = |v| Write(Step::Number(v));
-        match op {
-            UnaryOp::Cbrt => self.signed_power(t, 1.0 / 3.0, out),
-            UnaryOp::Exp2 => out.extend([
-                number(LN_2),
-                Read(t),
-                Write(Step::Multiply),
-                Write(Step::Of(UnaryOp::Exp)),
-            ]),
-            UnaryOp::Entropy => {
-                out.extend([Read(t), Write(Step::TimesLog), Write(Step::Negate)]);
-            }
-            // (1 + erf(t / sqrt(2))) / 2
-            UnaryOp::NormCdf => out.extend([
-                number(FRAC_1_SQRT_2),
-                Read(t),
-                Write(Step::Multiply),
-                Write(Step::Erf),
-                number(1.0),
-                Write(Step::Add),
-                number(0.5),
-                Write(Step::Multiply),
-            ]),
-            UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Round | UnaryOp::Fract => {
-                return Err(discontinuous(op.name()))
-            }
-            _ => out.extend([Read(t), Write(Step::Of(op))]),
-        }
-        Ok(())
-    }
-
-    /// `t` where `id` is `normcdf(t)` and that reaches into the tail.
-    fn tail_of(&mut self, id: ExprId) -> Option<ExprId> {
-        match self.arena.get(id) {
-            ExprNode::Unary(UnaryOp::NormCdf, t) if self.range(*t).0 < TAIL => Some(*t),
-            _ => None,
-        }
-    }
-
-    /// The largest absolute value of an expression, by [`Self::range`].
-    fn size(&mut self, id: ExprId) -> f64 {
-        let (low, high) = self.range(id);
-        low.abs().max(high.abs())
-    }
-
-    /// `sign(t) |t|^p`, as a power where the sign of `t` is known.
-    fn signed_power(&mut self, t: ExprId, p: f64, out: &mut Vec<Work>) {
-        use Work::{Read, Write};
-        let (low, high) = self.range(t);
-        out.push(Read(t));
-        if p == 1.0 {
-            return;
-        }
-        let odd = p < 1e9 && p.rem_euclid(2.0) == 1.0;
-        out.extend(if odd || low >= 0.0 {
-            vec![Write(Step::Power(p))]
-        } else if high <= 0.0 {
-            vec![
-                Write(Step::Negate),
-                Write(Step::Power(p)),
-                Write(Step::Negate),
-            ]
-        } else {
-            vec![Write(Step::SignedPower(p))]
-        });
     }
 
     /// The angle of the point `(x, y)`, on a half plane that does not hold the cut.
@@ -585,6 +465,24 @@ fn whole_power((low, high): (f64, f64), n: i32) -> (f64, f64) {
     }
 }
 
+fn unary(op: UnaryOp, t: ExprId, out: &mut Vec<Work>) -> Result<(), String> {
+    use Work::{Read, Write};
+    match op {
+        UnaryOp::Exp2 => out.extend([
+            Write(Step::Number(LN_2)),
+            Read(t),
+            Write(Step::Multiply),
+            Write(Step::Of(UnaryOp::Exp)),
+        ]),
+        UnaryOp::Entropy => out.extend([Read(t), Write(Step::TimesLog), Write(Step::Negate)]),
+        UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Round | UnaryOp::Fract => {
+            return Err(discontinuous(op.name()))
+        }
+        _ => out.extend([Read(t), Write(Step::Of(op))]),
+    }
+    Ok(())
+}
+
 /// All of `parts`, joined by `step`; `empty` without any.
 fn fold(out: &mut Vec<Work>, parts: impl Iterator<Item = Vec<Work>>, step: Step, empty: f64) {
     let start = out.len();
@@ -763,73 +661,41 @@ fn apply(node: &ExprNode, at: &[f64]) -> f64 {
     }
 }
 
-/// `normcdf(t)^p`
-fn tail_to(t: ExprId, p: f64) -> [Work; 5] {
-    [
-        Work::Read(t),
-        Work::Write(Step::LogNormalCdf),
-        Work::Write(Step::Number(p)),
-        Work::Write(Step::Multiply),
-        Work::Write(Step::Of(UnaryOp::Exp)),
-    ]
-}
-
-/// The functions of a model that the solver does not have.
-#[derive(Default)]
-pub(crate) struct Functions {
-    /// Signed powers, by exponent.
-    powers: HashMap<u64, Function>,
-    log_normal: Option<Function>,
-}
-
-impl Functions {
-    /// `body` over the variables `vars`.
-    pub(crate) fn expression(&mut self, body: &[Step], vars: &[Var]) -> Expr {
-        let mut stack: Vec<Expr> = Vec::new();
-        for step in body {
-            let mut pop = || stack.pop().expect("a well-formed expression");
-            let value = match *step {
-                Step::Number(v) => v.into(),
-                Step::Variable(k) => vars[k].into(),
-                Step::Negate => -pop(),
-                Step::Power(p) => pop().pow(p),
-                Step::SignedPower(p) => {
-                    let argument = pop();
-                    let known = self.powers.entry(p.to_bits());
-                    let function = known.or_insert_with(|| Function::new(SignedPower::new(p)));
-                    function.of(argument)
+/// `body` over the variables `vars`.
+pub(crate) fn expression(body: &[Step], vars: &[Var]) -> Expr {
+    let mut stack: Vec<Expr> = Vec::new();
+    for step in body {
+        let mut pop = || stack.pop().expect("a well-formed expression");
+        let value = match *step {
+            Step::Number(v) => v.into(),
+            Step::Variable(k) => vars[k].into(),
+            Step::Negate => -pop(),
+            Step::Power(p) => pop().pow(p),
+            Step::SignedPower(p) => pop().signed_pow(p),
+            Step::TimesLog => pop().xlogx(),
+            Step::Of(op) => called(op, pop()),
+            Step::Add
+            | Step::Multiply
+            | Step::Divide
+            | Step::PowerOf
+            | Step::Least
+            | Step::Greatest
+            | Step::RelativeEntropy => {
+                let (b, a) = (pop(), pop());
+                match step {
+                    Step::Add => a + b,
+                    Step::Multiply => a * b,
+                    Step::Divide => a / b,
+                    Step::PowerOf => a.powf(b),
+                    Step::Least => a.min(b),
+                    Step::Greatest => a.max(b),
+                    _ => a.centropy(b),
                 }
-                Step::LogNormalCdf => {
-                    let log = &mut self.log_normal;
-                    let log = log.get_or_insert_with(|| Function::new(LogNormalCdf));
-                    log.of(pop())
-                }
-                Step::TimesLog => pop().xlogx(),
-                Step::Erf => pop().erf(),
-                Step::Of(op) => called(op, pop()),
-                Step::Add
-                | Step::Multiply
-                | Step::Divide
-                | Step::PowerOf
-                | Step::Least
-                | Step::Greatest
-                | Step::RelativeEntropy => {
-                    let (b, a) = (pop(), pop());
-                    match step {
-                        Step::Add => a + b,
-                        Step::Multiply => a * b,
-                        Step::Divide => a / b,
-                        Step::PowerOf => a.powf(b),
-                        Step::Least => a.min(b),
-                        Step::Greatest => a.max(b),
-                        _ => a.centropy(b),
-                    }
-                }
-            };
-            stack.push(value);
-        }
-        stack.pop().expect("a well-formed expression")
+            }
+        };
+        stack.push(value);
     }
+    stack.pop().expect("a well-formed expression")
 }
 
 fn called(op: UnaryOp, t: Expr) -> Expr {
@@ -854,6 +720,8 @@ fn called(op: UnaryOp, t: Expr) -> Expr {
         UnaryOp::Asinh => t.asinh(),
         UnaryOp::Acosh => t.acosh(),
         UnaryOp::Atanh => t.atanh(),
+        UnaryOp::Cbrt => t.cbrt(),
+        UnaryOp::NormCdf => t.norm_cdf(),
         _ => unreachable!("the reader writes {op} in other steps"),
     }
 }

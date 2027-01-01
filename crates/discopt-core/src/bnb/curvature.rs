@@ -199,11 +199,18 @@ fn called(f: Func, b: Iv) -> Option<(Iv, Iv, Iv)> {
                 Elementary::Log1p => minus(square(d)),
                 Elementary::Sigmoid => iv_mul(d, iv_add(one, iv_mul((-2.0, -2.0), v))),
                 Elementary::Softplus => iv_mul(d, iv_add(one, minus(d))),
+                Elementary::NormCdf => minus(iv_mul(b, d)),
+                Elementary::LogNormCdf => minus(iv_mul(d, iv_add(b, d))),
                 Elementary::Sign => return None,
             };
             (v, d, dd)
         }
-        Func::Abs | Func::Custom(_) => return None,
+        Func::SignedPower(f) if b.0 > 0.0 => power(b, f.exponent())?,
+        Func::SignedPower(f) if b.1 < 0.0 => {
+            let (_, d, dd) = power(minus(b), f.exponent())?;
+            (v, d, minus(dd))
+        }
+        Func::Abs | Func::SignedPower(_) | Func::Custom(_) => return None,
     })
 }
 
@@ -416,6 +423,7 @@ impl<'a> Few<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::signed_power::SignedPower;
 
     /// Slopes and second derivatives of every function hold the difference quotients.
     #[test]
@@ -435,6 +443,8 @@ mod tests {
             Func::Entropy,
         ];
         funcs.extend(Elementary::ALL.map(Func::Elementary));
+        let signed = [0.4, 1.852, 3.0].map(|p| SignedPower::new(p).unwrap());
+        funcs.extend(signed.map(Func::SignedPower));
         let boxes = [
             (0.2, 0.7),
             (-0.8, -0.3),

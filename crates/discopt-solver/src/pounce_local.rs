@@ -8,8 +8,9 @@
 //! An `abs`, `max` or `min` whose own side a solution rests on is a column with linear rows
 //! here ([`crate::kinks`]): Newton's method does not converge at a kink.
 
+use crate::forms::by_range;
 use crate::kinks::{is_abs, lifted, pulls, Kink};
-use crate::lifted::{complete, Extra, Lifted, Use};
+use crate::lifted::{complete, Extra, Foreign, Lifted, Use};
 use crate::linear::{balance, Held};
 use discopt_core::bnb::complement::{self, Pair};
 use discopt_core::bnb::elementary::Elementary;
@@ -243,6 +244,9 @@ impl PounceLocal {
         let pairs = complement::pairs(model);
         let products = complement::as_products(model);
         let model = products.as_ref().unwrap_or(model);
+        // For multipliers and local solutions, which are of the model as it was given.
+        let fitted = by_range(model);
+        let model = fitted.as_ref().unwrap_or(model);
         let roots: Vec<ExprId> = std::iter::once(model.objective)
             .chain(model.constraints.iter().map(|c| c.body))
             .collect();
@@ -635,6 +639,8 @@ const FORCE_BALANCE: f64 = 1e-2;
 /// Forces this many times the largest slope of the objective cancel each other, and others
 /// are looked for.
 const HUGE_FORCE: f64 = 1e3;
+/// What a solve leaves of a force that is none.
+const NO_FORCE: f64 = 1e-6;
 /// How near a side or a bound a solution is that has a force from it, relative.
 const HOLDS: f64 = 1e-6;
 /// What those others may miss their balance by, relative to the slope of the objective.
@@ -913,7 +919,7 @@ impl PounceLocal {
         let last = last.filter(|l| self.is_stationary(l))?;
         let left = time.saturating_sub(begun.elapsed());
         let last = self.settled(last, &x, (&lo, &hi), left)?;
-        Some(self.of_the_model(&last, model))
+        (!self.pulls_at_a_pole(&last, &x)).then(|| self.of_the_model(&last, model))
     }
 
     /// `last`, or smaller multipliers at `x` where its forces are huge and cancel. Where the
@@ -1021,6 +1027,14 @@ impl PounceLocal {
         }
         // Not so for a NaN.
         (sum.iter().zip(&most)).all(|(s, m)| s.abs() <= FORCE_BALANCE * m.max(1.0))
+    }
+
+    /// Whether a force of `last` goes through a function where its slope is infinite, as that of
+    /// a cube root at 0: the finite slope that the solver was given there is none.
+    fn pulls_at_a_pole(&mut self, last: &Last, x: &[f64]) -> bool {
+        let x = self.completed(x);
+        let pulls = |u: &Use| u.op.is_steep(x[u.t]) && last.rows[u.row + 1].abs() > NO_FORCE;
+        self.uses.iter().any(pulls)
     }
 
     /// The solution next to `x`, with the added columns next to their values there, and
@@ -1335,7 +1349,7 @@ struct Added {
 }
 
 /// Append to `out` the expressions of `roots`, then the rows of what is `added`: uses of a
-/// caller's operator and kinks. A node several parents read becomes one shared
+/// function POUNCE does not have and kinks. A node several parents read becomes one shared
 /// subexpression, so a shared DAG stays the size it is.
 fn translate(
     model: &ModelRepr,
@@ -1365,10 +1379,7 @@ fn translate(
         }
         let node = arena.get(ExprId(k));
         let own = match node {
-            ExprNode::FunctionCall { func, args } => match Func::of(*func) {
-                Some(Func::Custom(op)) => Some((op, args[0])),
-                _ => None,
-            },
+            ExprNode::FunctionCall { func, args } => Foreign::of(*func).map(|f| (f, args[0])),
             _ => None,
         };
         depth[k] = (operands(node)?.iter().map(|a| depth[a.0]).max()).unwrap_or(0);
@@ -1381,7 +1392,7 @@ fn translate(
             rows.push(Expr::Var(t + 1));
             depth[k] += 1;
             added.extra.push(Extra::Use(Use {
-                op: op.get(),
+                op,
                 t,
                 row,
                 depth: depth[k],
@@ -1485,6 +1496,12 @@ fn elementary(f: Elementary, t: Expr) -> Expr {
             let tail = un(PUn::Log, Expr::Sum(vec![Expr::Const(1.0), tail]));
             Expr::Sum(vec![half(Expr::Sum(vec![t, size])), tail])
         }
+        // (1 + erf(t / sqrt(2))) / 2, to 1e-16. Points are judged with all the digits.
+        Elementary::NormCdf => {
+            let t = bin(PBin::Mul, Expr::Const(std::f64::consts::FRAC_1_SQRT_2), t);
+            half(Expr::Sum(vec![Expr::Const(1.0), un(PUn::Erf, t)]))
+        }
+        Elementary::LogNormCdf => unreachable!("`translate` makes it a column"),
         Elementary::Sign => {
             let t = Expr::Cse(Arc::new(t));
             let is = |op| Expr::Compare(op, Box::new(t.clone()), Box::new(Expr::Const(0.0)));
@@ -1558,7 +1575,9 @@ fn build(
                 Func::Cos => un(PUn::Cos, t),
                 Func::Tanh => un(PUn::Tanh, t),
                 Func::Erf => un(PUn::Erf, t),
-                Func::Custom(_) => unreachable!("`translate` makes it a column"),
+                Func::Custom(_) | Func::SignedPower(_) => {
+                    unreachable!("`translate` makes it a column")
+                }
                 Func::Abs => un(PUn::Abs, t),
                 Func::Entropy => un(PUn::XLogX, t),
                 Func::Elementary(e) => elementary(e, t),
@@ -1577,6 +1596,7 @@ mod tests {
     use discopt_core::bnb::point_check::PointCheck;
     use discopt_core::bnb::spatial_solve::{box_centre, root_box};
     use discopt_core::nl_parser::{parse_nl, parse_nl_file};
+    use discopt_core::signed_power::SignedPower;
 
     fn corpus() -> Vec<(String, ModelRepr)> {
         let dir = concat!(
@@ -1651,6 +1671,9 @@ mod tests {
             MathFunc::Erf,
             MathFunc::Abs,
             MathFunc::Entropy,
+            MathFunc::NormCdf,
+            MathFunc::LogNormCdf,
+            MathFunc::SignedPower(SignedPower::new(1.852).unwrap()),
         ] {
             let mut m = parse_nl(nl).unwrap();
             let args = vec![m.objective];

@@ -69,6 +69,7 @@
 use crate::bnb::elementary::Elementary;
 use crate::operator::OperatorId;
 use crate::presolve::fbbt;
+use crate::signed_power::SignedPower;
 
 /// A single envelope inequality `sum(coeffs[k] * x[cols[k]]) <= rhs`.
 ///
@@ -668,6 +669,9 @@ pub enum Univariate {
     Expm1,
     /// #2610: a function with at most one inflection per branch.
     Elementary(Elementary),
+    /// `f(t) = sign(t) |t|^p`. [`SignedPower::line`] gives its envelope on any box, also on one
+    /// with the inflection at 0 inside.
+    SignedPower(SignedPower),
 }
 
 /// Whether the exponent `p` is an integer (`float(p).is_integer()` in Python).
@@ -698,6 +702,7 @@ impl Univariate {
             }
             Univariate::Custom(_) => None,
             Univariate::Elementary(e) => e.curvature(t_lo, t_hi),
+            Univariate::SignedPower(f) => f.curvature(t_lo, t_hi),
             Univariate::Tanh | Univariate::Erf => {
                 if t_lo >= 0.0 {
                     Some(Curv::Concave)
@@ -817,6 +822,7 @@ impl Univariate {
             Univariate::Custom(op) => op.get().value(t),
             Univariate::Expm1 => t.exp_m1(),
             Univariate::Elementary(e) => e.f(t),
+            Univariate::SignedPower(f) => f.value(t),
         }
     }
 
@@ -869,6 +875,7 @@ impl Univariate {
             }
             Univariate::Custom(op) => op.get().derivative(t),
             Univariate::Elementary(e) => e.fp(t),
+            Univariate::SignedPower(f) => f.derivative(t),
             Univariate::Erf => std::f64::consts::FRAC_2_SQRT_PI * (-t * t).exp(),
             // `1 - tanh(t)**2` (`_UNIVARIATE_FN["tanh"]`).
             Univariate::Tanh => {
@@ -985,6 +992,9 @@ pub fn univariate_t_aux_bounds(t_lo: f64, t_hi: f64, atom: Univariate) -> (f64, 
     }
     if let Univariate::Elementary(e) = atom {
         return e.range(t_lo, t_hi);
+    }
+    if let Univariate::SignedPower(f) = atom {
+        return f.range(t_lo, t_hi);
     }
     let open = (f64::NEG_INFINITY, f64::INFINITY);
     if !(t_lo.is_finite() && t_hi.is_finite()) || t_lo > t_hi {
@@ -1116,16 +1126,21 @@ pub fn univariate_form_rows(
     }
     let flo = atom.f(t_lo);
     let fhi = atom.f(t_hi);
-    if let Univariate::Custom(op) = atom {
-        // The lines are the caller's word, and valid only if they are: `crate::operator`
-        // says so to the caller, and compares each with the values it knows.
+    if let Univariate::Custom(_) | Univariate::SignedPower(_) = atom {
+        // The lines of an operator are the caller's word, and valid only if they are:
+        // `crate::operator` says so to the caller, and compares each with the values it knows.
         // `-w + slope*t <= -constant` from below, `w - slope*t <= constant` from above.
-        let op = op.get();
+        let held = match atom {
+            Univariate::Custom(op) => Some(op.get()),
+            _ => None,
+        };
+        let line = |below: bool, at: f64| match (&held, atom) {
+            (Some(op), _) => op.line(below, t_lo, t_hi, at),
+            (None, Univariate::SignedPower(f)) => f.line(below, t_lo, t_hi, at),
+            (None, _) => None,
+        };
         for at in [t_lo, 0.5 * (t_lo + t_hi), t_hi] {
-            let sides = [
-                (-1.0, op.line(true, t_lo, t_hi, at)),
-                (1.0, op.line(false, t_lo, t_hi, at)),
-            ];
+            let sides = [(-1.0, line(true, at)), (1.0, line(false, at))];
             for (s, line) in sides {
                 let Some((slope, constant)) = line else {
                     continue;
@@ -2033,6 +2048,54 @@ pub fn bilinear_interval_aux_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bnb::elementary::Elementary::{LogNormCdf, NormCdf};
+
+    /// The rows of a signed power hold on its graph, also with 0 inside the box, and there each
+    /// side comes near the graph: no split is needed to get an envelope.
+    #[test]
+    fn a_signed_power_has_rows_on_every_box() {
+        let boxes = [
+            (-3.0, 2.0),
+            (-0.1, 9.0),
+            (-40.0, 0.5),
+            (0.0, 4.0),
+            (-4.0, 0.0),
+            (1.0, 2.0),
+        ];
+        let mut checked = 0;
+        for p in [0.4, 0.9, 1.1, 1.852, 2.0, 5.0] {
+            let atom = Univariate::SignedPower(SignedPower::new(p).unwrap());
+            for (lo, hi) in boxes {
+                // `w = atom(2 x - y)` with `2 x - y` in the box.
+                let mut rows = Vec::new();
+                let form = ([0, 1], [2.0, -1.0]);
+                assert!(univariate_form_rows(
+                    &form.0, &form.1, 0.0, 2, lo, hi, atom, &mut rows
+                ));
+                assert_eq!(rows.len(), 6, "p {p} [{lo}, {hi}]");
+                let mut least = [f64::INFINITY; 2];
+                for k in 0..=400 {
+                    let t = lo + (hi - lo) * f64::from(k) / 400.0;
+                    let x = [0.5 * t + 0.35, 0.7, atom.f(t)];
+                    for (i, (cols, coeffs, rhs)) in rows.iter().enumerate() {
+                        let act: f64 = cols.iter().zip(coeffs).map(|(&j, c)| c * x[j]).sum();
+                        assert!(
+                            act <= rhs + 1e-12 * (1.0 + act.abs()),
+                            "p {p} [{lo}, {hi}] {t}"
+                        );
+                        least[i % 2] = least[i % 2].min(rhs - act);
+                        checked += 1;
+                    }
+                }
+                let size = atom.f(hi) - atom.f(lo);
+                assert!(
+                    least.iter().all(|l| *l <= 1e-2 * size),
+                    "p {p} [{lo}, {hi}] {least:?}"
+                );
+            }
+        }
+        assert_eq!(checked, 6 * 6 * 6 * 401);
+    }
 
     /// Every value over a half-open argument is in its range, and the range closes in
     /// where the function does.
@@ -2695,7 +2758,8 @@ mod tests {
     /// and narrow, and with large magnitudes (the #956 guard's regime).
     #[test]
     fn kind5_hull_and_aux_contain_the_graph() {
-        let boxes: [(Univariate, f64, f64, f64, f64); 18] = [
+        let signed = |p| Univariate::SignedPower(SignedPower::new(p).unwrap());
+        let boxes: [(Univariate, f64, f64, f64, f64); 25] = [
             (Univariate::Exp, 1.0, 0.0, -3.0, 2.0),
             (Univariate::Exp, -0.5, 2.0, -40.0, 10.0),
             (Univariate::Exp, 1.0, 0.0, 30.0, 43.0),
@@ -2714,6 +2778,13 @@ mod tests {
             (Univariate::Sin, -2.0, 1.0, 1.0, 2.5),
             (Univariate::Cos, 1.0, 0.0, -1.5, 1.5),
             (Univariate::Cos, 0.5, 100.0, -3.0, 3.0),
+            (Univariate::Elementary(NormCdf), 1.0, 0.0, -38.0, 0.0),
+            (Univariate::Elementary(NormCdf), 1.0, 0.0, 0.0, 9.0),
+            (Univariate::Elementary(LogNormCdf), 1.0, 0.0, -38.0, 9.0),
+            (Univariate::Elementary(LogNormCdf), 2.0, -1e3, -1e3, 400.0),
+            (signed(1.852), 1.0, 0.0, 0.0, 9.0),
+            (signed(1.852), -2.0, 1.0, 0.5, 40.0),
+            (signed(0.4), 1.0, 0.0, 1e-3, 9.0),
         ];
         let mut n_checked = 0;
         for &(atom, coeff, cst, li, ui) in &boxes {

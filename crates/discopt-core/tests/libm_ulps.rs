@@ -4,6 +4,7 @@
 //! `data/libm_reference.txt` holds it rounded down, so the true value lies between the
 //! reference and the next double.
 
+use discopt_core::normal;
 use discopt_core::presolve::directed::{lib_down, lib_up, next_up};
 
 fn call(name: &str, x: f64, p: f64) -> f64 {
@@ -29,6 +30,10 @@ fn call(name: &str, x: f64, p: f64) -> f64 {
         "atanh" => libm::atanh(x),
         "erf" => libm::erf(x),
         "powf" => x.powf(p),
+        "norm_cdf" => normal::norm_cdf(x),
+        "norm_density" => normal::norm_density(x),
+        "log_norm_cdf" => normal::log_norm_cdf(x),
+        "log_norm_cdf_slope" => normal::log_norm_cdf_slope(x),
         _ => panic!("no function {name}"),
     }
 }
@@ -61,5 +66,5 @@ fn library_errors_are_inside_the_margins() {
     }
     println!("{checked} values, error at most (ulps) {worst:?}");
     assert!(bad.is_empty(), "{} of {checked}: {bad:#?}", bad.len());
-    assert!(checked >= 800 && worst.len() == 21, "{checked} {worst:?}");
+    assert!(checked >= 950 && worst.len() == 25, "{checked} {worst:?}");
 }
