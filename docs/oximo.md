@@ -42,14 +42,16 @@ ends the solve, the result has the best point so far and a bound that is valid a
 | integer, binary, semi-continuous and semi-integer variables | yes |
 | second-order cones, SOS1 and SOS2, indicator constraints | yes |
 | disjunctions (`oximo-gdp`) | by oximo's big-M or hull reformulation |
-| smooth functions, `abs`, `min`, `max`, `signpow`, `atan2`, `normcdf`, `centropy` | yes |
+| smooth functions, `abs`, `min`, `max`, `signpow`, `normcdf`, `centropy` | yes |
 | `a^b` with a variable `b` | where `a` is proven not to be negative |
+| `atan2(y, x)`, which jumps where `y = 0` and `x < 0` | where `x > 0` or a sign of `y` is proven |
 | complementarity | oximo has no constraint for it; see below |
 | `floor`, `ceil`, `trunc`, `round`, `fract`, `%` | refused |
 | positive semidefinite constraints | refused |
 
 A model with something that is refused gives an error that names it. Nothing is approximated.
-`Discopt::new().validate_model(&m, &opts)` tells without a solve.
+`Discopt::new().validate_model(&m, &opts)` tells without a solve. What is to be proven follows
+from the bounds of the variables and the constraints.
 
 ## Choices: disjunctions
 

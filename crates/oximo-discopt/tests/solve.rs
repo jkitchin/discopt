@@ -6,8 +6,8 @@ use oximo_core::prelude::*;
 use oximo_core::ModelCore;
 use oximo_discopt::{Discopt, DiscoptOptions};
 use oximo_solver::{
-    DualStatus, PrimalStatus, Solver, SolverError, SolverResult, TerminationStatus as T,
-    UniversalOptionsExt,
+    DualStatus, InfeasibilityDiagnosis, PrimalStatus, Solver, SolverError, SolverResult,
+    TerminationStatus as T, UniversalOptionsExt,
 };
 use std::time::Duration;
 
@@ -613,6 +613,51 @@ fn what_cannot_be_said_exactly_is_refused_with_the_reason() {
     }
     objective!(m, Min, e);
     refused(&m, "steps");
+}
+
+/// Where the bounds leave it open, a constraint can say where a function is, and without it
+/// there is a refusal and not another function.
+#[test]
+fn constraints_say_where_a_function_is() {
+    let supported = |m: &Model| {
+        let report = Discopt::new().validate_model(m, &DiscoptOptions::default());
+        assert!(report.is_supported(), "{report}");
+    };
+    let m = Model::untyped("angle");
+    variable!(m, -1.0 <= x <= 1.0);
+    variable!(m, -1.0 <= y <= 1.0);
+    objective!(m, Min, y.atan2(x));
+    refused(&m, "atan2");
+    let right = constraint!(m, right, x + 0.25 * y >= 0.5);
+    supported(&m);
+    close(best(&m), (-1.0_f64).atan2(0.75));
+    m.set_constraint_active(right, false).unwrap();
+    refused(&m, "atan2");
+    constraint!(m, above, 2.0 * y - x >= 1.5);
+    supported(&m);
+    close(best(&m), 0.25_f64.atan2(-1.0).min(1.0_f64.atan2(0.5)));
+
+    let m = Model::untyped("power");
+    variable!(m, -1.0 <= x <= 1.0);
+    variable!(m, 2.0 <= n <= 3.0, Int);
+    constraint!(m, positive, x - 0.1 * n >= 0.2);
+    objective!(m, Min, x.pow(n));
+    supported(&m);
+    close(best(&m), 0.125);
+
+    // `atan2(y, x)` is below 2.7 for `y >= 0.5`, and the solver cannot do without that bound.
+    let m = Model::untyped("subsystem");
+    variable!(m, -1.0 <= x <= 1.0);
+    variable!(m, 0.5 <= y <= 1.0);
+    constraint!(m, idle, x + y <= 3.0);
+    constraint!(m, turned, y.atan2(x) >= 3.0);
+    objective!(m, Feasibility);
+    let iis = Discopt::new()
+        .compute_iis(&m, &DiscoptOptions::default())
+        .unwrap();
+    assert_eq!(iis.constraints, [m.constraint_id("turned").unwrap()]);
+    let bounds: Vec<_> = iis.var_bounds.iter().map(|b| b.0.index()).collect();
+    assert_eq!(bounds, [0, 1]);
 }
 
 #[test]

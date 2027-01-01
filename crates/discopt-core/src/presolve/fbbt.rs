@@ -1426,6 +1426,10 @@ fn eval_node_interval(
                     Some(b) => centropy_interval(&a0, &node_bounds[b.0]),
                     None => Interval::new(f64::NEG_INFINITY, f64::INFINITY),
                 },
+                MathFunc::Atan2 => match args.get(1) {
+                    Some(b) => atan2_interval(&a0, &node_bounds[b.0]),
+                    None => Interval::entire(),
+                },
                 MathFunc::Abs => interval_abs(&a0),
                 MathFunc::Sign => Interval::new(-1.0, 1.0),
                 // Single-argument Min/Max (audited with #1582): returning the
@@ -3838,6 +3842,20 @@ fn centropy_interval(a: &Interval, b: &Interval) -> Interval {
         return whole;
     }
     Interval::new(lo, hi)
+}
+
+/// The angles `atan2(y, x)` of the points of a box. Where that is on one side of the origin, away
+/// from the jump at `y = 0, x < 0`, the ends are at corners: a ray from the origin that only
+/// touches a box does so at a corner.
+pub(crate) fn atan2_interval(y: &Interval, x: &Interval) -> Interval {
+    let (mut lo, mut hi) = (-std::f64::consts::PI, std::f64::consts::PI);
+    if (x.lo > 0.0 || y.lo > 0.0 || y.hi < 0.0) && y.lo <= y.hi && x.lo <= x.hi {
+        let corners = [(y.lo, x.lo), (y.lo, x.hi), (y.hi, x.lo), (y.hi, x.hi)];
+        let angles = corners.map(|(y, x)| y.atan2(x));
+        lo = angles.into_iter().fold(f64::INFINITY, f64::min);
+        hi = angles.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    }
+    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
 }
 
 /// Whether `x*ln(x/y)` is defined on the whole box with finite bounds.
@@ -6308,6 +6326,43 @@ mod entropy_tests {
             got.lo,
             got.hi
         );
+    }
+
+    #[test]
+    fn angles_of_a_box_are_enclosed() {
+        let ends = [-1e6, -3.0, -0.4, -1e-9, 0.0, 1e-9, 0.7, 2.0, 1e6];
+        let (mut checked, mut narrow) = (0usize, 0usize);
+        for (i, &yl) in ends.iter().enumerate() {
+            for &yh in &ends[i..] {
+                for (j, &xl) in ends.iter().enumerate() {
+                    for &xh in &ends[j..] {
+                        let r = atan2_interval(&Interval::new(yl, yh), &Interval::new(xl, xh));
+                        for a in 0..=10 {
+                            for b in 0..=10 {
+                                let y = (yl + (yh - yl) * f64::from(a) / 10.0).min(yh);
+                                let x = (xl + (xh - xl) * f64::from(b) / 10.0).min(xh);
+                                let v = crate::expr::atan2(y, x);
+                                assert!(r.lo <= v && v <= r.hi, "{v} at {y}, {x} is not in {r:?}");
+                                checked += 1;
+                            }
+                        }
+                        if xl > 0.0 || yl > 0.0 || yh < 0.0 {
+                            let corners = [(yl, xl), (yl, xh), (yh, xl), (yh, xh)];
+                            let met = |end: f64| {
+                                let at = |&(y, x): &(f64, f64)| (y.atan2(x) - end).abs() < 1e-14;
+                                corners.iter().any(at)
+                            };
+                            assert!(met(r.lo) && met(r.hi), "{r:?}");
+                            narrow += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 200_000 && narrow > 1000, "{checked} {narrow}");
+        let (up, all) = (Interval::new(2.0, f64::INFINITY), Interval::entire());
+        let r = atan2_interval(&up, &all);
+        assert!(r.lo <= 0.0 && r.lo > -1e-14 && (r.hi - std::f64::consts::PI).abs() < 1e-14);
     }
 
     // -- centropy x*ln(x/y) (#1661) --

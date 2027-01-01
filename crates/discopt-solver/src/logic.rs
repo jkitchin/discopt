@@ -659,6 +659,7 @@ pub(crate) fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> 
                     | MathFunc::LogNormCdf
                     | MathFunc::SignedPower(_)
                     | MathFunc::Abs
+                    | MathFunc::Atan2
                     | MathFunc::Min
                     | MathFunc::Max => true,
                     MathFunc::Log | MathFunc::Log2 | MathFunc::Log10 => of(args[0]).lo > 0.0,
