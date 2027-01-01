@@ -57,6 +57,9 @@ mod logic_oa;
 mod lots;
 mod lp_answer;
 mod matrix;
+mod mixing;
+#[cfg(test)]
+mod mixing_tests;
 mod model;
 mod moments;
 mod nl;
@@ -163,6 +166,7 @@ pub use verdict::{solve_judged, Caller, Judge, JudgedAnswer, OnNode, Row, SoFar,
 use crate::eliminate::Shrunk;
 use crate::exact_sums::{exact_sums, with_columns};
 use crate::logic::{Lowered, Writer};
+use crate::mixing::Mixed;
 use crate::rewrite::Rewritten;
 use crate::shrink::Small;
 use discopt_core::bnb::convex_solve::{is_convex_with, is_empty, prove_convex_with, ProvenConvex};
@@ -1315,6 +1319,18 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
             search_nonlinear(model, &whole)
         }));
     }
+    // Before columns are taken out, which the equations of a network are read by.
+    if let Some(first) = as_mixtures(model, &remaining(opts, started)) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.mixing = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
     if let Some(first) = made_smaller(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -1426,6 +1442,62 @@ fn made_smaller(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
         let judged = (small.whole(&x)).and_then(|x| PointCheck::new(model).ok()?.check(&x).ok());
         match judged {
             Some(p) if shrink::same(p.objective, of_small) => {
+                (found.x, found.objective) = (Some(p.x), Some(p.objective));
+            }
+            Some(_) => return None, // not the same model
+            None => found.status = SolveStatus::Unresolved,
+        }
+    }
+    let closed = |(v, b)| linear::gap_closed(v, b, opts);
+    if found.status == SolveStatus::Optimal && !found.objective.zip(found.bound).is_some_and(closed)
+    {
+        found.status = SolveStatus::Unresolved;
+    }
+    Some(found)
+}
+
+/// The search on the model with shares of supplies for its concentrations ([`mixing`]). `None`
+/// where it is no mixing network.
+fn as_mixtures(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> {
+    if !opts.extra.mixing {
+        return None;
+    }
+    let started = Instant::now();
+    check_nesting(model).ok()?;
+    let part = within("concentrations as shares");
+    let share = |t: Duration| started.checked_add(t.mul_f64(shrink::SHARE));
+    let mixed = Mixed::of(model, opts.time_limit.and_then(share))?;
+    drop(part);
+    if let Some(log) = &opts.log {
+        log.line(&format!(
+            "concentrations as shares of supplies: {} columns for {}, {} products for {}",
+            mixed.columns.1, mixed.columns.0, mixed.products.1, mixed.products.0
+        ));
+    }
+    let mixed = Arc::new(mixed);
+    let mut own = remaining(opts, started);
+    own.extra.mixing = false;
+    own.start = own.start.map(|x| mixed.part(&x));
+    let to = Arc::clone(&mixed);
+    own.finder = own.finder.map(|f| f.then(move |x| to.part(x)));
+    let to = Arc::clone(&mixed);
+    let part = (
+        within("shares of supplies"),
+        stands_for(
+            &mixed.model,
+            model,
+            Columns::Curved,
+            move |x, _| to.whole(&x),
+            |b| b,
+        ),
+    );
+    let mut found = search_nonlinear(&mixed.model, &own).ok()?;
+    drop(part);
+    if let Some(x) = found.x.take() {
+        let of_mixed = found.objective.take()?;
+        let judged = PointCheck::new(model).ok()?.check(&mixed.whole(&x)).ok();
+        match judged {
+            Some(p) if shrink::same(p.objective, of_mixed) => {
                 (found.x, found.objective) = (Some(p.x), Some(p.objective));
             }
             Some(_) => return None, // not the same model

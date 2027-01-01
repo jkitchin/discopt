@@ -740,6 +740,9 @@ pub struct Extra {
     /// the tree 4, with a wider gap on 10 and a narrower one on 7. On once it does no harm on models
     /// it was not tuned on. Read by the solver crate.
     pub few_shared: bool,
+    /// Write the concentrations of a mixing network as shares of its supplies. Read by the solver
+    /// crate. Off: it is being measured.
+    pub mixing: bool,
 }
 
 impl Default for Extra {
@@ -766,13 +769,14 @@ impl Default for Extra {
             running_sums: true,
             second_order: true,
             few_shared: false,
+            mixing: false,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 21] = [
+    pub const NAMES: [&'static str; 22] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -794,6 +798,7 @@ impl Extra {
         "running_sums",
         "second_order",
         "few_shared",
+        "mixing",
     ];
 
     /// The switch of the method called `name`.
@@ -820,6 +825,7 @@ impl Extra {
             "running_sums" => Some(&mut self.running_sums),
             "second_order" => Some(&mut self.second_order),
             "few_shared" => Some(&mut self.few_shared),
+            "mixing" => Some(&mut self.mixing),
             _ => None,
         }
     }
