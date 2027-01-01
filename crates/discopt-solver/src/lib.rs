@@ -1338,8 +1338,8 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
             search_nonlinear(model, &whole)
         }));
     }
-    let opts = &remaining(opts, started);
-    if let Some(found) = fewer_columns(model, opts) {
+    // Each from the limit that was given: less what was left here, the time so far counts twice.
+    if let Some(found) = fewer_columns(model, &remaining(opts, started)) {
         return Ok(found);
     }
     search_as_is(model, &remaining(opts, started), true)

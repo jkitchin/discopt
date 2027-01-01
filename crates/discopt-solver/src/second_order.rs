@@ -107,6 +107,9 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
 mod tests {
     use super::*;
     use crate::{Expr, Model, Var};
+    use discopt_core::bnb::spatial_solve::Log;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     struct Random(u64);
 
@@ -509,5 +512,39 @@ mod tests {
         assert!(solve(&build(VarType::Continuous, MOST + 1, 1.0), &opts(true)).is_none());
         let convex = solve(&build(VarType::Continuous, 3, -1.0), &opts(true));
         assert!(convex.is_none(), "one for the convex solver");
+    }
+
+    /// What the test takes is taken from the search once. Its time was taken off twice where it says
+    /// nothing, and the search ended that much before the limit. The log waits here, in the test.
+    #[test]
+    fn a_search_after_an_open_test_has_all_the_time_that_is_left() {
+        let (mut r, mut m) = (Random(3049), Model::new());
+        let x: Vec<Var> = (0..60)
+            .map(|_| m.add_var(VarType::Continuous, 0.0, 1.0).unwrap())
+            .collect();
+        let mut goal = Expr::from(0.0);
+        for (i, &a) in x.iter().enumerate() {
+            for &b in &x[..=i] {
+                goal = goal + r.within(-50.0, 50.0) * (a * b);
+            }
+        }
+        m.set_objective(ObjectiveSense::Minimize, goal).unwrap();
+        let (limit, wait) = (Duration::from_secs(4), Duration::from_millis(1500));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let count = waits.clone();
+        let mut o = opts(true);
+        o.time_limit = Some(limit);
+        o.log = Some(Log::new(move |line| {
+            if line.contains("second-order test") {
+                count.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(wait);
+            }
+        }));
+        let started = std::time::Instant::now();
+        let found = crate::solve(&repr(&m), &o).unwrap();
+        let took = started.elapsed();
+        assert_eq!(waits.load(Ordering::Relaxed), 1);
+        assert_eq!(found.status, SolveStatus::TimeLimit);
+        assert!(took > limit - wait / 2, "it ended after {took:?}");
     }
 }
