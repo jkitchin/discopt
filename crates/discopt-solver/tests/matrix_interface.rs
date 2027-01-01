@@ -952,6 +952,96 @@ fn a_tie_that_the_first_search_leaves_open_has_an_answer() {
     }
 }
 
+/// The costs are multiples of the rows but for the last digit, by which there is no optimum. What
+/// was said of such a model depended on the steps of the simplex method: some were `Optimal`, all
+/// of these among them. Each has a point, which is given too, and its objective is an optimum of
+/// the model with costs that tie exactly.
+#[test]
+fn a_tie_without_an_end_is_never_optimal() {
+    let models = [
+        // `0.1 x + 0.2 y + 0.3 z` over `x + 2 y + 3 z >= 5`, and 0.1 + 0.2 for 0.3.
+        (
+            vec![FREE, FREE, FREE],
+            vec![(5.0, vec![1.0, 2.0, 3.0], INF)],
+            vec![0.1, 0.2, 0.1 + 0.2],
+            0.5,
+        ),
+        (
+            vec![FREE, open(-INF, 2.5), open(0.0, INF)],
+            vec![
+                (0.0, vec![0.1, 0.0, -0.3], 0.0),
+                (1.75, vec![4.0, 0.7, 3.0], 1.75),
+            ],
+            vec![8.1, 1.4, 5.7],
+            3.5,
+        ),
+        (
+            vec![FREE, open(-INF, -2.5), open(-INF, 0.0)],
+            vec![(-INF, vec![0.7, 0.7, -1.0], -0.75)],
+            vec![-0.48999999999999994, -0.48999999999999994, 0.7],
+            0.525,
+        ),
+        (
+            vec![
+                FREE,
+                open(-INF, 2.5),
+                open(-5.5, INF),
+                FREE,
+                open(-INF, 1.0),
+                open(-5.5, INF),
+            ],
+            vec![
+                (-INF, vec![4.0, 0.0, -0.3, 0.0, 0.0, 1.0], -2.05),
+                (-11.5, vec![0.0, 0.0, 4.0, 3.0, -1.0, 0.0], -11.5),
+                (1.5, vec![0.0, -1.0, 0.0, -1.0, 0.0, -1.0], INF),
+            ],
+            vec![-2.8, -2.0, 4.21, 1.0, -1.0, -2.7],
+            -7.065,
+        ),
+    ];
+    let solved = |model: &Dense| {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        m.solve().unwrap()
+    };
+    for (k, (vars, rows, costs, best)) in models.into_iter().enumerate() {
+        let mut model = Dense { vars, rows, costs };
+        let lp = model.model().solve_lp().unwrap();
+        let s = &lp.outcome;
+        assert_eq!(s.status, SolveStatus::Unbounded, "{k}: {s:?}");
+        assert!(near(s.objective.unwrap(), best, 1e-6), "{k}: {s:?}");
+        assert!(s.bound.is_none(), "{k}: {s:?}");
+        assert!(lp.primal_ray().is_some() && lp.basis().is_none(), "{k}");
+        // With an integer, and with an end for every direction.
+        let first = model.vars[0];
+        model.vars[0].0 = VarType::Integer;
+        let s = solved(&model);
+        assert_eq!(s.status, SolveStatus::Unbounded, "{k}: {s:?}");
+        assert!(s.objective.is_some() && s.bound.is_none(), "{k}: {s:?}");
+        model.vars[0] = first;
+        model.vars.iter_mut().for_each(|v| v.1 = v.1.max(-1e3));
+        let s = solved(&model);
+        assert_eq!(s.status, SolveStatus::Optimal, "{k}: {s:?}");
+    }
+    let mixed = Dense {
+        vars: vec![
+            open(-INF, 1.0),
+            open(-INF, 2.0),
+            whole(3.0, INF),
+            open(-INF, 2.5),
+        ],
+        rows: vec![
+            (4.95, vec![-1.0, 0.0, 1.0, 0.1], 4.95),
+            (-1.8, vec![0.2, -1.0, 0.0, 0.0], -1.8),
+        ],
+        costs: vec![-1.94, -0.3, 2.0, 0.2],
+    };
+    let s = solved(&mixed);
+    assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+    assert!(near(s.objective.unwrap(), 9.36, 1e-6), "{s:?}");
+}
+
 /// Solutions that repeat for ever along the integers, `(7, 10, -10)` further in the first model,
 /// with a gap below the best of them: every node has one again and the bound does not move. One
 /// cut closes the gap. It needs ten times the row, or it was thrown away because an integer has no
