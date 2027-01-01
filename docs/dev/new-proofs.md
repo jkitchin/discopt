@@ -1,0 +1,39 @@
+# MINLPLib models proved here that no listed solver has closed
+
+A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
+it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
+2026-12-31. **29 models, 26 of them by discopt itself.**
+
+| models | value | best listed bound | method (`performance-plan.md`) | time |
+|---|---|---|---|---|
+| `sporttournament40`, `42`, `44`, `46`, `48`, `50` | 746, 850, 922, 1034, 1154, 1198 | 756, 862, 932, 1048, 1170, 1218 | elimination in integers, 308 | 2.3 to 18 s; 59 and 107 s |
+| `autocorr_bern35-35fix`, `40-40`, `45-45` | -41068, -68064, -112916 | -71356, -189737, -410399 | fixing signs, 309 | 1.4 s, 4 and 38 s with four threads |
+| `autocorr_bern50-38`, `50-50` | -233432, -168296 | -1002170, -791904 | fixing signs, 309 | 244 and 551 s with four threads |
+| `hadamard_6` | 9 | 9.75 | fixing signs, 309 | 5.5 s with two threads |
+| `ex6_2_5`, `ex6_2_7`, `ex6_2_13` | -70.75208, -0.1608476, -0.2162094 | -111.42, -1.067, -0.2162312 | faces and linked phases, 311 | under 1 s |
+| `powerflow0030p`, `0039p`, `0118p` | 576.893, 41869.05, 129657.09 | 572.840, 41818.28, 127641.12 | semidefinite relaxation, 312 | 0.5, 0.4, 6.5 s |
+| `powerflow0039r`, `0118r` | 41869.05, 129657.09 | 41804.88, 126250.18 | Shor relaxation, 239 and 240 | 0.2, 2.8 s with `relaxation=shor` |
+| `transswitch0014r`, `0014p` | 8082.58 | 0, 7622.89 | tree over switches, 312 | 2.7, 4.4 s with four threads |
+| `transswitch0030r`, `0030p` | 573.918 | 0, 0 | tree over switches, 312 | 22, 43 s with four threads |
+| `transswitch0039r`, `0039p` | 41866.12 | 27081.57, 19029.24 | tree over switches, 312 | 6.5, 6.0 s with four threads |
+| `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
+
+How each was checked, besides the solver's own proof:
+
+- `sporttournament`, `autocorr_bern`: the listed point in integers. `40` and `42`, and all of `autocorr_bern`, also by a second
+  program, for the latter with the polynomial compared term by term with the file.
+- `ex6_2`: each phase bounded with outward rounding by a second program.
+- `powerflow`: a second program bounds the Lagrange function by the smallest eigenvalue of its matrix, from the `.gms` text.
+- `transswitch`: a second program with its own tree and another conic solver, from the `.gms` text; for `0030p` through `0030r`,
+  whose rows are all rows of the other in rectangular coordinates.
+- `hadamard`: one program; the values agree with the maximal determinants in OEIS A003432.
+
+Not new to mathematics: the maximal determinants are known. The `ex6_2` models come from a handbook of test problems and were
+probably solved by special methods there. Shor's relaxation is known to be exact for IEEE networks (Lavaei and Low 2012), and
+Kocuk, Dey and Sun (2017) report gaps of 0.01 to 0.03 % for switching on similar data. For the others no earlier proof is known
+to us, which is not a claim that there is none.
+
+`ex6_2_13` is a close call: the best listed bound is off by 1.01e-4.
+
+Not counted: `powerflow0300r` has no feasible point, by the second program, but its twin in polar coordinates is listed as
+infeasible already. Looked at and not proved: `ex8_3_*`, section 313.

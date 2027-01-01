@@ -2271,3 +2271,11 @@ An option of the crate, as in the rows of 2026-12-29.
 | option | what | evidence | state |
 |---|---|---|---|
 | `faces` (`discopt-solver` `scale.rs`, `linked.rs`; `Extra::faces`) | A nonconvex model that grows with a power of a factor on its continuous variables is searched on the far faces of its box. Where linear rows link several such functions, they are priced at the multipliers of the best point and each function is solved by itself. What does not close goes to the search. Bound-changing. Tests in both modules: grades against values, faces against the tree, multipliers of the wrong sign, a box away from the origin. | `performance-plan.md` section 311. 10 s, one thread: 175 random models, 160 proved for 126, none lost, no value differs; 16 of the 867 models of MINLPLib with at most 200 variables have this form, 16 proved for 13. | **Graduated, default ON** (2026-12-31); `faces = 0` opts out. |
+
+### Rows added 2026-12-31 (power flow and switched quadratic parts)
+
+An option of the crate, as in the rows of 2026-12-29.
+
+| option | what | evidence | state |
+|---|---|---|---|
+| `semidefinite` (`discopt-solver` `polar.rs`, `switched.rs`; `Extra::semidefinite`) | A quadratic model in polar coordinates, or with nonconvex quadratic parts that 0/1 variables switch on, gets a semidefinite relaxation with two copies per switch, and a tree over the switches. Every bound is proved from its multipliers. Where more than 5 % is open after the first relaxation the search starts as without it. Bound-changing. Tests in both modules: rows at points with their copies, bounds against points and against the search, both coordinates, convex parts. | `performance-plan.md` section 312. 30 s, one thread: 33 of the 1,609 models of MINLPLib have this form, 12 more settled, none lost, no bound beyond a known value; `gastrans` 0.6 -> 1.7 s, the rest within noise. 80 random networks, 10 s: 58 solved for 51, none lost, no contradiction. | **Graduated, default ON** (2026-12-31); `semidefinite = 0` opts out. |

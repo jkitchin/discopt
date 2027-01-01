@@ -301,17 +301,20 @@ def shor_solution(
         return None
     from pounce.qp import solve_socp
 
-    got = solve_socp(
-        c=c / unit,
-        A=moment.matrix(eq) if eq else None,
-        b=np.asarray(eq_rhs) if eq else None,
-        G=moment.matrix(le),
-        h=h,
-        cones=cones,
-        tol=TOLERANCE,
-        max_iter=MAX_ITERATIONS,
-        time_limit=remaining,
-    )
+    from discopt._one_thread import conic_solve
+
+    with conic_solve():
+        got = solve_socp(
+            c=c / unit,
+            A=moment.matrix(eq) if eq else None,
+            b=np.asarray(eq_rhs) if eq else None,
+            G=moment.matrix(le),
+            h=h,
+            cones=cones,
+            tol=TOLERANCE,
+            max_iter=MAX_ITERATIONS,
+            time_limit=remaining,
+        )
     logger.info(
         "Shor relaxation: %d moments, %d cones of order <= %d, %s after %d iterations",
         len(moment.column),

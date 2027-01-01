@@ -433,9 +433,12 @@ def _exact_rows_problem(
     return None
 
 
-def ns_bound(y: np.ndarray, sf: StdForm) -> Optional[float]:
+def ns_bound(y: np.ndarray, sf: StdForm, *, margin: bool = True) -> Optional[float]:
     """Neumaier--Shcherbina safe lower bound on ``min cᵀx`` (plus ``obj_const``) from
-    any dual ``y``, computed in Rust. ``None`` means ``-inf``."""
+    any dual ``y``, computed in Rust. ``None`` means ``-inf``.
+
+    ``margin=False`` is the proved value itself; the default is that less ``NS_MARGIN_REL``
+    of the size of its terms (``refine.rs``), which is what a search prunes with."""
     from discopt._rust import ns_safe_bound_csc_py
 
     g = ns_safe_bound_csc_py(
@@ -449,6 +452,7 @@ def ns_bound(y: np.ndarray, sf: StdForm) -> Optional[float]:
         sf.b,
         sf.xl,
         sf.xu,
+        margin=margin,
     )
     return None if g is None else float(g) + sf.obj_const
 
@@ -841,6 +845,7 @@ def certify_lp_dual(
     deadline: Optional[float] = None,
     *,
     exact: bool = True,
+    margin: bool = True,
 ) -> tuple[Optional[float], str, str]:
     """The NS safe-bound ladder that decides whether an LP point at ``obj`` is
     certified optimal: ``(bound, provenance, why)``.
@@ -859,15 +864,19 @@ def certify_lp_dual(
 
     ``exact=False`` stops before the exact correction, the one rung whose cost is not
     negligible (#2067: a caller certifying every B&B node rations it per solve).
+
+    ``margin=False`` gives the proved bounds without the margin of :func:`ns_bound`: for the
+    bound that the answer of an LP is given with (#3030). With it, an optimum whose terms are
+    of size ``S`` was ``1e-12 S`` from its own bound, however tight the gap asked for.
     """
     thr = CERT_ABS + CERT_REL * abs(obj)
     # Every candidate below is a valid lower bound, so the largest one is too.
-    ns = ns_bound(y, sf)
+    ns = ns_bound(y, sf, margin=margin)
     provenance = ""
     why = ""
     if ns is None or obj - ns > thr:
         box = fbbt_box(sf)
-        g = ns_bound(y, box)
+        g = ns_bound(y, box, margin=margin)
         if g is not None and (ns is None or g > ns):
             ns, provenance = g, "ns-fbbt-box"
         if ns is None or obj - ns > thr:
@@ -877,7 +886,7 @@ def certify_lp_dual(
                 y_s = scaled_dual_for_open_columns(y, _sf_try)
                 if y_s is None:
                     continue
-                g = ns_bound(y_s, _sf_try)
+                g = ns_bound(y_s, _sf_try, margin=margin)
                 if g is not None and (ns is None or g > ns):
                     ns, provenance = g, "ns-scaled-dual"
         y_c = denoised_dual(y) if ns is None or obj - ns > thr else None
@@ -885,7 +894,7 @@ def certify_lp_dual(
             # #2868: rounding noise in ``y`` that a large column bound multiplies.
             for _sf_try in (sf, box):
                 for cand in (y_c, scaled_dual_for_open_columns(y_c, _sf_try)):
-                    g = None if cand is None else ns_bound(cand, _sf_try)
+                    g = None if cand is None else ns_bound(cand, _sf_try, margin=margin)
                     if g is not None and (ns is None or g > ns):
                         ns, provenance = g, "ns-denoised-dual"
         if exact and (ns is None or obj - ns > thr):
@@ -2134,7 +2143,7 @@ def solve_lp_std(
             )
             # The caller's own time_limit only; the work is capped by count.
             deadline = None if time_limit is None else t0 + float(time_limit)
-            ns, provenance, why = certify_lp_dual(y, sf, obj, deadline=deadline)
+            ns, provenance, why = certify_lp_dual(y, sf, obj, deadline=deadline, margin=False)
             if why:
                 out.message = f"exact dual correction: {why}"
             if provenance:

@@ -1471,6 +1471,8 @@ def _project_to_feasible_until(
     import scipy.sparse as sp
     from pounce.qp import solve_qp
 
+    from discopt._one_thread import conic_solve
+
     x0 = np.asarray(x0, dtype=float).ravel()
     n = x0.size
     x_l = np.asarray(lb, dtype=float).ravel()
@@ -1552,19 +1554,20 @@ def _project_to_feasible_until(
             remaining = None if deadline is None else float(deadline) - _now()
             if remaining is not None and remaining <= 0.0:
                 raise _RepairDeadline()
-            res = solve_qp(
-                P=P,
-                c=c_lin,
-                A=A,
-                b=b,
-                G=G,
-                h=h,
-                lb=z_lo,
-                ub=z_hi,
-                tol=tol,
-                check_psd=False,
-                time_limit=remaining,
-            )
+            with conic_solve():
+                res = solve_qp(
+                    P=P,
+                    c=c_lin,
+                    A=A,
+                    b=b,
+                    G=G,
+                    h=h,
+                    lb=z_lo,
+                    ub=z_hi,
+                    tol=tol,
+                    check_psd=False,
+                    time_limit=remaining,
+                )
             if getattr(res, "status", None) == "time_limit":
                 raise _RepairDeadline()
             if not res.success:

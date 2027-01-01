@@ -383,7 +383,11 @@ pub const REFINE_INF: f64 = 1e20;
 /// raise one, and every bound that was valid before is unchanged where the enclosure
 /// is tighter than the margin (the common case: it costs ~`n·ulp`, the margin `1e-12`).
 /// Dropping the margin would tighten bounds and is therefore a bound-changing step
-/// under CLAUDE.md §5, not part of the #1956 soundness fix.
+/// under CLAUDE.md §5, not part of the #1956 soundness fix. The bounds that a search
+/// prunes with keep it. The bound that the answer of an LP is given with does not
+/// ([`ns_proved_bound_csc`], #3030): no search reads it, and `S` measures the terms of the
+/// objective, not the gap that was asked for, so an optimum of `2e8` was `2e-4` from its
+/// own bound at every tolerance.
 pub const NS_MARGIN_REL: f64 = 1e-12;
 
 /// Whether the safe bounds subtract [`NS_MARGIN_REL`]. Default **ON** — it is a
@@ -617,22 +621,61 @@ pub fn ns_safe_bound_csc(
     l: &[f64],
     u: &[f64],
 ) -> Option<f64> {
+    ns_eval_csc(y, c, col_ptr, row_idx, vals, m, n, b, l, u)?.finish()
+}
+
+/// [`ns_safe_bound_csc`] without [`NS_MARGIN_REL`]: the proved enclosure alone, for the bound
+/// that an LP's answer is given with (#3030).
+///
+/// Proved `<= g(y)`, as the other is, and never below it, for that one is the smaller of this
+/// and the value less the margin. `None` in the same cases. `DISCOPT_NS_MARGIN` does not
+/// change it.
+#[allow(clippy::too_many_arguments)]
+pub fn ns_proved_bound_csc(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    m: usize,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> Option<f64> {
+    ns_eval_csc(y, c, col_ptr, row_idx, vals, m, n, b, l, u)?.rigorous
+}
+
+/// The evaluation behind [`ns_safe_bound_csc`] and [`ns_proved_bound_csc`].
+#[allow(clippy::too_many_arguments)]
+fn ns_eval_csc(
+    y: &[f64],
+    c: &[f64],
+    col_ptr: &[usize],
+    row_idx: &[usize],
+    vals: &[f64],
+    m: usize,
+    n: usize,
+    b: &[f64],
+    l: &[f64],
+    u: &[f64],
+) -> Option<NsEval> {
     // The exact products are `f64::mul_add`, which a baseline x86-64 build calls through
     // libm: 12 % of the search time on a small-LP tree (#2895). Fused either way, so both
     // arms return the same bits.
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("fma") {
         // SAFETY: the feature the function needs was just detected.
-        return unsafe { ns_safe_bound_csc_fma(y, c, col_ptr, row_idx, vals, m, n, b, l, u) };
+        return unsafe { ns_eval_csc_fma(y, c, col_ptr, row_idx, vals, m, n, b, l, u) };
     }
-    ns_safe_bound_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
+    ns_eval_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
 }
 
-/// [`ns_safe_bound_csc_any`] with the hardware fused multiply-add.
+/// [`ns_eval_csc_any`] with the hardware fused multiply-add.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "fma")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn ns_safe_bound_csc_fma(
+unsafe fn ns_eval_csc_fma(
     y: &[f64],
     c: &[f64],
     col_ptr: &[usize],
@@ -643,13 +686,13 @@ unsafe fn ns_safe_bound_csc_fma(
     b: &[f64],
     l: &[f64],
     u: &[f64],
-) -> Option<f64> {
-    ns_safe_bound_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
+) -> Option<NsEval> {
+    ns_eval_csc_any(y, c, col_ptr, row_idx, vals, m, n, b, l, u)
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn ns_safe_bound_csc_any(
+fn ns_eval_csc_any(
     y: &[f64],
     c: &[f64],
     col_ptr: &[usize],
@@ -660,7 +703,7 @@ fn ns_safe_bound_csc_any(
     b: &[f64],
     l: &[f64],
     u: &[f64],
-) -> Option<f64> {
+) -> Option<NsEval> {
     if y.len() != m || !y.iter().all(|v| v.is_finite()) {
         return None;
     }
@@ -672,8 +715,7 @@ fn ns_safe_bound_csc_any(
             aty = aty.add_prod(vals[p], y[row_idx[p]]);
         }
         aty
-    })?
-    .finish()
+    })
 }
 
 /// A repair of `y` whose reduced costs are safely signed on every open column of
@@ -1692,6 +1734,108 @@ mod tests {
         assert!(e.upper() - e.lower() < 1e-14);
     }
 
+    /// `g(y)` over the rationals: `b'y + sum_j min over [l_j, u_j] of (c - A'y)_j x_j`.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_g(
+        y: &[f64],
+        c: &[f64],
+        a: &[f64],
+        m: usize,
+        n: usize,
+        b: &[f64],
+        l: &[f64],
+        u: &[f64],
+    ) -> num_rational::BigRational {
+        use num_rational::BigRational;
+        let q = |v: f64| BigRational::from_float(v).expect("finite");
+        let mut g = (0..m).fold(q(0.0), |g, i| g + q(b[i]) * q(y[i]));
+        for j in 0..n {
+            let rc = (0..m).fold(q(c[j]), |r, i| r - q(a[i * n + j]) * q(y[i]));
+            g += (&rc * q(l[j])).min(&rc * q(u[j]));
+        }
+        g
+    }
+
+    /// #3030: the bound without the margin, against `g(y)` in exact arithmetic with no
+    /// tolerance: never above it, never below the bound with the margin, and within the
+    /// rounding of one number of `g(y)` where the terms do not cancel further than that.
+    #[test]
+    fn issue_3030_proved_bound_is_below_exact_g_and_not_below_the_safe_bound() {
+        use num_rational::BigRational;
+        let q = |v: f64| BigRational::from_float(v).expect("finite");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let (mut compared, mut tighter) = (0, 0);
+        for case in 0..4000 {
+            let (m, n) = (case % 4, 1 + case % 5);
+            // Magnitudes from 1e-k to 1e+k, so that the terms cancel in some cases.
+            let k = (case % 13) as f64;
+            let mut any = || {
+                let sign = if unit() < 0.5 { -1.0 } else { 1.0 };
+                sign * 10f64.powf((2.0 * unit() - 1.0) * k) * (0.5 + unit())
+            };
+            let y: Vec<f64> = (0..m).map(|_| any()).collect();
+            let b: Vec<f64> = (0..m).map(|_| any()).collect();
+            let a: Vec<f64> = (0..m * n).map(|_| any()).collect();
+            // Every other cost is priced out but for its rounding (#1956).
+            let c: Vec<f64> = (0..n)
+                .map(|j| match j % 2 {
+                    0 => any(),
+                    _ => (0..m).map(|i| a[i * n + j] * y[i]).sum(),
+                })
+                .collect();
+            let (l, u): (Vec<f64>, Vec<f64>) = (0..n)
+                .map(|_| {
+                    let (p, q) = (any(), any());
+                    (p.min(q), p.max(q))
+                })
+                .unzip();
+            let (cp, ri, v) = dense_to_csc(&a, m, n);
+            let proved = ns_proved_bound_csc(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u).unwrap();
+            let safe = ns_safe_bound_csc(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u).unwrap();
+            let g = exact_g(&y, &c, &a, m, n, &b, &l, &u);
+            assert!(q(proved) <= g, "UNSOUND in case {case}: {proved}");
+            assert!(proved >= safe, "case {case}: {proved} < {safe}");
+            compared += 1;
+            tighter += usize::from(proved > safe);
+        }
+        assert_eq!(compared, 4000);
+        // Not all: where the terms cancel, the rounding can be more than the margin.
+        assert!(tighter > 3000, "the margin is still there: {tighter}");
+    }
+
+    /// The LP of #3030: no rows, both columns at a bound of 2e11 and 1e15. The bound with the
+    /// margin is 2e-4 off, the proved one is the optimum rounded once.
+    #[test]
+    fn issue_3030_box_lp_bound_is_its_optimum() {
+        let (c, l, u) = ([-1e-12, -1e-3], [0.0, 0.0], [1e15, 2e11]);
+        let g = |f: fn(
+            &[f64],
+            &[f64],
+            &[usize],
+            &[usize],
+            &[f64],
+            usize,
+            usize,
+            &[f64],
+            &[f64],
+            &[f64],
+        ) -> Option<f64>| {
+            f(&[], &c, &[0, 0, 0], &[], &[], 0, 2, &[], &l, &u).unwrap()
+        };
+        let (proved, safe) = (g(ns_proved_bound_csc), g(ns_safe_bound_csc));
+        assert!(
+            proved == -200_001_000.0 || proved == (-200_001_000.0f64).next_down(),
+            "{proved}"
+        );
+        assert!((-200_001_000.0 - safe - 2e-4).abs() < 1e-6, "{safe}");
+    }
+
     // Dense a (row-major m×n) -> CSC arrays (col_ptr, row_idx, vals).
     fn dense_to_csc(a: &[f64], m: usize, n: usize) -> (Vec<usize>, Vec<usize>, Vec<f64>) {
         let mut col_ptr = vec![0usize; n + 1];
@@ -1775,7 +1919,8 @@ mod tests {
             let c: Vec<f64> = (0..n).map(|_| scale * rnd()).collect();
             let b: Vec<f64> = (0..m).map(|_| rnd()).collect();
             let (l, u) = (vec![-1.0; n], vec![3.0; n]);
-            let any = ns_safe_bound_csc_any(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u);
+            let any =
+                ns_eval_csc_any(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u).and_then(NsEval::finish);
             let got = ns_safe_bound_csc(&y, &c, &cp, &ri, &v, m, n, &b, &l, &u);
             assert_eq!(got.map(f64::to_bits), any.map(f64::to_bits));
             bounded += usize::from(got.is_some());

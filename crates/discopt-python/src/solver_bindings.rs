@@ -85,8 +85,11 @@ pub fn is_rounded_py(py: Python<'_>, repr: &PyModelRepr) -> bool {
 /// `deterministic` is the option of the same name of `discopt_solver::Model`: the path of
 /// the search no longer depends on the machine's speed, and `time_limit_s` alone is read
 /// from the clock.
+///
+/// `one_thread` keeps the whole solve on one, its factorizations too, and `threads` is about
+/// the tree alone: its default is not what a user asked for.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, shrink=true, debug=None, on_node=None, on_point=None, writes_rows=false, on_cut=None, deterministic=false))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, finder=None, switched=false, others_follow=false, shrink=true, debug=None, on_node=None, on_point=None, writes_rows=false, on_cut=None, deterministic=false, one_thread=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_model_py<'py>(
     py: Python<'py>,
@@ -108,6 +111,7 @@ pub fn solve_model_py<'py>(
     writes_rows: bool,
     on_cut: Option<PyObject>,
     deterministic: bool,
+    one_thread: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -123,6 +127,7 @@ pub fn solve_model_py<'py>(
         switched,
         others_follow,
         deterministic,
+        one_thread,
         ..SolveOptions::default()
     };
     opts.extra.shrink = shrink;
@@ -145,7 +150,7 @@ pub fn solve_model_py<'py>(
 /// `on_node`, `on_point` and `on_cut` are as there, and hear of nothing if the answer is `None`;
 /// the last two do not go together.
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None, on_point=None, writes_rows=false, on_cut=None, deterministic=false))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, threads=1, start=None, log=None, switched=false, debug=None, on_node=None, on_point=None, writes_rows=false, on_cut=None, deterministic=false, one_thread=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_if_convex_py<'py>(
     py: Python<'py>,
@@ -165,6 +170,7 @@ pub fn solve_if_convex_py<'py>(
     writes_rows: bool,
     on_cut: Option<PyObject>,
     deterministic: bool,
+    one_thread: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -179,6 +185,7 @@ pub fn solve_if_convex_py<'py>(
         log: log.map(lines_to),
         switched,
         deterministic,
+        one_thread,
         ..SolveOptions::default()
     };
     if on_point.is_some() && on_cut.is_some() {
@@ -473,7 +480,7 @@ fn searched<'py, T: Send>(
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
 /// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None, deterministic=false))]
+#[pyo3(signature = (repr, time_limit_s=None, prove_time_s=None, rel_gap=1e-4, abs_gap=1e-6, start=None, from_duals=None, log=None, debug=None, deterministic=false, one_thread=false))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn solve_convex_once_py<'py>(
     py: Python<'py>,
@@ -487,6 +494,7 @@ pub fn solve_convex_once_py<'py>(
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
     deterministic: bool,
+    one_thread: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let prove_time = prove_time_s.map(seconds).transpose()?.flatten();
     let opts = SolveOptions {
@@ -498,6 +506,7 @@ pub fn solve_convex_once_py<'py>(
             .transpose()?,
         log: log.map(lines_to),
         deterministic,
+        one_thread,
         ..SolveOptions::default()
     };
     let from = from_duals.map(|(rows, lower, upper, barrier)| Duals {
@@ -556,7 +565,7 @@ pub fn solve_convex_once_py<'py>(
 /// reduced costs of the variables for the objective as it is minimised, empty without an
 /// optimal point; and `pivots`. `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None, deterministic=false))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, debug=None, deterministic=false, one_thread=false))]
 pub fn solve_lp_model_py<'py>(
     py: Python<'py>,
     repr: &PyModelRepr,
@@ -565,12 +574,14 @@ pub fn solve_lp_model_py<'py>(
     abs_gap: f64,
     debug: Option<Bound<'py, PyAny>>,
     deterministic: bool,
+    one_thread: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
         rel_gap,
         abs_gap,
         deterministic,
+        one_thread,
         ..SolveOptions::default()
     };
     let by = |model: &ModelRepr, opts: &SolveOptions| {
@@ -591,7 +602,7 @@ pub fn solve_lp_model_py<'py>(
 /// `None` when it is not one; otherwise the dict of [`solve_model_py`]. `debug` is as for
 /// [`solve_if_convex_py`].
 #[pyfunction]
-#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None, deterministic=false))]
+#[pyo3(signature = (repr, time_limit_s=None, rel_gap=1e-4, abs_gap=1e-6, max_nodes=None, start=None, log=None, debug=None, deterministic=false, one_thread=false))]
 #[allow(clippy::too_many_arguments)]
 pub fn solve_geometric_py<'py>(
     py: Python<'py>,
@@ -604,6 +615,7 @@ pub fn solve_geometric_py<'py>(
     log: Option<PyObject>,
     debug: Option<Bound<'py, PyAny>>,
     deterministic: bool,
+    one_thread: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
     let opts = SolveOptions {
         time_limit: time_limit_s.map(seconds).transpose()?.flatten(),
@@ -615,6 +627,7 @@ pub fn solve_geometric_py<'py>(
             .transpose()?,
         log: log.map(lines_to),
         deterministic,
+        one_thread,
         ..SolveOptions::default()
     };
     let by =
@@ -893,13 +906,18 @@ fn watched<T: Send>(
     };
     let raised = calls.raised.clone();
     let mut wanted = None;
+    // A caller's own scope holds for the thread that the search has here.
+    let one_thread = discopt_core::parallel::is_one_thread();
     let answer = std::thread::scope(|scope| -> PyResult<_> {
         if !threads {
             return Ok(work(model, &calls));
         }
         // The end of the search drops its way to here and so wakes this thread: many models
         // are solved, or not proven convex, in a few ms.
-        let search = scope.spawn(move || work(model, &calls));
+        let search = scope.spawn(move || {
+            let _one = discopt_core::parallel::one_thread(one_thread);
+            work(model, &calls)
+        });
         let jobs = Mutex::new(jobs);
         loop {
             let job = py.allow_threads(|| {

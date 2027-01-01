@@ -599,6 +599,11 @@ pub struct SolveOptions {
     /// The search is the same on every run with one number and differs between two.
     /// Every other search is serial and does not read this.
     pub threads: usize,
+    /// Keep all of the solve on one thread (#3029): every tree is searched by one, whatever
+    /// `threads` says, and no factorization of the local solver starts a thread pool. The
+    /// factors have the same bits either way, so beside `threads = 1` this changes the time and
+    /// the memory of a solve and not its path.
+    pub one_thread: bool,
     /// A point to start from, one value per scalar variable, NaN where none is given.
     /// A complete one the model accepts is the first incumbent. Any other only says
     /// where the local solver starts, with the given integers fixed. It is a hint: no
@@ -696,6 +701,10 @@ pub struct Extra {
     /// variables is solved on the faces of its box (`docs/dev/performance-plan.md`, section
     /// 311). Read by the solver crate.
     pub faces: bool,
+    /// A quadratic model that is given in polar coordinates, or has parts that 0/1 variables
+    /// switch on, is tried with semidefinite relaxations (`docs/dev/performance-plan.md`,
+    /// section 312). Read by the solver crate.
+    pub semidefinite: bool,
 }
 
 impl Default for Extra {
@@ -713,13 +722,14 @@ impl Default for Extra {
             lp_dive: true,
             relaxation_milp: true,
             faces: true,
+            semidefinite: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 12] = [
+    pub const NAMES: [&'static str; 13] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -732,6 +742,7 @@ impl Extra {
         "lp_dive",
         "relaxation_milp",
         "faces",
+        "semidefinite",
     ];
 
     /// The switch of the method called `name`.
@@ -749,6 +760,7 @@ impl Extra {
             "lp_dive" => Some(&mut self.lp_dive),
             "relaxation_milp" => Some(&mut self.relaxation_milp),
             "faces" => Some(&mut self.faces),
+            "semidefinite" => Some(&mut self.semidefinite),
             _ => None,
         }
     }
@@ -758,8 +770,20 @@ impl Extra {
 const AUTO_THREADS: usize = 4;
 
 impl SolveOptions {
+    /// What holds on this thread, and on those it starts, during a solve with these options:
+    /// [`crate::clock::determine`] and [`crate::parallel::one_thread`].
+    pub fn scope(&self) -> (crate::clock::Determined, crate::parallel::OneThread) {
+        (
+            crate::clock::determine(self.deterministic, self.time_limit),
+            crate::parallel::one_thread(self.one_thread),
+        )
+    }
+
     /// The number that [`Self::threads`] stands for here.
     pub fn tree_threads(&self) -> usize {
+        if self.one_thread || crate::parallel::is_one_thread() {
+            return 1;
+        }
         if self.deterministic || crate::clock::is_deterministic() {
             return 1; // the order of a parallel tree depends on the machine
         }
@@ -778,6 +802,7 @@ impl Default for SolveOptions {
             abs_gap: 1e-6,
             max_nodes: usize::MAX,
             threads: 0,
+            one_thread: false,
             start: None,
             finder: None,
             judge: None,
@@ -2938,7 +2963,7 @@ pub fn first_point(
     opts: &SolveOptions,
     local: &mut dyn LocalSolver,
 ) -> Result<Solution, BuildRefusal> {
-    let _determined = crate::clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let mut check = PointCheck::new(model)
@@ -3022,7 +3047,7 @@ fn search_spatial(
     local: Option<&mut dyn LocalSolver>,
     told: &debug::Scope,
 ) -> Result<Solution, BuildRefusal> {
-    let _determined = crate::clock::determine(opts.deterministic, opts.time_limit);
+    let _scope = opts.scope();
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     check_nesting(model)?;
     let refusal = |kind, detail| BuildRefusal { kind, detail };

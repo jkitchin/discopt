@@ -1671,6 +1671,7 @@ impl Model {
     /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
     /// | `relaxation_milp` | 1 | 0 leaves out the MILP of the relaxation, which a search with integers and an objective solves beside its tree for a bound and points |
     /// | `faces` | 1 | 0 searches the box of a nonconvex model with at most 8 continuous variables also where all of it grows with a power of a factor on them, and so the faces of the box would do |
+    /// | `semidefinite` | 1 | 0 tries no semidefinite relaxations on a quadratic model that is given in polar coordinates, as `v w cos(s - t)`, or has quadratic parts that 0/1 variables switch on |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///
@@ -1785,7 +1786,10 @@ impl Model {
             "abs_gap" => o.abs_gap = value,
             "max_nodes" if value == f64::INFINITY => o.max_nodes = usize::MAX,
             "max_nodes" => o.max_nodes = count(0.0)?,
-            "threads" => o.threads = count(0.0)?,
+            "threads" => {
+                o.threads = count(0.0)?;
+                o.one_thread = o.threads == 1;
+            }
             "deterministic" => o.deterministic = on()?,
             "split_parts" if value == f64::INFINITY => self.most_parts = usize::MAX,
             "split_parts" => self.most_parts = count(1.0)?,
