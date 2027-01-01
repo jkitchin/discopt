@@ -64,8 +64,10 @@ const ENOUGH: f64 = 0.6;
 const AT_END: f64 = 1e-4;
 /// Of the gap, by how much other controls have to be better for a local solve from there.
 const BETTER: f64 = 0.1;
-/// Most values looked up in all.
-const WORK: usize = 20_000_000_000;
+/// Most values looked up in all; more than 32 bits hold.
+const WORK: u64 = 20_000_000_000;
+/// Most directions for a stage.
+const FINEST: usize = 1_000_000;
 /// Most values of controls in all stages.
 const MOVES: usize = 1_000_000;
 /// Most values of a control that takes whole numbers.
@@ -1354,7 +1356,7 @@ pub(crate) fn solve(
     let arena = &model.arena;
     let stages = chain.stages.len();
     let (mut directions, mut intervals) = (ROUGH.min(KEPT / stages), INTERVALS);
-    let (mut bound, mut work) = (f64::NEG_INFINITY, 0usize);
+    let (mut bound, mut work) = (f64::NEG_INFINITY, 0u64);
     // For the whole plane, from the first round, with the units of that.
     let mut rough: Option<(Vec<Table>, Vec<[f64; 2]>)> = None;
     let mut moves = (0, Vec::new());
@@ -1363,9 +1365,10 @@ pub(crate) fn solve(
     let mut rounds = 0;
     loop {
         let quarters = if rough.is_none() { 4 } else { 1 };
-        let places = quarters * (directions + 1) * stages;
-        work = work.saturating_add(places.saturating_mul(intervals + 1));
-        if work > WORK || intervals.saturating_mul(stages) > MOVES {
+        let places = quarters * (directions as u64 + 1) * stages as u64;
+        work = work.saturating_add(places.saturating_mul(intervals as u64 + 1));
+        let too_many = directions > FINEST || intervals.saturating_mul(stages) > MOVES;
+        if too_many || work > WORK {
             break;
         }
         if moves.0 != intervals {
@@ -1383,7 +1386,7 @@ pub(crate) fn solve(
             }
             Some((_, units)) => (units.clone(), chain.frames(&moves.1, &path, units)),
         };
-        let keep = rough.is_none() || places <= KEPT;
+        let keep = rough.is_none() || places <= KEPT as u64;
         let tables = rough.as_ref().map(|r| &r.0[..]);
         let all = (&moves.1[..], &frames[..], &path[..]);
         let Some(swept) = chain.sweep(model, all, tables, directions, (keep, deadline)) else {
