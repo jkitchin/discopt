@@ -25,7 +25,7 @@
 //! [`crate::linked`] one by one.
 
 use discopt_core::bnb::point_check::{operands, CheckedPoint, PointCheck};
-use discopt_core::bnb::spatial_build::BuildRefusal;
+use discopt_core::bnb::spatial_build::{BuildRefusal, RefusalKind};
 use discopt_core::bnb::spatial_solve::{Solution, SolveMethod, SolveOptions, SolveStatus};
 use discopt_core::clock::{self, Instant};
 use discopt_core::expr::{
@@ -37,6 +37,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const FACES: usize = 8;
 /// Most nodes for a face, so that one that stalls ends without a time limit as well.
 const NODES: usize = 50_000;
+/// Of the time, where the faces are to be done with an equal part each, and where those are that did
+/// not get done in it and are searched again.
+const TIME: [f64; 2] = [0.5, 0.85];
 /// Of the absolute gap, the most that rounding in the factors may take.
 const ROUNDING: f64 = 0.1;
 
@@ -484,48 +487,82 @@ pub(crate) fn by_faces(
             }
         }
     };
-    let (mut least, mut nodes, mut local) = (f64::INFINITY, 0, [0; 3]);
+    let (mut nodes, mut local) = (0, [0; 3]);
     // A face is a part of the box, also one that has a single point and needs no search.
     let mut parts = 0;
-    // The rest of the time is for a search of the box.
-    let half = opts.time_limit.map(|t| clock::budget(t / 2));
-    for (k, &(j, end)) in own.faces.iter().enumerate() {
-        let left = half.map(|t| t.saturating_sub(started.elapsed()));
-        let mut face = model.clone();
-        (face.variables[j].lb[0], face.variables[j].ub[0]) = (end, end);
-        let mut inner = SolveOptions {
-            time_limit: left.map(|t| t / (own.faces.len() - k) as u32),
-            max_nodes: opts.max_nodes.saturating_sub(nodes).min(NODES),
-            start: None,
-            log: None,
-            first_point: None,
-            finder: None,
-            memory: None,
-            ..opts.clone()
-        };
-        inner.extra.faces = false;
-        let part = discopt_core::debug::within("a face of the box");
-        let s = solve(&face, &inner).ok()?;
-        drop(part);
-        nodes += s.nodes;
-        parts += s.nodes.max(1);
-        let more = [s.local_calls, s.local_improvements, s.local_iterations];
-        (local.iter_mut().zip(more)).for_each(|(sum, n)| *sum += n);
-        if s.bound_contradicted {
-            return None;
+    let count = own.faces.len();
+    // What each gives at least, and whether only its time was short.
+    let mut lows = vec![f64::NEG_INFINITY; count];
+    let mut open: Vec<usize> = (0..count).collect();
+    for part in TIME {
+        // The rest of the time is for a search of the box.
+        let end = opts.time_limit.map(|t| clock::budget(t.mul_f64(part)));
+        let now = std::mem::take(&mut open);
+        for (i, &k) in now.iter().enumerate() {
+            let (j, side) = own.faces[k];
+            let rest = now.len() - i;
+            let left = end.map(|t| t.saturating_sub(started.elapsed()));
+            let mut face = model.clone();
+            (face.variables[j].lb[0], face.variables[j].ub[0]) = (side, side);
+            let mut inner = SolveOptions {
+                time_limit: left.map(|t| t / rest as u32),
+                max_nodes: (opts.max_nodes.saturating_sub(nodes))
+                    .div_ceil(rest)
+                    .min(NODES),
+                start: None,
+                log: None,
+                first_point: None,
+                finder: None,
+                memory: None,
+                ..opts.clone()
+            };
+            inner.extra.faces = false;
+            let part = discopt_core::debug::within("a face of the box");
+            let s = solve(&face, &inner);
+            drop(part);
+            let s = match s {
+                Ok(s) => s,
+                Err(r) if r.kind == RefusalKind::Deadline => {
+                    open.push(k);
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            nodes += s.nodes;
+            parts += s.nodes.max(1);
+            let more = [s.local_calls, s.local_improvements, s.local_iterations];
+            (local.iter_mut().zip(more)).for_each(|(sum, n)| *sum += n);
+            if s.bound_contradicted {
+                return None;
+            }
+            lows[k] = lows[k].max(match (s.status, s.bound) {
+                (SolveStatus::Infeasible, _) => f64::INFINITY,
+                (_, Some(b)) => sign * b,
+                (_, None) => f64::NEG_INFINITY,
+            });
+            if s.status == SolveStatus::TimeLimit {
+                open.push(k);
+            }
+            if let Some(x) = &s.x {
+                keep(x, &mut best);
+                keep(&towards_the_origin(model, &own, x), &mut best);
+            }
         }
-        least = least.min(match (s.status, s.bound) {
-            (SolveStatus::Infeasible, _) => f64::INFINITY,
-            (_, Some(b)) => sign * b,
-            (_, None) => return None,
-        });
-        if let Some(x) = &s.x {
-            keep(x, &mut best);
-            keep(&towards_the_origin(model, &own, x), &mut best);
+        if open.is_empty() {
+            break;
         }
+    }
+    let least = lows.iter().copied().fold(f64::INFINITY, f64::min);
+    if least == f64::NEG_INFINITY {
+        return None;
     }
     if least == f64::INFINITY {
         return None; // the origin is all that is left, if that
+    }
+    if least > 0.0 {
+        // Nothing lies below the origin, so the least value is near the corner next to it.
+        let corner = (model.variables.iter()).map(|v| 0.0f64.max(v.lb[0]).min(v.ub[0]));
+        keep(&corner.collect::<Vec<f64>>(), &mut best);
     }
     // A point is `t z`, with `t` from `nearest` to 1.
     let bound = match least > 0.0 {
@@ -740,6 +777,31 @@ mod tests {
             let own = Scaleless::of(&whole(&m));
             assert_eq!(own.is_some(), kept, "{lower} {degree} {upper}");
         }
+    }
+
+    /// A budget that is too small for one face leaves something for the others, so that there is a
+    /// bound.
+    #[test]
+    fn every_face_gets_some_nodes() {
+        let (mut m, v) = over(3, 1e-6, 1.0);
+        let goal = mixture(v[0], v[1], 2.9) + mixture(v[1], v[2], 2.7) - 0.1 * v[2];
+        m.set_objective(Minimize, goal).unwrap();
+        let m = whole(&m);
+        let all = faces(&m, &exact()).unwrap();
+        assert_eq!(all.status, SolveStatus::Optimal);
+        let mut checks = 0;
+        for nodes in [6, 12, 30] {
+            let few = SolveOptions {
+                max_nodes: nodes,
+                ..exact()
+            };
+            let s = faces(&m, &few).unwrap();
+            assert!(s.nodes <= nodes + 3, "{} of {nodes}", s.nodes);
+            let bound = s.bound.expect("a bound");
+            assert!(bound <= all.objective.unwrap() + 1e-9, "{nodes}: {bound}");
+            checks += 1;
+        }
+        assert_eq!(checks, 3);
     }
 
     /// `least` over the faces is the whole answer only where it is negative.

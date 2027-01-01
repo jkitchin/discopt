@@ -805,7 +805,7 @@ pub(crate) fn solve(
         ObjectiveSense::Maximize => -1.0,
     };
     let fair = sign * value - gap.max(FAIR * value.abs());
-    if at_most(&new, &u, &z).is_none_or(|most| most < fair) {
+    if at_most(&new, &u, &z).is_none_or(|(most, _)| most < fair) {
         return Some(found);
     }
     let options = DantzigWolfeOptions::default();

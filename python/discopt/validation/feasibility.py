@@ -2499,6 +2499,22 @@ def _noise_floor(J, x, r, rhs, step=None):
     return noise
 
 
+def row_misses(evaluator, x) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """What each row is missed by at ``x``, its rounding there, and its right side.
+
+    The miss is infinite where the row has no finite value or an unknown sense. The rounding is
+    :func:`_noise_floor`, which :func:`absolute_feasibility_excess` takes off the miss: at terms
+    of 1e17 it is above 100, and a caller who asks whether the row holds has to look at both.
+    """
+    senses, rhs, problem = _row_senses_and_rhs(evaluator)
+    if problem is not None:
+        n = int(evaluator.n_constraints)
+        return np.full(n, np.inf), np.zeros(n), np.zeros(n)
+    r, viol = _signed_rows(evaluator, x, senses, rhs)
+    miss = np.where(np.isfinite(r), viol, np.inf)
+    return miss, _noise_floor(_dense_jacobian(evaluator, x), x, r, rhs), rhs
+
+
 def absolute_feasibility_excess(model, x_flat, *, evaluator, variables=None):
     """``(excess, where, n_compared)``: how far ``x_flat`` sits outside its rows and box (#2584).
 

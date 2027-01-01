@@ -43,3 +43,7 @@ test = true
 [[example]]
 name = "what_if"
 test = true
+
+[[example]]
+name = "stuck"
+test = true

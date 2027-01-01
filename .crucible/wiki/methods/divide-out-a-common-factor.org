@@ -1,0 +1,45 @@
+#+TITLE: Dividing Out a Common Factor
+#+FILETAGS: :method:lesson:scale-invariant:chain:
+
+* Dividing Out a Common Factor
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A variable that multiplies everything can be divided out, and its products go with it.
+
+** When it applies
+
+A free time step, a total flow or another scale stands in front of most terms, and the tree splits it again and again. =scale-invariant= in the review, or the debugger has =same_variable=.
+
+** What to do
+
+1. Give each variable a degree so that all terms of a row have the same one. The factor has degree 1.
+2. Replace each variable by the factor to its degree times a new one. The products with the factor are gone.
+3. The ends of variables become rows that read the factor. Keep only the ones that hold at the best point.
+4. Show that the factor cannot be zero: that the model is empty below some value.
+5. What is left often falls into single variables with a few rows over all. Price those.
+
+** Why it holds
+
+It is a change of variables, one to one where the factor is positive.
+
+** When it stops working
+
+Many ends of variables are active, as each then links its variable to the factor. Curvature can also be wrong in the factor itself, and the gap is then real.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: minimal time with a free step, 50 to 400 steps: proved in 0.6 to 4.6 s; the tree had 18 % open after 15 s.
+- Held :: 16 random flights with a push in any direction: 16 for 1 within 8 s.
+- Failed :: 16 random cars with drag that grows with the square of the speed: the bound has a real gap, and the tree solves them anyway.
+
+See also [[file:price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]], [[file:search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]].
+
+bibliography:../../references.bib

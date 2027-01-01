@@ -121,4 +121,5 @@ The Rust solver's answer is final: a model it leaves open is not searched again 
 - **"Ipopt and POUNCE disagree on feasibility"** → `ipopt-expert` (cross-check).
 - **"Convexity detection misclassified my function"** → `convexity-detection-expert`.
 - **"Primal heuristic strategy"** → `heuristics-expert`.
+- **"It stays open whatever I set: what can be done for *this* problem?"** → `minlp-strategy-expert`.
 - **"HiGHS / SCIP algorithmic internals"** → `highs-expert` / `scip-expert`.

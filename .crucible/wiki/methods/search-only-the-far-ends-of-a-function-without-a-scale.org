@@ -1,0 +1,47 @@
+#+TITLE: Homogeneous Functions: Search Only the Far Faces
+#+FILETAGS: :method:lesson:homogeneous-terms:scale-invariant:
+
+* Homogeneous Functions: Search Only the Far Faces
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods 20270101-phase-equilibrium-uniquac
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A function that grows in proportion to all of its variables is least at zero or at the far ends of its box.
+
+** When it applies
+
+Twice the variables give twice the value, as for the energy of a phase or a cost at constant returns. The tree splits small boxes near a ray on which the value is the same. =homogeneous-terms= in the review.
+
+** What to do
+
+1. Find the degree: =f(t x) = t^d f(x)=. Count logarithms of ratios as degree 0, and look at whole sums, as the terms one by one may not have a degree.
+2. For positive =d=, search only the faces of the box on which one variable is at the end that is further from zero, one search per face.
+3. Constraints may stay if they still hold when the point moves outward.
+4. With linear rows between several such functions, price these rows first.
+5. With degree 1 and up to three variables, a second program is short: set the sum to 1, cut the triangle of compositions into smaller ones, and bound each by the tangent at its centre and a floor of the second derivatives from the ranges at its corners. Sums of =x log x= over their own sum have a closed form.
+
+** Why it holds
+
+From any point of the box one can go outward along its ray until a face is reached. If the value is negative it falls on the way, and if it is positive at the best point, zero is better.
+
+The case of the energy of a phase is the stability test of citet:michelsen1982.
+
+** When it stops working
+
+More than about eight variables in one function, since the faces are still searched by a tree. Constraints that hold near zero only.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 75 random phase models with three activity models: proved 63 for 31 within 10 s, no value differs.
+- Held :: the phases of three phase-split models, priced: 1 to 1,365 nodes on the faces, where 76,000 on the box left a gap.
+- Held :: liquids of three components by triangles: 22,401 of them in 0.13 s to 1e-8 per mole, against 5,329 nodes in 2.3 s on the faces to 1e-6. citet:20270101-phase-equilibrium-uniquac
+
+See also [[file:price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]], [[file:divide-out-a-common-factor.org][Dividing Out a Common Factor]].
+
+bibliography:../../references.bib

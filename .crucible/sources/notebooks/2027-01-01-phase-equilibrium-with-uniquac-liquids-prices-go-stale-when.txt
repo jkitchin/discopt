@@ -1,0 +1,32 @@
+#+TITLE: Phase equilibrium with UNIQUAC liquids: prices go stale when the best point improves
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T14:12:29+00:00
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+* Structure, method, and what I expected
+Minimal Gibbs energy of three components in one ideal gas and two equal liquids (UNIQUAC), 9 variables, 3 balances, all nonlinear terms in the objective. Each phase has degree one exactly (the sum of the coefficients of =t log t= is 0 with the digits of the file). Expected from the articles on pricing rows between blocks and on far faces: at the multipliers of the best point every phase is at least 0, and the balances times the prices are the bound.
+
+Stop rule set before: drop it if the priced liquid is below -1e-6 per mole anywhere on a grid of compositions. It was 3.8e-7 at the lowest of 721,801 points.
+
+* What was measured
+discopt 0.19.1.dev0, discopt-solver 0.1.0, 4 cores shared with other jobs (load 3 to 5), 2027-01-01.
+
+- Default, 30 s: value -70.752078, bound -73.24603, gap 3.4 %, 10,244 nodes.
+- Default, 120 s (control): the same value and the same bound to all digits, 36,335 nodes. The tree by itself was at -113.14; the reported bound is from an earlier step.
+- Why, from the trace: the solver priced the phases once, at the multipliers of its first local optimum (-70.558112), where the liquid goes to -1.342 on a face. This gave -73.246. The tree found -70.752078 at 2.0 s, and the prices were not taken again (=crates/discopt-solver/src/linked.rs=: one look, one round).
+- The unchanged default with the better point as =initial_solution=: optimal, bound -70.755835 in 2.0 to 3.0 s; with a gap of 1e-6, bound -70.752116, 2,944 nodes, 2.6 to 3.5 s.
+- Own program (=certify.py=): the gas in closed form, the liquid on the compositions by triangles with a floor of the second derivatives. Bound -70.752078829 with 22,401 triangles in 0.13 s, -70.752077934 with 39,145 in 0.2 s. Double precision with a slack of 1e-11 per mole. The floor was compared with 5,999 sampled points: never above.
+- discopt on the priced liquid, three faces: 3,317, 255 and 1,757 nodes, 2.3 s together, bound of the whole -70.752177. On the box it took the same 5,329 nodes, as the solver goes to the faces by itself.
+- Loop (=loop.py=): point, prices, global check; if a phase goes below the plane, its composition is put in as a phase for the next local solve. From the worst local optimum of 12 starts: one repair, then closed, 0.44 s.
+
+30 random mixtures of the same form (=step5_random.py=, seeds 0 to 29), 8 s for the default: closed by the loop 28, by the default 13, no contradiction in values or bounds; median 0.7 s and 8.0 s.
+
+The default again with a good start on the 17 that it left open: 7 closed, 10 not. So old prices are one reason of several.
+
+* What failed
+- Constants copied from the printed model: it shows six digits, and the value was wrong by 2e-3. The comparison with the evaluator of the solver at 500 points found it.
+- Mixture 0: 20 starts of the local solver (SLSQP) missed the best point (-17.55 for -24.25) and the repair did not get out. With 200 starts it closes.
+- Mixture 15: the convex hull needs three liquids and the model has two. The best of all prices gives -6.13418 on a grid, the best point has -6.13241, so 3e-4 stays open. The prices of the point gave only -9.59.
+
+* What it means, and where I would not use it
+A bound from prices is as good as the point that they come from. Take them again each time that the best point improves, and use the block that goes below 0 as the next start. Not for models whose hull needs more copies of a block than they have: the gap is real there.
