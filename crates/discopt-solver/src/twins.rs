@@ -11,7 +11,7 @@
 //! give `-c - s + r = 0`, which is linear. A relaxation of each row by itself does not see that, as
 //! it takes the product of two rows, and no bound of `z` is small enough to help: on `hvycrash`
 //! the objective is the sum of 50 such `s`, each of them a number, and the best of the listed
-//! bounds is 1e9 times as large (`docs/dev/performance/3045-two-term-rows.md`).
+//! bounds is 1e9 times as large (`docs/dev/performance/3049-two-term-rows.md`).
 //!
 //! What both terms of such an equation are divided by goes too: it is not 0 where they have a value,
 //! and with it a point far out would miss the equation by less than any tolerance.
@@ -263,7 +263,7 @@ impl Pairs {
     }
 }
 
-/// The switch, on by default. `docs/dev/performance/3045-two-term-rows.md` has what it is worth.
+/// The switch, on by default. `docs/dev/performance/3049-two-term-rows.md` has what it is worth.
 fn enabled() -> bool {
     match std::env::var("DISCOPT_TWO_TERM_ROWS") {
         Err(_) => true,

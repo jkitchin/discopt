@@ -1,6 +1,6 @@
 # Ends of states from the rows, and chords between them (2027-01-01)
 
-*Question*: `optcdeg2` (CUTEr, QPLIB 8803) is a spring with friction and a bounded control in 50,000 steps: 150,002 variables, 100,000 rows, `v_(k+1) = v_k + h (u_k - 0.02 y_k - 0.2 v_k^2)`, cost `sum y_k^2`. The best listed bound is 292.417 for a value of 293.876. That bound is the value of another listed point, which misses rows by 1e-6. The [pairs](3045-pairs.md) step reads the model, and had no bound: the states have open ends, and 5,800 of the squares have a negative multiplier.
+*Question*: `optcdeg2` (CUTEr, QPLIB 8803) is a spring with friction and a bounded control in 50,000 steps: 150,002 variables, 100,000 rows, `v_(k+1) = v_k + h (u_k - 0.02 y_k - 0.2 v_k^2)`, cost `sum y_k^2`. The best listed bound is 292.417 for a value of 293.876. That bound is the value of another listed point, which misses rows by 1e-6. The [pairs](3049-pairs.md) step reads the model, and had no bound: the states have open ends, and 5,800 of the squares have a negative multiplier.
 
 *Structure*: once the first state and the controls have ends, the rows give ends to every later state. A square with a negative price then costs at most that price times `(v - l)(u - v)`. The multipliers of the model itself see only the point, and with them the whole of it is lost at one end. Those of the relaxation in which the square is its chord between `l` and `u` balance the two ends.
 

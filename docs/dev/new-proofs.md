@@ -24,11 +24,11 @@ it is proved to that gap here. In every case the value is the one already listed
 | `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, [stages](performance/3042-stages.md) | 0.5, 0.9, 1.6, 6.2 s |
 | `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, [ratios](performance/3042-ratios.md) | 0.3, 0.6, 0.5 s |
 | `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 3.5 s |
-| `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3045-two-term-rows.md) | 0.8 s |
-| `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3045-pairs.md) | 15.5 s |
-| `optcdeg2` | 293.8762 | 292.4171 | ends of states from the rows, and chords between them, [reach](performance/3045-reach.md) | 35 s |
-| `pindyck` | -1170.486285 | -1437.941134 | second derivatives between two feasible points, in one matrix, [second order](performance/3045-second-order.md) | 0.04 s |
-| `chain50`, `chain100`, `chain200`, `chain400` | 5.0722615, 5.0697846, 5.0689173, 5.0686217 | 0.1745, 0.0937, 0.0826, 0.0956 | table over the length so far, [running sums](performance/3045-running-sums.md) | 0.4, 0.9, 2.0, 4.3 s |
+| `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3049-two-term-rows.md) | 0.8 s |
+| `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3049-pairs.md) | 15.5 s |
+| `optcdeg2` | 293.8762 | 292.4171 | ends of states from the rows, and chords between them, [reach](performance/3049-reach.md) | 35 s |
+| `pindyck` | -1170.486285 | -1437.941134 | second derivatives between two feasible points, in one matrix, [second order](performance/3049-second-order.md) | 0.04 s |
+| `chain50`, `chain100`, `chain200`, `chain400` | 5.0722615, 5.0697846, 5.0689173, 5.0686217 | 0.1745, 0.0937, 0.0826, 0.0956 | table over the length so far, [running sums](performance/3049-running-sums.md) | 0.4, 0.9, 2.0, 4.3 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:

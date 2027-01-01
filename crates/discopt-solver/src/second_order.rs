@@ -10,7 +10,7 @@
 //! test is made once, on all of it, and a model for which it says nothing goes to the search.
 //!
 //! `pindyck`, a model of a cartel with an exhaustible resource over 16 periods, is convex in its
-//! 16 prices. It falls at the first box (`docs/dev/performance/3045-second-order.md`).
+//! 16 prices. It falls at the first box (`docs/dev/performance/3049-second-order.md`).
 
 use crate::linear::gap_closed;
 use crate::{PounceLocal, Solution, SolveOptions, SolveStatus};

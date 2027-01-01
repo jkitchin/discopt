@@ -725,15 +725,15 @@ pub struct Extra {
     pub ratios: bool,
     /// A continuous quadratic model in which no product joins more than two variables is tried with
     /// one local solve and the exact least value of its Lagrangian
-    /// (`docs/dev/performance/3045-pairs.md`). Read by the solver crate.
+    /// (`docs/dev/performance/3049-pairs.md`). Read by the solver crate.
     pub pairs: bool,
     /// A model whose cost weighs a running sum by what one row adds up, such as the height of a
     /// chain by its length, gets its bound from a table over one number
-    /// (`docs/dev/performance/3045-running-sums.md`). Read by the solver crate.
+    /// (`docs/dev/performance/3049-running-sums.md`). Read by the solver crate.
     pub running_sums: bool,
     /// A continuous model of at most 400 variables is tried with one local solve and a matrix that
     /// shows whether any point of the box can be better
-    /// (`docs/dev/performance/3045-second-order.md`). Read by the solver crate.
+    /// (`docs/dev/performance/3049-second-order.md`). Read by the solver crate.
     pub second_order: bool,
 }
 

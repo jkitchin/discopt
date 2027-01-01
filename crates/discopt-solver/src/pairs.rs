@@ -10,7 +10,7 @@
 //! stands beside its own square or beside a control at the same place, and nothing else is a
 //! product: `cont6-qq` has 79,998 variables and 39,601 such pairs, and falls in 15 s, of which the
 //! sum takes 1 s. A tree has to split pairs, and two children of a box of 39,601 pairs are
-//! as open as it was (`docs/dev/performance/3045-pairs.md`).
+//! as open as it was (`docs/dev/performance/3049-pairs.md`).
 //!
 //! A square with a negative price costs that price times up to the width of its variable squared, so
 //! a gap is left where the ends of a state are far or open. Then the rows give the states ends
@@ -18,7 +18,7 @@
 //! them. That is one more local solve, of a model as large as the first. Its multipliers balance the
 //! two ends, where those of the model itself see only the point. They are priced on the model as it
 //! was given, so nothing of the proof rests on the chords. `optcdeg2`, with 150,002 variables, is
-//! proved like that (`docs/dev/performance/3045-reach.md`).
+//! proved like that (`docs/dev/performance/3049-reach.md`).
 //!
 //! [`crate::linked`] has the same idea for blocks of any kind in a model of at most 200 variables,
 //! where each block is a search of its own.

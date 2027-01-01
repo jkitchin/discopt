@@ -17,7 +17,7 @@
 //! but for that square, so the least cost minus the square is concave in `s`, and a line between
 //! two of its values is below it. Without the square the bound of the chain is 82 % short; with
 //! the `r` that outweighs the steps, `r g >= |d|`, no gap is left but that of the grid, which falls
-//! with its square (`docs/dev/performance/3045-running-sums.md`).
+//! with its square (`docs/dev/performance/3049-running-sums.md`).
 //!
 //! Every value is a lower bound: between two values of a control by the largest second derivative
 //! there, in interval arithmetic, and each rounding is taken off.
