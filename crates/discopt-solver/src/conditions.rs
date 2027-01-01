@@ -8,7 +8,7 @@
 //! answer where the second keeps it, and if not, the second is solved for one.
 
 use crate::blocks::{columns, terms};
-use crate::cases::{with_names, Refusal, Search};
+use crate::cases::{by_cases, Refusal};
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{truth, Node, ANY};
 use crate::linear::gap_closed;
@@ -969,28 +969,6 @@ pub(crate) fn as_cases(
     (open, rest)
 }
 
-/// Solve `base` with `logic`, for which there are not the bounds to write it as rows.
-fn solve_cases(
-    base: &ModelRepr,
-    logic: Vec<Logic>,
-    opts: &SolveOptions,
-) -> Result<Solution, Refusal> {
-    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-    let (open, rest) = as_cases(base, logic, deadline);
-    let base = with_names(base.clone(), &open);
-    let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let opts = SolveOptions {
-        time_limit: left,
-        // That is for the answer as a whole: there are many parts, and each is solved once.
-        memory: None,
-        ..opts.clone()
-    };
-    let mut search = Search::new(&base, open, None, &opts);
-    search.others.extend(rest);
-
-    search.run()
-}
-
 /// Add `rows` to `model`.
 pub(crate) fn add_rows(model: &mut ModelRepr, rows: Vec<LogicRow>, name: &str) {
     for row in rows {
@@ -1045,8 +1023,9 @@ pub(crate) fn solve_with(
             return by(base, opts).map_err(Refusal::Model);
         }
         let until = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-        let Ok(lowered) = Lowered::new(base.clone(), logic.clone(), until) else {
-            return solve_cases(base, logic, opts);
+        let lowered = match Lowered::new(base.clone(), logic.clone(), until) {
+            Ok(lowered) => lowered,
+            Err(what) => return by_cases(base, logic, what, opts, None, |s| s.run()),
         };
         let inner = SolveOptions {
             start: opts.start.clone().map(|s| lowered.extend(s)),

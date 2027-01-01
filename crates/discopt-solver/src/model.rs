@@ -1,8 +1,8 @@
 //! A model built in memory, edited and solved again.
 
 use crate::again::{answer_again, solve_again};
-use crate::cases::Refusal;
-use crate::conditions::{solve_with, Conditions};
+use crate::cases::{by_cases, By, Refusal, Way};
+use crate::conditions::{as_cases, solve_with, Conditions};
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
@@ -100,8 +100,8 @@ pub enum ModelError {
     },
     /// An indicator, either-or or SOS constraint needs a finite bound that neither the
     /// declared bounds nor the other constraints imply, or a value where a function has
-    /// none. Nothing is guessed in its place. [`Model::solve`] does without such a bound;
-    /// the other ways to solve do not.
+    /// none. Nothing is guessed in its place. The ways to solve branch on such a condition
+    /// instead; this is for one that cannot be branched on.
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
@@ -1472,8 +1472,10 @@ impl Model {
     /// It is solved as a row that a finite bound on `body` switches off. That bound comes
     /// from the variables' bounds and the model's other constraints. Where there is none,
     /// or where `body` has no value at some point of those bounds, as `log(x)` at 0,
-    /// [`solve`](Self::solve) branches on the switch instead, which is slower, and the
-    /// other ways to solve fail with [`ModelError::NoFiniteBound`].
+    /// [`solve`](Self::solve) branches on the switch instead, which is slower. The other ways
+    /// to solve are then called for one case after the other: those with a bound until it is
+    /// that of the model, those without one for the cases nearest to the start.
+    /// [`solve_lp`](Self::solve_lp) takes no conditions.
     pub fn add_indicator(
         &mut self,
         switch: Var,
@@ -2110,8 +2112,7 @@ impl Model {
     pub fn refusal(&self) -> Result<Option<BuildRefusal>, ModelError> {
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let deadline = None;
-        let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
+        let (lowered, _) = first_part(base, logic)?;
         Ok(crate::forms::refusal(lowered.model()))
     }
 
@@ -2127,25 +2128,72 @@ impl Model {
     /// Lower the model, give it to `by`, and read its answer back.
     pub(crate) fn solve_by(
         &self,
-        by: impl FnOnce(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
+        by: impl FnMut(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
     ) -> Result<Outcome, ModelError> {
-        self.solve_placed(|model, opts, _| by(model, opts))
+        self.solve_way(Way::Bound, by)
+    }
+
+    /// [`solve_by`](Self::solve_by) for `by` that gives what `way` says.
+    pub(crate) fn solve_way(
+        &self,
+        way: Way,
+        mut by: impl FnMut(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
+    ) -> Result<Outcome, ModelError> {
+        self.solve_placed(way, |model, opts, _| by(model, opts))
     }
 
     /// [`solve_by`](Self::solve_by) for one that needs to know which column and rows a
-    /// variable or constraint became.
+    /// variable or constraint became. Conditions without finite bounds become cases, each with
+    /// its rows after those of the model, and `by` is called for as many as `way` asks for.
     pub(crate) fn solve_placed(
         &self,
-        by: impl FnOnce(&ModelRepr, &SolveOptions, &Places) -> Result<Solution, BuildRefusal>,
+        way: Way,
+        mut by: impl FnMut(&ModelRepr, &SolveOptions, &Places) -> Result<Solution, BuildRefusal>,
     ) -> Result<Outcome, ModelError> {
+        // A model whose reading took all the time is no model that is not taken.
+        let mut by = |model: &ModelRepr, opts: &SolveOptions, places: &Places| {
+            by(model, opts, places).or_else(|why| match why.kind {
+                crate::RefusalKind::Deadline => Ok(crate::unstarted(model, opts)),
+                _ => Err(why),
+            })
+        };
         let begun = Instant::now();
         // Taken out, so that a solve at the same time writes its own.
         let kept = self.kept();
         let (mut base, places) = Kept::of(self, kept).split();
         let deadline = self.options.time_limit.and_then(|t| begun.checked_add(t));
         let logic = self.logic(&mut base.arena, &places)?;
-        let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
         let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let spare = (way != Way::Rows && !logic.is_empty()).then(|| (base.clone(), logic.clone()));
+        let lowered = match (Lowered::new(base, logic, deadline), spare) {
+            (Ok(lowered), _) => lowered,
+            (Err(what), None) => return Err(ModelError::NoFiniteBound(what)),
+            (Err(what), Some((base, logic))) => {
+                self.log_size();
+                let start = self.start_of(&places);
+                let whole = !self.start.is_empty() && start.iter().all(|x| !x.is_nan());
+                let start = whole.then_some(&start[..]);
+                let opts = SolveOptions {
+                    time_limit: left(),
+                    ..self.options.clone()
+                };
+                let by = RefCell::new(by);
+                let part = |m: &ModelRepr, o: &SolveOptions| (by.borrow_mut())(m, o, &places);
+                let part: &By = &part;
+                let found = by_cases(&base, logic, what, &opts, Some(part), |s| match way {
+                    Way::Bound | Way::Rows => s.run(),
+                    Way::Point | Way::Samples => s.look(start, way),
+                });
+                let found = found.map_err(|why| match why {
+                    Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
+                    Refusal::Model(why) => ModelError::Refused(why),
+                })?;
+                let mut outcome = self.outcome(&places, found, None);
+                self.keep(Kept::join(base, places));
+                self.ended(&mut outcome, begun);
+                return Ok(outcome);
+            }
+        };
         self.log_size();
         let opts = SolveOptions {
             start: (!self.start.is_empty()).then(|| lowered.extend(self.start_of(&places))),
@@ -2708,4 +2756,21 @@ impl Outcome {
         let scale = v.abs().max(b.abs());
         Some(if v == b { 0.0 } else { (v - b).abs() / scale })
     }
+}
+
+/// `base` with those of `logic` that have finite bounds as rows, and the others as cases.
+pub(crate) fn first_part(
+    base: ModelRepr,
+    logic: Vec<Logic>,
+) -> Result<(Lowered, Vec<Logic>), ModelError> {
+    if logic.is_empty() {
+        let lowered = Lowered::new(base, logic, None).map_err(ModelError::NoFiniteBound)?;
+        return Ok((lowered, Vec::new()));
+    }
+    if let Ok(lowered) = Lowered::new(base.clone(), logic.clone(), None) {
+        return Ok((lowered, Vec::new()));
+    }
+    let (open, rest) = as_cases(&base, logic, None);
+    let lowered = Lowered::new(base, rest, None).map_err(ModelError::NoFiniteBound)?;
+    Ok((lowered, open))
 }

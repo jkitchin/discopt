@@ -1,6 +1,7 @@
 //! A linear program solved to a vertex, with what the simplex method knows of it (#3020): the
 //! basis, the multipliers, the rays, and from the basis the [`Tableau`] and the [`Ranging`].
 
+use crate::cases::Way;
 use crate::linear::{solve_lp_from, Ending};
 use crate::program::Program;
 use crate::ranging::Ranging;
@@ -267,7 +268,7 @@ impl Model {
         }
         let start = self.last_basis();
         let mut found = Found::default();
-        let outcome = self.solve_placed(|model, opts, places| {
+        let outcome = self.solve_placed(Way::Rows, |model, opts, places| {
             let begun = Instant::now();
             // The simplex method takes like terms together, which `solve` can do without.
             let solved = match crate::is_rounded(model) {
