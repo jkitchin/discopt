@@ -66,10 +66,12 @@ use crate::bnb::spatial_build::{
     atom_range, iv_add, iv_call, iv_exp, iv_log, iv_mul, iv_power, var_leaf, Func, Iv, EVERYTHING,
 };
 use crate::expr::{
-    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
+    atan2, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
 };
 use crate::lp::roundoff::{two_prod, two_sum, Sum};
-use crate::presolve::fbbt::{forward_propagate_counted, reduce_count_table, FwdScratch, Interval};
+use crate::presolve::fbbt::{
+    atan2_interval, forward_propagate_counted, reduce_count_table, FwdScratch, Interval,
+};
 use std::sync::Arc;
 
 /// The LP layer's infinity.
@@ -277,7 +279,7 @@ pub fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
 pub fn takes_several(func: MathFunc, n: usize) -> bool {
     match func {
         MathFunc::Min | MathFunc::Max => n > 0,
-        MathFunc::Centropy => n == 2,
+        MathFunc::Centropy | MathFunc::Atan2 => n == 2,
         _ => false,
     }
 }
@@ -735,6 +737,11 @@ impl<'m> PointCheck<'m> {
                     .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
                     .unwrap_or(EVERYTHING),
                 (MathFunc::Centropy, [a, b]) => iv_mul(of(*a), iv_log(quotient(of(*a), *b))),
+                (MathFunc::Atan2, [y, x]) => {
+                    let side = |t: ExprId| Interval::new(of(t).0, of(t).1);
+                    let angles = atan2_interval(&side(*y), &side(*x));
+                    (angles.lo, angles.hi)
+                }
                 (_, [t]) => match Func::of(*func).expect("checked by `operands`").atom() {
                     atom @ Univariate::Elementary(Elementary::Tan) => {
                         // `tan` over the branch of the point has any size next to a pole.
@@ -787,6 +794,7 @@ impl<'m> PointCheck<'m> {
                 ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
                     (MathFunc::Min | MathFunc::Max, _) => val[extreme(*func, args, val).0],
                     (MathFunc::Centropy, [a, b]) => crate::expr::centropy(val[a.0], val[b.0]),
+                    (MathFunc::Atan2, [y, x]) => atan2(val[y.0], val[x.0]),
                     (_, [t]) if pole(*func, val[t.0]) => f64::NAN,
                     _ => {
                         let f = Func::of(*func).expect("checked by `operands`");
@@ -864,8 +872,16 @@ impl<'m> PointCheck<'m> {
                             if a > 0.0 { a.powf(b) * a.ln() } else { 0.0 },
                         ),
                     };
-                    adj[left.0] += w * da;
-                    adj[right.0] += w * db;
+                    // A slope too large for a number may be small by what the chain makes of it.
+                    let (by_left, by_right) = match op {
+                        BinOp::Div if db.is_infinite() => (w * da, -(w * (a / b)) / b),
+                        BinOp::Pow if da.is_infinite() && a != 0.0 => {
+                            (w * a.powf(b) * (b / a), w * db)
+                        }
+                        _ => (w * da, w * db),
+                    };
+                    adj[left.0] += by_left;
+                    adj[right.0] += by_right;
                 }
                 ExprNode::UnaryOp { op, operand } => {
                     adj[operand.0] += match op {
@@ -891,9 +907,31 @@ impl<'m> PointCheck<'m> {
                     adj[args[0].0] += w * ((a / b).ln() + 1.0);
                     adj[args[1].0] -= w * (a / b);
                 }
+                ExprNode::FunctionCall {
+                    func: MathFunc::Atan2,
+                    args,
+                } => {
+                    let (y, x) = (val[args[0].0], val[args[1].0]);
+                    let r = y.hypot(x);
+                    adj[args[0].0] += w * (x / r / r);
+                    adj[args[1].0] -= w * (y / r / r);
+                }
                 ExprNode::FunctionCall { func, args } => {
                     let f = Func::of(*func).expect("checked by `operands`");
-                    adj[args[0].0] += w * f.atom().fp(val[args[0].0]);
+                    let slope = f.atom().fp(val[args[0].0]);
+                    // These rise everywhere. Where that has no digit left, `sqrt(e^t)` does not
+                    // move either, although the root has an infinite slope at 0.
+                    let rises = matches!(
+                        func,
+                        MathFunc::Exp
+                            | MathFunc::Sigmoid
+                            | MathFunc::Softplus
+                            | MathFunc::NormCdf
+                            | MathFunc::LogNormCdf
+                    );
+                    if slope != 0.0 || !rises {
+                        adj[args[0].0] += w * slope;
+                    }
                 }
                 _ => {}
             }
@@ -1150,7 +1188,15 @@ impl<'m> PointCheck<'m> {
                         _ if known(&[*left, *right]) => (v, 0.0),
                         _ => match a.powf(b) {
                             p if p.is_nan() => ended(&[*left, *right]),
-                            p => (p, times(da, b * p / a) + times(db, p * a.ln())),
+                            p => {
+                                let slope = b * p / a;
+                                // Too large for a number next to a pole, where `da` is small.
+                                let by_base = match slope.is_infinite() {
+                                    true => times(da / a, b * p),
+                                    false => times(da, slope),
+                                };
+                                (p, by_base + times(db, p * a.ln()))
+                            }
                         },
                     },
                 }
@@ -1192,6 +1238,14 @@ impl<'m> PointCheck<'m> {
                     match crate::expr::centropy(a, b) {
                         w if w.is_nan() => ended(args),
                         w => (w, times(da, (a / b).ln() + 1.0) - times(db, a / b)),
+                    }
+                }
+                (MathFunc::Atan2, [y, x]) => {
+                    let ((a, da), (b, db)) = (of(y), of(x));
+                    let r = a.hypot(b);
+                    match r == 0.0 {
+                        true => (f64::NAN, 0.0), // any angle
+                        false => (atan2(a, b), (b / r) * (da / r) - (a / r) * (db / r)),
                     }
                 }
                 (_, [t]) if pole(*func, of(t).0) => (f64::NAN, 0.0),
@@ -1858,6 +1912,7 @@ pub(crate) fn declared_bounds(v: &crate::expr::VarInfo, k: usize) -> (f64, f64) 
 mod tests {
     use super::*;
     use crate::expr::{ConstraintRepr, ExprArena, ObjectiveSense, VarInfo};
+    use crate::signed_power::SignedPower;
 
     /// `min x*y  s.t.  body(x, y) <sense> rhs` with `x` continuous, `y` as given.
     fn model(
@@ -2874,7 +2929,7 @@ mod tests {
         a.add(ExprNode::FunctionCall { func, args })
     }
 
-    const FUNCTIONS: [MathFunc; 12] = [
+    const FUNCTIONS: [MathFunc; 14] = [
         MathFunc::Exp,
         MathFunc::Expm1,
         MathFunc::Log,
@@ -2887,12 +2942,15 @@ mod tests {
         MathFunc::Erf,
         MathFunc::Abs,
         MathFunc::Entropy,
+        MathFunc::NormCdf,
+        MathFunc::LogNormCdf,
     ];
 
     /// Values against the model's own evaluator, slopes against a difference quotient.
     #[test]
     fn every_function_has_its_value_and_slope() {
-        for func in FUNCTIONS {
+        let signed = SignedPower::new(1.852).unwrap();
+        for func in FUNCTIONS.into_iter().chain([MathFunc::SignedPower(signed)]) {
             // f(x / y)
             let m = model(
                 VarType::Continuous,
@@ -2917,6 +2975,47 @@ mod tests {
                     assert!((c.grad[j] - d).abs() <= 1e-6 * (1.0 + d.abs()), "{func:?}");
                 }
             }
+        }
+    }
+
+    /// An angle in each quarter of the plane: its value, its slope, and that a row of it is kept
+    /// by its own value and by no other.
+    #[test]
+    fn an_angle_has_its_value_and_slope() {
+        for (p, angle) in [
+            ([2.0, 3.0], 0.5880026035475675),
+            ([2.0, -3.0], 2.5535900500422257),
+            ([-2.0, -3.0], -2.5535900500422257),
+            ([-2.0, 3.0], -0.5880026035475675),
+            ([2.0, 0.0], std::f64::consts::FRAC_PI_2),
+            ([-1e-3, 5.0], -1.9999999733333336e-4),
+        ] {
+            let row = |rhs: f64| {
+                model(
+                    VarType::Continuous,
+                    [(-9.0, 9.0), (-9.0, 9.0)],
+                    ConstraintSense::Eq,
+                    rhs,
+                    |a, y, x| {
+                        let (func, args) = (MathFunc::Atan2, vec![y, x]);
+                        a.add(ExprNode::FunctionCall { func, args })
+                    },
+                )
+            };
+            let m = row(angle);
+            let body = m.constraints[0].body;
+            let mut c = PointCheck::new(&m).unwrap();
+            let v = c.value(1, &p);
+            assert!((v - angle).abs() <= 1e-15 * angle.abs(), "{v} at {p:?}");
+            assert_eq!(v, m.evaluate_expr(body, &p));
+            assert_eq!(v, m.arena.evaluate(body, &p));
+            c.gradient(1);
+            let r = p[0] * p[0] + p[1] * p[1];
+            assert!((c.grad[0] - p[1] / r).abs() <= 1e-15);
+            assert!((c.grad[1] + p[0] / r).abs() <= 1e-15);
+            assert!(c.check(&p).is_ok(), "{p:?}");
+            let other = row(angle + 1e-2);
+            assert!(PointCheck::new(&other).unwrap().check(&p).is_err());
         }
     }
 
@@ -3622,5 +3721,93 @@ mod tests {
             }
         }
         assert!(said > 500 && held > 100_000, "{said} {held}");
+    }
+
+    /// `ln(u^p)` and `ln(1 / u)` of a tiny `u`: the slope of the inner function is no number, and
+    /// that of the whole is small.
+    #[test]
+    fn a_slope_past_all_numbers_inside_of_a_small_one() {
+        let call = |a: &mut ExprArena, func, t| {
+            let args = vec![t];
+            a.add(ExprNode::FunctionCall { func, args })
+        };
+        let mut compared = 0;
+        for p in [-0.5, -1.0, -1.5, 0.0] {
+            for x in [1.0, 20.0, 300.0, 450.0] {
+                let sides = [(0.0, 700.0), (0.0, 1.0)];
+                let at = |rhs| {
+                    model(
+                        VarType::Continuous,
+                        sides,
+                        ConstraintSense::Le,
+                        rhs,
+                        |a, x, _| {
+                            let minus = a.add(ExprNode::UnaryOp {
+                                op: UnOp::Neg,
+                                operand: x,
+                            });
+                            let tiny = call(a, MathFunc::Exp, minus);
+                            let inner = if p == 0.0 {
+                                let one = a.add(ExprNode::Constant(1.0));
+                                bin(a, BinOp::Div, one, tiny)
+                            } else {
+                                let p = a.add(ExprNode::Constant(p));
+                                bin(a, BinOp::Pow, tiny, p)
+                            };
+                            call(a, MathFunc::Log, inner)
+                        },
+                    )
+                };
+                let rate = if p == 0.0 { 1.0 } else { -p };
+                let m = at(rate * x);
+                let (value, slopes) = PointCheck::new(&m).unwrap().linearize(Some(0), &[x, 0.5]);
+                assert!(
+                    (value - rate * x).abs() <= 1e-12 * value,
+                    "{p} {x}: {value}"
+                );
+                let slope = slopes.iter().find(|s| s.0 == 0).expect("it reads `x`").1;
+                assert!((slope - rate).abs() <= 1e-12, "{p} {x}: {slope}");
+                PointCheck::new(&m).unwrap().check(&[x, 0.5]).unwrap();
+                let m = at(0.99 * rate * x);
+                PointCheck::new(&m).unwrap().check(&[x, 0.5]).unwrap_err();
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 16);
+    }
+
+    /// A root of `e^t` where that is too small for a number: the infinite slope of the root is
+    /// that of nothing, and the other terms decide.
+    #[test]
+    fn the_root_of_what_has_no_digit_left_does_not_move() {
+        let mut compared = 0;
+        for func in [MathFunc::Exp, MathFunc::NormCdf, MathFunc::Sigmoid] {
+            for root in [0.5, 0.25] {
+                let m = model(
+                    VarType::Continuous,
+                    [(0.0, 5000.0), (0.0, 9.0)],
+                    ConstraintSense::Eq,
+                    3.0,
+                    |a, x, y| {
+                        let minus = a.add(ExprNode::UnaryOp {
+                            op: UnOp::Neg,
+                            operand: x,
+                        });
+                        let args = vec![minus];
+                        let tiny = a.add(ExprNode::FunctionCall { func, args });
+                        let p = a.add(ExprNode::Constant(root));
+                        let root = bin(a, BinOp::Pow, tiny, p);
+                        bin(a, BinOp::Add, root, y)
+                    },
+                );
+                let mut c = PointCheck::new(&m).unwrap();
+                let (value, slopes) = c.linearize(Some(0), &[4000.0, 3.0]);
+                assert_eq!((value, slopes), (3.0, vec![(0, 0.0), (1, 1.0)]));
+                c.check(&[4000.0, 3.0 + 1e-9]).unwrap();
+                c.check(&[4000.0, 3.01]).unwrap_err();
+                compared += 1;
+            }
+        }
+        assert_eq!(compared, 6);
     }
 }

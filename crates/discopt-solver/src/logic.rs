@@ -272,6 +272,27 @@ impl Lowered {
         })
     }
 
+    /// Which of `logic` have the finite bounds to be written as rows.
+    pub(crate) fn fits(base: &ModelRepr, logic: &[Logic], deadline: Option<Instant>) -> Vec<bool> {
+        let bounds = implied_bounds(base, deadline);
+        let mut fits = vec![true; logic.len()];
+        // Halved until the ones that do not are found.
+        let mut open: Vec<_> = std::iter::once(0..logic.len()).collect();
+        while let Some(part) = open.pop() {
+            let items = &logic[part.clone()];
+            if items.is_empty() || Self::written(base, items, &bounds, false, deadline).is_ok() {
+                continue;
+            }
+            if items.len() == 1 {
+                fits[part.start] = false;
+                continue;
+            }
+            let middle = part.start + items.len() / 2;
+            open.extend([part.start..middle, middle..part.end]);
+        }
+        fits
+    }
+
     /// `base` with the rows of `logic`, their extra binaries, and whether there is a
     /// perspective among them, as there may be if `perspective`.
     #[allow(clippy::type_complexity)]
@@ -655,7 +676,11 @@ pub(crate) fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> 
                     | MathFunc::Cos
                     | MathFunc::Tanh
                     | MathFunc::Erf
+                    | MathFunc::NormCdf
+                    | MathFunc::LogNormCdf
+                    | MathFunc::SignedPower(_)
                     | MathFunc::Abs
+                    | MathFunc::Atan2
                     | MathFunc::Min
                     | MathFunc::Max => true,
                     MathFunc::Log | MathFunc::Log2 | MathFunc::Log10 => of(args[0]).lo > 0.0,

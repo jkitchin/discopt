@@ -29,7 +29,7 @@ pub(crate) enum Node<V> {
 }
 
 /// No upper end of a count.
-const ANY: usize = usize::MAX;
+pub(crate) const ANY: usize = usize::MAX;
 
 /// A statement that is true or false, over 0/1 variables; 1 is true.
 ///

@@ -34,6 +34,7 @@ use crate::expr::{
     resolve_slice, BinOp, ExprArena, ExprId, ExprNode, IndexElem, IndexSpec, MathFunc, ModelRepr,
     UnOp,
 };
+use crate::signed_power::SignedPower;
 
 // Opcodes. These MUST track `crates/discopt-python/src/expr_bindings.rs`
 // (`tape_program`, `math_func_code`) and `python/discopt/_arena_tape.py`, which
@@ -495,11 +496,12 @@ pub enum FuncSet {
     Export,
     /// [`FuncSet::Export`] plus the pointwise scalar functions that FBBT has
     /// forward and backward rules for and that have no `func_code`: `asinh`,
-    /// `acosh`, `atanh`, `erf` and `entropy` (`x ln x`). Each one maps a scalar
+    /// `acosh`, `atanh`, `erf`, `entropy` (`x ln x`), the normal distribution function, its
+    /// logarithm and the signed powers. Each one maps a scalar
     /// to a scalar, and an array argument is applied element by element, so
     /// expanding one per element is exact. Used only by the in-tree FBBT view
     /// (#1568), which lowers the program straight back into an arena and never
-    /// hands it to a writer. The extra codes are 18-22.
+    /// hands it to a writer. The extra codes are 18-22 and 28-30.
     Fbbt,
     /// Every function of the arena but a caller's own: what a consumer of a scalar
     /// [`ModelRepr`] takes. Beyond [`FuncSet::Fbbt`] these are `sign`, the functions of
@@ -520,20 +522,32 @@ pub(crate) fn func_code_in(f: MathFunc, set: FuncSet) -> Option<i32> {
             MathFunc::Atanh => Some(20),
             MathFunc::Erf => Some(21),
             MathFunc::Entropy => Some(22),
+            MathFunc::NormCdf => Some(28),
+            MathFunc::LogNormCdf => Some(29),
+            MathFunc::SignedPower(_) => Some(30),
             MathFunc::Sign if set == FuncSet::Arena => Some(24),
             MathFunc::Min if set == FuncSet::Arena => Some(25),
             MathFunc::Max if set == FuncSet::Arena => Some(CODE_OF_MAX),
             MathFunc::Centropy if set == FuncSet::Arena => Some(27),
+            MathFunc::Atan2 if set == FuncSet::Arena => Some(31),
             _ => None,
         },
     })
 }
 
+/// The constant of the instruction that applies `f`: the exponent of a signed power.
+fn func_constant(f: MathFunc) -> f64 {
+    match f {
+        MathFunc::SignedPower(f) => f.exponent(),
+        _ => 0.0,
+    }
+}
+
 /// The inverse of [`func_code_in`] with [`FuncSet::Arena`] (a superset of the
-/// others): the [`MathFunc`] an `OP_FUNC_BASE + code` instruction
+/// others): the [`MathFunc`] an `OP_FUNC_BASE + code` instruction with the constant `k`
 /// applies, or `None` for a code neither emits. `func_code_round_trips` pins
 /// the two together.
-pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
+pub(crate) fn func_from_code(code: i32, k: f64) -> Option<MathFunc> {
     Some(match code {
         0 => MathFunc::Exp,
         1 => MathFunc::Log,
@@ -563,6 +577,10 @@ pub(crate) fn func_from_code(code: i32) -> Option<MathFunc> {
         25 => MathFunc::Min,
         CODE_OF_MAX => MathFunc::Max,
         27 => MathFunc::Centropy,
+        28 => MathFunc::NormCdf,
+        29 => MathFunc::LogNormCdf,
+        30 => MathFunc::SignedPower(SignedPower::new(k)?),
+        31 => MathFunc::Atan2,
         _ => return None,
     })
 }
@@ -998,7 +1016,7 @@ fn expand_node(
                     MathFunc::Min | MathFunc::Max => {
                         args.len() > 1 || (args.len() == 1 && count == 1)
                     }
-                    MathFunc::Centropy => args.len() == 2,
+                    MathFunc::Centropy | MathFunc::Atan2 => args.len() == 2,
                     _ => args.len() == 1,
                 };
                 if !fits {
@@ -1012,7 +1030,7 @@ fn expand_node(
                     let idx = idx_of(pos, shape);
                     let of = |a: &ExprId| slots[a.0][broadcast_flat(&idx, &shapes[a.0])];
                     out.push(match args.len() {
-                        1 => em.push(code, of(&args[0]), -1, 0.0),
+                        1 => em.push(code, of(&args[0]), -1, func_constant(*f)),
                         _ => em.push_nary(code, &args.iter().map(of).collect::<Vec<_>>()),
                     });
                 }
@@ -1147,27 +1165,39 @@ mod tests {
             MathFunc::Softplus,
             MathFunc::Entropy,
             MathFunc::Centropy,
+            MathFunc::Atan2,
             MathFunc::Norm1,
             MathFunc::NormInf,
             MathFunc::NormP(3),
+            MathFunc::NormCdf,
+            MathFunc::LogNormCdf,
+            MathFunc::SignedPower(SignedPower::new(1.5).unwrap()),
         ];
         let mut covered = 0;
         for f in all {
             if let Some(c) = func_code(f) {
-                assert_eq!(func_from_code(c), Some(f), "{f:?} (code {c})");
+                assert_eq!(
+                    func_from_code(c, func_constant(f)),
+                    Some(f),
+                    "{f:?} (code {c})"
+                );
                 covered += 1;
             }
         }
         // The export set, which the `.nl` writer and the tape consume.
         assert_eq!(covered, 19);
-        // The FBBT superset adds exactly the five pointwise functions, at codes
-        // 18-22, and still decodes them back.
+        // The FBBT superset adds exactly the eight pointwise functions, at codes
+        // 18-22 and 28-30, and still decodes them back.
         let mut fbbt_only = Vec::new();
         for f in all {
             match (func_code(f), func_code_in(f, FuncSet::Fbbt)) {
                 (Some(a), Some(b)) => assert_eq!(a, b, "{f:?}"),
                 (None, Some(c)) => {
-                    assert_eq!(func_from_code(c), Some(f), "{f:?} (code {c})");
+                    assert_eq!(
+                        func_from_code(c, func_constant(f)),
+                        Some(f),
+                        "{f:?} (code {c})"
+                    );
                     fbbt_only.push(c);
                 }
                 (Some(_), None) => panic!("{f:?} lost from the FBBT set"),
@@ -1176,7 +1206,7 @@ mod tests {
             assert_eq!(func_code_in(f, FuncSet::Export), func_code(f), "{f:?}");
         }
         fbbt_only.sort();
-        assert_eq!(fbbt_only, vec![18, 19, 20, 21, 22]);
+        assert_eq!(fbbt_only, vec![18, 19, 20, 21, 22, 28, 29, 30]);
         // The arena's set has all but the reductions, which are written out.
         let of_arena = |f: &MathFunc| func_code_in(*f, FuncSet::Arena);
         let left_out: Vec<_> = all.iter().filter(|f| of_arena(f).is_none()).collect();
@@ -1189,10 +1219,11 @@ mod tests {
         ];
         assert_eq!(left_out, sums.iter().collect::<Vec<_>>());
         for f in all.iter().filter(|f| of_arena(f).is_some()) {
-            assert_eq!(func_from_code(of_arena(f).unwrap()), Some(*f));
+            let back = func_from_code(of_arena(f).unwrap(), func_constant(*f));
+            assert_eq!(back, Some(*f));
         }
-        for c in [-1, 28, 100] {
-            assert_eq!(func_from_code(c), None);
+        for c in [-1, 32, 100] {
+            assert_eq!(func_from_code(c, 1.5), None);
         }
     }
 

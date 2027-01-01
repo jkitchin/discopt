@@ -1,6 +1,8 @@
 //! A model built in memory, edited and solved again.
 
 use crate::again::solve_again;
+use crate::cases::Refusal;
+use crate::conditions::{solve_with, Conditions};
 use crate::disjunct::{Parts, Writing};
 use crate::formula::{Formula, Node};
 use crate::kept::{Kept, Part, Places};
@@ -15,13 +17,15 @@ use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
-    centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
-    ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
+    atan2, centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
+    MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
-use discopt_core::operator::{Operator, Registration};
+use discopt_core::operator::{Operator, OperatorId, Registration};
+use discopt_core::signed_power::SignedPower;
 use num_rational::BigRational;
 use num_traits::ToPrimitive;
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::f64::consts::{LN_10, LN_2};
 use std::fmt;
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -95,7 +99,8 @@ pub enum ModelError {
     },
     /// An indicator, either-or or SOS constraint needs a finite bound that neither the
     /// declared bounds nor the other constraints imply, or a value where a function has
-    /// none. Nothing is guessed in its place.
+    /// none. Nothing is guessed in its place. [`Model::solve`] does without such a bound;
+    /// the other ways to solve do not.
     NoFiniteBound(String),
     /// The solver does not cover this model.
     Refused(BuildRefusal),
@@ -103,6 +108,8 @@ pub enum ModelError {
     NoPart(String),
     /// Why [`Model::combine_disjunctions`] does not take these.
     NotCombined(String),
+    /// The model of a file has strict inequalities, which only [`Model::solve`] takes.
+    Strict,
     /// The solve found no point.
     NoPoint,
     /// The call is for a linear model, or for one with integers beside; this is the part of
@@ -131,6 +138,9 @@ impl fmt::Display for ModelError {
             ModelError::BadFile(why) => f.write_str(why),
             ModelError::Repeated => f.write_str(
                 "a variable appears twice in one SOS constraint, disjunction or choice of parts",
+            ),
+            ModelError::Strict => f.write_str(
+                "the model has strict inequalities or a `not equal`, which only `solve` takes",
             ),
             ModelError::NoSides => f.write_str("the constraint has no sides or coefficients"),
             ModelError::UnknownOption(name) => write!(f, "there is no option {name:?}"),
@@ -169,6 +179,7 @@ impl ModelError {
             ModelError::Outdated => "outdated",
             ModelError::BadFile(_) => "bad_file",
             ModelError::Repeated => "repeated",
+            ModelError::Strict => "strict",
             ModelError::NoSides => "no_sides",
             ModelError::UnknownOption(_) => "unknown_option",
             ModelError::BadOption { .. } => "bad_option",
@@ -231,7 +242,7 @@ pub(crate) enum Token {
     Neg,
     Bin(BinOp),
     Call(MathFunc),
-    /// A function of two: `Min`, `Max` or `Centropy`.
+    /// A function of two: `Min`, `Max`, `Centropy` or `Atan2`.
     Pick(MathFunc),
     /// A function of the caller's. The expression keeps it registered.
     Own(Function),
@@ -286,6 +297,10 @@ impl Function {
         argument.into().then(Token::Own(self.clone()))
     }
 
+    pub(crate) fn id(&self) -> OperatorId {
+        self.0.id()
+    }
+
     fn func(&self) -> MathFunc {
         MathFunc::Custom(self.0.id())
     }
@@ -337,6 +352,24 @@ impl Expr {
     fn join(mut self, op: BinOp, right: Expr) -> Expr {
         self.tokens.extend(right.tokens);
         self.then(Token::Bin(op))
+    }
+
+    /// `func` of this. The logarithm of a [`Expr::norm_cdf`] is a function of its own.
+    fn call(mut self, func: MathFunc) -> Expr {
+        let of_base = match func {
+            MathFunc::Log => 1.0,
+            MathFunc::Log2 => LN_2,
+            MathFunc::Log10 => LN_10,
+            _ => return self.then(Token::Call(func)),
+        };
+        match self.tokens.last_mut() {
+            Some(Token::Call(last @ MathFunc::NormCdf)) => *last = MathFunc::LogNormCdf,
+            _ => return self.then(Token::Call(func)),
+        }
+        match func {
+            MathFunc::Log => self,
+            _ => self / of_base,
+        }
     }
 }
 
@@ -427,8 +460,39 @@ macro_rules! functions {
                 self.tokens.extend(other.into().tokens);
                 self.then(Token::Pick(MathFunc::Centropy))
             }
+            /// The angle of the point `(x, self)`, `atan2(self, x)`, from `-pi` to `pi`. It jumps
+            /// where `self` is 0 and `x` is negative, and a model in which the bounds and rows
+            /// leave room for that is refused: they must give `x > 0` or a sign of `self`.
+            pub fn atan2(mut self, x: impl Into<Expr>) -> Expr {
+                self.tokens.extend(x.into().tokens);
+                self.then(Token::Pick(MathFunc::Atan2))
+            }
+            /// `sign(self) |self|^p` for a constant `p > 0`: a power that keeps the sign, as
+            /// in the loss of pressure along a pipe, `signed_pow(1.852)` of the flow. For an odd
+            /// whole `p` it is [`Expr::pow`]. Any other `p` than a positive number is refused
+            /// where the expression is used.
+            pub fn signed_pow(self, p: f64) -> Expr {
+                match SignedPower::new(p) {
+                    Some(f) if p % 2.0 != 1.0 => self.then(Token::Call(MathFunc::SignedPower(f))),
+                    Some(_) => self.pow(p),
+                    None if p == 1.0 => self,
+                    None => self.pow(f64::NAN),
+                }
+            }
+            /// The cube root, which is negative where `self` is.
+            pub fn cbrt(self) -> Expr {
+                self.signed_pow(1.0 / 3.0)
+            }
+            /// `2 ^ self`
+            pub fn exp2(self) -> Expr {
+                (std::f64::consts::LN_2 * self).exp()
+            }
+            /// `-self * ln(self)`, which is 0 at 0: the other sign of [`Expr::xlogx`].
+            pub fn entropy(self) -> Expr {
+                -self.xlogx()
+            }
             $($(#[$doc])* pub fn $name(self) -> Expr {
-                self.then(Token::Call($func))
+                self.call($func)
             })*
         }
         impl Var {
@@ -440,6 +504,22 @@ macro_rules! functions {
             pub fn powf(self, p: impl Into<Expr>) -> Expr {
                 Expr::from(self).powf(p)
             }
+            /// `sign(self) |self|^p` for a constant `p > 0`, see [`Expr::signed_pow`].
+            pub fn signed_pow(self, p: f64) -> Expr {
+                Expr::from(self).signed_pow(p)
+            }
+            /// The cube root, which is negative where `self` is.
+            pub fn cbrt(self) -> Expr {
+                Expr::from(self).cbrt()
+            }
+            /// `2 ^ self`
+            pub fn exp2(self) -> Expr {
+                Expr::from(self).exp2()
+            }
+            /// `-self * ln(self)`, see [`Expr::entropy`].
+            pub fn entropy(self) -> Expr {
+                Expr::from(self).entropy()
+            }
             /// The larger of the two.
             pub fn max(self, other: impl Into<Expr>) -> Expr {
                 Expr::from(self).max(other)
@@ -447,6 +527,10 @@ macro_rules! functions {
             /// The smaller of the two.
             pub fn min(self, other: impl Into<Expr>) -> Expr {
                 Expr::from(self).min(other)
+            }
+            /// The angle of the point `(x, self)`, see [`Expr::atan2`].
+            pub fn atan2(self, x: impl Into<Expr>) -> Expr {
+                Expr::from(self).atan2(x)
             }
             /// `self * ln(self / other)`, see [`Expr::centropy`].
             pub fn centropy(self, other: impl Into<Expr>) -> Expr {
@@ -506,6 +590,13 @@ functions! {
     sigmoid MathFunc::Sigmoid;
     /// `ln(1 + e ^ self)`
     softplus MathFunc::Softplus;
+    /// The distribution function of the standard normal distribution, `(1 + erf(self / sqrt(2)))
+    /// / 2`, with all its digits also where it is small. The distribution function of a normal
+    /// distribution with a mean and a deviation is that of `(self - mean) / deviation`.
+    norm_cdf MathFunc::NormCdf;
+    /// The natural logarithm of [`Expr::norm_cdf`]. It is concave, and it has a value also where
+    /// `norm_cdf` is too small for a number. The logarithms of a `norm_cdf` are made from it.
+    log_norm_cdf MathFunc::LogNormCdf;
     /// -1, 0 or 1 by the sign.
     sign MathFunc::Sign;
     /// The absolute value.
@@ -542,6 +633,7 @@ fn fold(func: MathFunc, v: f64) -> f64 {
         MathFunc::Custom(op) => op.get().value(v),
         MathFunc::Abs => v.abs(),
         MathFunc::Expm1 => v.exp_m1(),
+        MathFunc::SignedPower(f) => f.value(v),
         _ => Elementary::of(func).map_or(f64::NAN, |e| e.f(v)),
     }
 }
@@ -648,6 +740,9 @@ impl Body {
                     match (l.number()?, r.number()?) {
                         (Some(a), Some(b)) if func == MathFunc::Centropy => {
                             called(l.start, k, centropy(a.value(), b.value()))
+                        }
+                        (Some(y), Some(x)) if func == MathFunc::Atan2 => {
+                            called(l.start, k, atan2(y.value(), x.value()))
                         }
                         (Some(a), Some(b)) => {
                             let most = func == MathFunc::Max;
@@ -1127,6 +1222,15 @@ pub(crate) struct VarData {
     pub(crate) upper: f64,
 }
 
+/// Constraints whose limits are left out, which are strict inequalities of a file.
+#[derive(Debug)]
+struct Strict {
+    /// Those with the limits in.
+    slots: Vec<usize>,
+    parts: Vec<ConstrData>,
+    reads: Vec<usize>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ConstrData {
     /// `lower <= body <= upper`
@@ -1196,6 +1300,8 @@ pub struct Model {
     pub(crate) id: u64,
     pub(crate) vars: Vec<Option<VarData>>,
     pub(crate) constraints: Vec<Option<ConstrData>>,
+    /// Strict inequalities of a file, whose limits are in `constraints`.
+    strict: Vec<Strict>,
     /// Names by slot, where one was given.
     pub(crate) names: HashMap<usize, String>,
     pub(crate) row_names: HashMap<usize, String>,
@@ -1247,6 +1353,7 @@ impl Model {
             id: NEXT.fetch_add(1, Ordering::Relaxed),
             vars: Vec::new(),
             constraints: Vec::new(),
+            strict: Vec::new(),
             names: HashMap::new(),
             row_names: HashMap::new(),
             objective: Body::default(),
@@ -1320,6 +1427,9 @@ impl Model {
                 return Err(ModelError::InUse(format!("constraint {k}")));
             }
         }
+        if self.strict.iter().any(|s| s.reads.contains(&slot)) {
+            return Err(ModelError::InUse("a strict inequality".into()));
+        }
         self.vars[slot] = None;
         self.touch(Part::Variable(slot));
         self.start.remove(&slot);
@@ -1361,7 +1471,8 @@ impl Model {
     /// It is solved as a row that a finite bound on `body` switches off. That bound comes
     /// from the variables' bounds and the model's other constraints. Where there is none,
     /// or where `body` has no value at some point of those bounds, as `log(x)` at 0,
-    /// [`solve`](Self::solve) fails with [`ModelError::NoFiniteBound`].
+    /// [`solve`](Self::solve) branches on the switch instead, which is slower, and the
+    /// other ways to solve fail with [`ModelError::NoFiniteBound`].
     pub fn add_indicator(
         &mut self,
         switch: Var,
@@ -1516,14 +1627,31 @@ impl Model {
         self.add_constraint(f64::NEG_INFINITY, squares.sqrt() - bound.into(), 0.0)
     }
 
-    /// Add "at most one of `vars` is not zero". Every one of them needs finite bounds,
-    /// as in [`add_indicator`](Self::add_indicator).
+    /// Add `sum of terms^2 <= 2 u v` with `u >= 0` and `v >= 0`, a rotated second-order cone.
+    ///
+    /// Its row is `sqrt(sum of (2 terms)^2 + (2 u - v)^2) - (2 u + v) <= 0`, the same set: the
+    /// difference of the squares is four times that of the sides above. A multiplier
+    /// ([`Outcome::duals`], [`Multipliers`](crate::Multipliers)) is the one of this row.
+    pub fn add_rotated_norm<E: Into<Expr>>(
+        &mut self,
+        terms: impl IntoIterator<Item = E>,
+        u: impl Into<Expr>,
+        v: impl Into<Expr>,
+    ) -> Result<Constr, ModelError> {
+        let (u, v) = (2.0 * u.into(), v.into());
+        let twice = terms.into_iter().map(|t| 2.0 * t.into());
+        let all: Vec<Expr> = twice.chain([u.clone() - v.clone()]).collect();
+        self.add_norm(all, u + v)
+    }
+
+    /// Add "at most one of `vars` is not zero". One without finite bounds is
+    /// slower, as in [`add_indicator`](Self::add_indicator).
     pub fn add_sos1(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
         self.add_sos(1, vars)
     }
 
     /// Add "at most two of `vars` are not zero, and two are neighbours in this order".
-    /// Every one of them needs finite bounds, as in
+    /// One without finite bounds is slower, as in
     /// [`add_indicator`](Self::add_indicator).
     pub fn add_sos2(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
         self.add_sos(2, vars)
@@ -1553,6 +1681,7 @@ impl Model {
                 return Err(ModelError::NoSides)
             }
         }
+        self.loosen(c.slot);
         self.touch(Part::Sides(c.slot));
         Ok(())
     }
@@ -1572,6 +1701,7 @@ impl Model {
                 return Err(ModelError::NoSides)
             }
         }
+        self.loosen(c.slot);
         self.touch(Part::Constraint(c.slot));
         Ok(())
     }
@@ -1584,6 +1714,7 @@ impl Model {
             ConstrData::Sos(..) | ConstrData::Formula(..) => false,
         };
         self.constraints[c.slot] = None;
+        self.loosen(c.slot);
         self.touch(if own {
             Part::All
         } else {
@@ -1869,7 +2000,50 @@ impl Model {
     // --- solving ---
 
     /// Solve the model to global optimality.
+    ///
+    /// A condition such as an [indicator](Self::add_indicator) becomes rows if the bounds for
+    /// that are finite, and otherwise a choice that the search branches on, which is slower.
     pub fn solve(&self) -> Result<Outcome, ModelError> {
+        if self.strict().next().is_some() {
+            return self.solve_apart();
+        }
+        match self.solve_kept() {
+            Err(ModelError::NoFiniteBound(_)) => self.solve_apart(),
+            out => out,
+        }
+    }
+
+    /// [`solve`](Self::solve) where the conditions are not all written as rows.
+    fn solve_apart(&self) -> Result<Outcome, ModelError> {
+        let begun = Instant::now();
+        let (mut base, places) = Kept::of(self, None).split();
+        let all = (self.constraints.iter().enumerate()).filter_map(|(k, c)| Some((k, c.as_ref()?)));
+        let logic = self.conditions(all, false, &mut base.arena, &places)?.logic;
+        let strict = self.strict().flat_map(|s| &s.parts).enumerate();
+        let tight = self.conditions(strict, true, &mut base.arena, &places)?;
+        let start = (!self.start.is_empty()).then(|| {
+            let at = |slot: &usize| match self.vars[*slot] {
+                Some(_) => self.start.get(slot).copied().unwrap_or(f64::NAN),
+                None => 0.0,
+            };
+            places.columns.iter().map(at).collect()
+        });
+        let opts = SolveOptions {
+            start,
+            time_limit: (self.options.time_limit).map(|t| t.saturating_sub(begun.elapsed())),
+            ..self.options.clone()
+        };
+        let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
+        let found = solve_with(&base, &logic, tight, &opts, &search).map_err(|why| match why {
+            Refusal::NoFiniteBound(what) => ModelError::NoFiniteBound(what),
+            Refusal::Model(why) => ModelError::Refused(why),
+        })?;
+        let mut outcome = self.outcome(&places, found, None);
+        self.ended(&mut outcome, begun);
+        Ok(outcome)
+    }
+
+    fn solve_kept(&self) -> Result<Outcome, ModelError> {
         let search = |model: &_, opts: &_| solve_after(model, opts, self.relaxation);
         let held = || self.memory.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = held().take();
@@ -1884,6 +2058,21 @@ impl Model {
             *held() = Some(memory);
         }
         out
+    }
+
+    /// Why [`solve`](Self::solve) refuses this model for a function that has to stay in a part
+    /// of its domain, without solving: an angle ([`Expr::atan2`]) that the bounds and rows do not
+    /// keep off its jump, or a power with a variable exponent ([`Expr::powf`]) of what can be
+    /// negative. `None` where there is no such function, or nothing against it.
+    ///
+    /// It goes by the model as it is, and any other reason to refuse one is that of the solve
+    /// alone.
+    pub fn refusal(&self) -> Result<Option<BuildRefusal>, ModelError> {
+        let (mut base, places) = Kept::of(self, None).split();
+        let logic = self.logic(&mut base.arena, &places)?;
+        let deadline = None;
+        let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
+        Ok(crate::forms::refusal(lowered.model()))
     }
 
     /// Drop what earlier solves left in memory: the next one starts from nothing.
@@ -2089,6 +2278,40 @@ impl Model {
         kept.take()
     }
 
+    /// Take the constraints from slot `from` on out again, and hold them, together with those
+    /// in `slots`, as their form without the limits of strict inequalities. `reads` are the
+    /// variables in them.
+    pub(crate) fn hold_strictly(&mut self, from: usize, slots: Vec<usize>, reads: Vec<Var>) {
+        let parts = self.constraints.split_off(from);
+        self.strict.push(Strict {
+            slots,
+            parts: parts.into_iter().flatten().collect(),
+            reads: reads.into_iter().map(|v| v.slot).collect(),
+        });
+        self.touch(Part::All);
+    }
+
+    /// Forget the strict form of the constraint in `slot`, which is another one now.
+    fn loosen(&mut self, slot: usize) {
+        self.strict.retain(|s| !s.slots.contains(&slot));
+    }
+
+    /// The strict inequalities whose constraints are all in the model.
+    fn strict(&self) -> impl Iterator<Item = &Strict> {
+        let there = |s: &usize| self.constraints[*s].is_some();
+        self.strict
+            .iter()
+            .filter(move |s| s.slots.iter().all(there))
+    }
+
+    /// Only [`solve`](Self::solve) knows strict inequalities.
+    pub(crate) fn no_strict(&self) -> Result<(), ModelError> {
+        match self.strict().next() {
+            Some(_) => Err(ModelError::Strict),
+            None => Ok(()),
+        }
+    }
+
     /// The body of a constraint, if the three make one.
     pub(crate) fn checked_body(
         &self,
@@ -2150,7 +2373,22 @@ impl Model {
         arena: &mut ExprArena,
         places: &Places,
     ) -> Result<Vec<Logic>, ModelError> {
+        self.no_strict()?;
+        let all = (self.constraints.iter().enumerate()).filter_map(|(k, c)| Some((k, c.as_ref()?)));
+        Ok(self.conditions(all, false, arena, places)?.logic)
+    }
+
+    /// `of`, with a number for each, over columns. Those that are rows are left out unless
+    /// `rows`.
+    fn conditions<'a>(
+        &self,
+        of: impl Iterator<Item = (usize, &'a ConstrData)>,
+        rows: bool,
+        arena: &mut ExprArena,
+        places: &Places,
+    ) -> Result<Conditions, ModelError> {
         let column = &places.column;
+        let mut plain = Vec::new();
         let mut row = |body: &Body, lower: f64, upper: f64| LogicRow {
             terms: body.terms.iter().map(|&(s, a)| (column[s], a)).collect(),
             rest: {
@@ -2178,9 +2416,12 @@ impl Model {
             }
         };
         let mut out = Vec::new();
-        for (k, c) in self.constraints.iter().enumerate() {
+        for (k, c) in of {
             match c {
-                Some(ConstrData::Indicator(z, when, body, lower, upper)) => {
+                ConstrData::Row(body, lower, upper) if rows => {
+                    plain.push(row(body, *lower, *upper));
+                }
+                ConstrData::Indicator(z, when, body, lower, upper) => {
                     out.push(Logic::Indicator {
                         name: format!("indicator constraint {k}"),
                         switch: switch(*z)?,
@@ -2188,7 +2429,7 @@ impl Model {
                         row: row(body, *lower, *upper),
                     });
                 }
-                Some(ConstrData::Either(cases)) => out.push(Logic::Either {
+                ConstrData::Either(cases) => out.push(Logic::Either {
                     groups: cases.groups.clone(),
                     how: self.disjunctions,
                     name: format!("either-or constraint {k}"),
@@ -2200,11 +2441,11 @@ impl Model {
                         .collect::<Result<_, _>>()?,
                     parts: parts.clone(),
                 }),
-                Some(ConstrData::Formula(node)) => out.push(Logic::Formula {
+                ConstrData::Formula(node) => out.push(Logic::Formula {
                     name: format!("logic constraint {k}"),
                     node: node.map(&mut |&s| switch(s))?,
                 }),
-                Some(ConstrData::Sos(most, members)) if members.len() > *most => {
+                ConstrData::Sos(most, members) if members.len() > *most => {
                     out.push(Logic::Sos {
                         name: format!("SOS constraint {k}"),
                         most: *most,
@@ -2228,7 +2469,10 @@ impl Model {
                 }
             }
         }
-        Ok(out)
+        Ok(Conditions {
+            rows: plain,
+            logic: out,
+        })
     }
 }
 
@@ -2328,6 +2572,7 @@ pub(crate) fn evaluate(
                     _ if a.is_nan() || b.is_nan() => f64::NAN,
                     MathFunc::Max => a.max(b),
                     MathFunc::Centropy => centropy(a, b),
+                    MathFunc::Atan2 => atan2(a, b),
                     _ => a.min(b),
                 }
             }

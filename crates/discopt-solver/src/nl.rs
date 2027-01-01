@@ -1,7 +1,8 @@
-//! The parts of a `.nl` file that are not rows of its model: complementarity
+//! The parts of a `.nl` file that are not rows of its model: conditions, complementarity
 //! relations, and SOS sets in the `sosno`/`ref` suffixes.
 
-use crate::logic::{Logic, Lowered};
+use crate::conditions::{self, Conditions};
+use crate::logic::Logic;
 use crate::solve;
 use discopt_core::bnb::spatial_solve::{Solution, SolveOptions};
 use discopt_core::clock::Instant;
@@ -15,30 +16,42 @@ use std::collections::BTreeMap;
 /// The solver's infinity.
 const INF: f64 = 1e20;
 
-/// Solve a parsed `.nl` file, its complementarity relations and SOS sets included. The
+/// Solve a parsed `.nl` file, its conditions, complementarity
+/// relations and SOS sets included. The
 /// point is over the file's variables. `Err` says what cannot be solved, or what the
 /// file does not state clearly enough.
 pub fn solve_nl(nl: &ParsedNl, opts: &SolveOptions) -> Result<Solution, String> {
-    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
-    let left = || deadline.map(|d| d.saturating_duration_since(Instant::now()));
-    let sets = sos_sets(&nl.suffixes, nl.model.n_vars)?;
-    let model = with_complementarity(&nl.model, &nl.complementarities)?;
-    if sets.is_empty() {
-        let rest = SolveOptions {
-            time_limit: left(),
-            ..opts.clone()
-        };
-        return solve(&model, &rest).map_err(|why| why.to_string());
+    let begun = Instant::now();
+    let mut logic = sos_sets(&nl.suffixes, nl.own_vars)?;
+    let written = conditions::write(nl)?;
+    let mut model = with_complementarity(written.model, &nl.complementarities)?;
+    let mut tight = Conditions::default();
+    for part in written.parts {
+        conditions::add_rows(&mut model, part.closed.rows, &part.name);
+        logic.extend(part.closed.logic);
+        if let Some(part) = part.tight {
+            tight.rows.extend(part.rows);
+            tight.logic.extend(part.logic);
+        }
     }
-    let lowered = Lowered::new(model, sets, deadline)
-        .map_err(|what| format!("sos: no finite bound for {what}"))?;
+    let extended = |mut x: Vec<f64>| {
+        // A column of the reader's has no value yet.
+        if x.len() == nl.own_vars {
+            x.resize(model.n_vars, f64::NAN);
+        }
+        x
+    };
     let inner = SolveOptions {
-        start: opts.start.clone().map(|s| lowered.extend(s)),
-        time_limit: left(),
+        start: opts.start.clone().map(extended),
+        time_limit: opts.time_limit.map(|t| t.saturating_sub(begun.elapsed())),
         ..opts.clone()
     };
-    let found = solve(lowered.model(), &inner).map_err(|why| why.to_string())?;
-    Ok(lowered.judge(found, opts, deadline))
+    let mut found = conditions::solve_with(&model, &logic, tight, &inner, &solve)
+        .map_err(|why| why.to_string())?;
+    if let Some(x) = &mut found.x {
+        x.truncate(nl.own_vars);
+    }
+    Ok(found)
 }
 
 /// `model` with a row for each relation.
@@ -48,10 +61,9 @@ pub fn solve_nl(nl: &ParsedNl, opts: &SolveOptions) -> Result<Solution, String> 
 /// `min(x - l, max(x - u, body)) = 0`, where an end that is not there leaves its part
 /// out, and its residual is how far the relation is missed.
 pub(crate) fn with_complementarity(
-    model: &ModelRepr,
+    mut model: ModelRepr,
     pairs: &[ComplementarityRepr],
 ) -> Result<ModelRepr, String> {
-    let mut model = model.clone();
     for (k, pair) in pairs.iter().enumerate() {
         let index = pair.var_index;
         let block = model.variables[index].clone();

@@ -102,6 +102,15 @@ pub(crate) enum Refusal {
     Model(BuildRefusal),
 }
 
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NoFiniteBound(what) => write!(f, "no finite bound for {what}"),
+            Refusal::Model(why) => why.fmt(f),
+        }
+    }
+}
+
 impl<'a> Search<'a> {
     /// The search over the cases of all disjunctions or, with `picks`, over the one that is 1
     /// in each of these lists of 0/1 columns; the disjunctions are then as the indicators.

@@ -33871,8 +33871,8 @@ A bilinear pooling model often has a weak relaxation, and its root is closed by 
 - The optimal values agree wherever both arms have a proof, and no arm has one that the other lacks.
 - On the files of the repository status, value, bound and nodes are equal to the last digit wherever both arms have a proof. Eight others ended by the clock in one arm or both and differ in nodes by that.
 - The sum of the nodes on the 450 went up by 6%, 15,024 to 15,883: one model took 2,557 for 1,235. The time went from 77 to 64 s.
-- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 314 has what does.)
-- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 314 it takes 1.)
+- The 16 larger models without a proof are all in the `p` form, and their bounds are equal but for two, by less than 0.06%, one each way. A better point does not help there. (Section 315 has what does.)
+- On the model of the issue the `q` and `pq` forms take 1 node for 9. **The `p` form still takes 3**: the best point of the steps is the one at 400 as well. (Since section 315 it takes 1.)
 - *Falsified: any better point is kept.* The first version did so. A point of the linear programs can be better by a hair, within the tolerance of the rows, and less accurate in its variables. `solutions_move_as_said` (`crates/discopt-solver/tests/tasks.rs`), which takes the difference of two solutions, failed with it: 0.187 for 0.123. So a point must be better by 1e-4, which is another local optimum and not the same one.
 - *The limit is on the nodes for a reason*: with 10 s one model ended by the clock after 128 nodes in one arm and had 3,000 in the other. Repeated, both arms and the build before end by the clock at times. The time went into local solves at a few nodes, on a loaded machine.
 - *The same class in MINLPLib* (90 models: every name with `pooling` or `haverly`, and `blend*`; one thread, 40 nodes, 12 s, three at a time, without `deterministic`): proved 29 off and 31 on (`pooling_adhya4pq` and `pooling_adhya4tp` at the root, both open after 40 nodes without it), 81 and 67 nodes and 26.9 and 30.7 s where both have a proof, more than one node 5 and 1. Where both are open the bound is tighter on 6 and looser on 4, and the final point differs on 7, better on 5 and worse on 2. No bound is past the best known value (180 checks). Points on 81 and 78 models, and on 80 and 80 when repeated: a model without a first point takes the same path in both arms, so that difference is the clock.
@@ -34160,7 +34160,45 @@ No solver that minlplib.org lists has a bound within 1e-4 of the best value for 
 
 *Verdict*: the balances add up to a bound for any number of tanks (mixing and reaction, the attainable region), so it cannot be below 0.4371 and leaves 6 % open. What closes the rest has to know that there are five, with recycles between all of them, and that is a theorem about this one kind of model. Not built.
 
-## 314. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
+## 314. A heat exchanger model of #2610: local searches that find nothing new, and the last of the gap (2026-12-31)
+
+*Question*: the model posted in #2610 took 3 s at the default gap and 22 s, 85,416 nodes, at `rel_gap=1e-6`. SCIP closes it in 1.4 s and 2,141 nodes. Where does the time go?
+
+*Measured*: about 44 % of the samples of a profile are in the local solver, although a point that is the best but for rounding is there after 0.1 s. And at the tight gap the search ran twice: the best point was moved onto its rows, the proof no longer closed, and the second search began at the root.
+
+*Built*, in the Rust solver:
+
+- The second search goes on from the tree of the first, with a quarter of its nodes. Where that does not do, a search from the root follows, with the number of nodes it had before. Without this second step a proof was lost now and then: the leaves are small boxes about a point that is off its rows, and a search from the root can need fewer nodes.
+- A local solve that ends at the value of the best point again (within 1e-6) halves the free work of the next one, down to 1/32. A better point puts it back.
+- The iteration limit of a local solve no longer stays doubled once there is a point.
+
+Medians of three interleaved runs, deterministic, equal objectives:
+
+| `rel_gap` | before | after |
+|---|---|---|
+| 1e-4 | 2.5 s, 4,907 nodes | 1.4 s, 4,907 nodes |
+| 1e-6 | 20 s, 85,416 nodes | 10 s, 48,341 nodes |
+
+The splits of the first tree are carried over by the meaning of their columns. Where two columns have one meaning, the choice followed the order of a `HashMap`, and the same run took 47,034 or 48,341 nodes. It is now the first column: 16 of 16 runs agree.
+
+60 random models with waves and a row like `x^2 <= 9 b`, at two gaps, of which 108 runs needed the second search: 21 are proved by it, 17 before, and none is lost. All of those searches together take 142,428 nodes, 119,800 before, as most of them prove nothing either way and now do so twice.
+
+*Corpus*: 578 models of MINLPLib, 10 s, five at a time: 512 and 511 optimal, 5 and 5 infeasible, shifted geometric means 0.874 and 0.873 s; 1,122 bounds and all objectives agree with the reference values. 4 points are better and 10 worse. So it is neutral there, and helps where a search is long and its point is early. The two models that lost their proof (`crudeoil_lee1_07`, `gastrans582_warm31_95`) and four with worse points were run again, four times each, interleaved, 20 s: both sides give the same there but for the spread between runs.
+
+A panel before the search from the root was added had 503 and 507 optimal. Three models lost their proof in it (`crudeoil_lee1_07`, `crudeoil_lee2_05`, `gastrans582_cold17`). They need about 10 s: in six interleaved repeats with 30 s both sides prove all of them each time, in 9.2 and 9.2, 9.0 and 8.9, 9.8 and 10.1 s. Of five others, `clay0305hfsg` is proved 4 and 6 times of 6, and `tspn10` takes 14.0 and 16.3 s (standard deviations 1.6 and 1.0).
+
+300 models with a singular row (`x^p <= 3^p b`, known optimum), two gaps: the same status before and after in all, no bound past the optimum. In 60 of 438 proofs the objective is below the exact optimum by more than the gap, before and after alike, and always by no more than the row's tolerance of 1e-6 allows, as `x^2 <= 1e-6` lets `x` be 1e-3.
+
+*Not taken*:
+
+- **No local solve at all after a few without a gain.** Worse points on `heatexch_gen2`, `pointpack08` and `clay0205hfsg`.
+- **A column of its own for the concave mean temperature difference (Chen), with tangents.** Written by hand into the model: time limit at 60 s instead of 3 s.
+- **Other branching.** Reliability 2 and more needs 24,042 nodes at 1e-6, a split halfway between the LP value and the middle (`spatial_midpull` 0.5 for 0.75) 39,651, and both together 10,787 and 2.5 s. But at 1e-4 a reliability of 4 is worse (6,561 nodes), `spatial_midpull` 0.25 and a reliability of 4 are each better than both together (32,171, 24,042 and 36,445), and a pseudocost weight of 3 does not end in 90 s. On the corpus, same setup, 505 models are optimal with the defaults, 508 with reliability 4, 507 with `spatial_midpull` 0.5 and 506 with both, for 2.8, 1.3 and 1.5 % more time. The defaults alone differ by two between two panels. Luck on one model, so the defaults stay.
+- Root cuts, `log_space`, `pattern_bounds`, `near_points` and `lp_dive` change nothing here.
+
+*Open*: SCIP's tree is still 20 times smaller at the tight gap.
+
+## 315. The flows through a pool, and a second start for its first point (2026-12-31, #3013)
 
 What section 304 left of the issue is the `p` form, where the quality of a pool is a variable: through `Model.solve()` its model took 3 nodes with a root bound of 1,000 for an optimum of 600.
 
@@ -34198,11 +34236,11 @@ What section 304 left of the issue is the `p` form, where the quality of a pool 
 - *A factor may be a stream too.* It is valid, but in the `pq` and `tp` forms it makes each product a second time. It is left out.
 - *The first comparison said that the flows do nothing* (53 and 53). The search writes a product of two columns as a product of linear forms, which the first version did not read, so nothing had been added.
 
-*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 315 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
+*Open.* Of the 300 of Haverly's shape 16 still branch in the `p` form and 10 in each of the others, 28 of these 36 with the best point at the root, and one has no proof after 300 nodes. (Section 316 is about these.) Rows with a right-hand side are not used: they would need the shares as columns.
 
-## 315. The first splits of a product: probe both children (2027-01-01, #3013)
+## 316. The first splits of a product: probe both children (2027-01-01, #3013)
 
-What section 314 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
+What section 315 left open: 36 of 900 models of Haverly's shape branch, and some of them long. One has no proof after 300 nodes in the `q` form and takes 31 in the `p` form.
 
 *Why.* In the trace of that one all 215 splits are of flows and none is of a proportion. The split goes to the column with the largest share of the gaps, and both factors of a product have the same share of its gap. But a mixture that is wrong shows in all products of one flow, so the flow has all of these gaps, and each proportion a part. With the proportions known all else is linear, so they are what closes the gap. Pseudocosts are part of the score, but a column that was never split has none.
 

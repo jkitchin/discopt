@@ -32,8 +32,8 @@ pub(crate) fn compute(model: &ModelCore, opts: &DiscoptOptions) -> Result<Iis, S
     whole.columns.iter_mut().for_each(|c| c.start = None);
     let mut engine = Engine::default();
     let mut ask = |problem: &Problem, clock: Clock| -> Result<Option<bool>, SolverError> {
-        let solved = engine.solve(problem.clone(), opts, clock, 1)?;
-        let outcome = &solved.outcomes[0];
+        let outcomes = engine.solve(problem.clone(), opts, clock, 1)?;
+        let outcome = &outcomes[0];
         Ok(match outcome.status {
             SolveStatus::Infeasible => Some(false),
             _ if outcome.objective.is_some() => Some(true),
@@ -61,7 +61,11 @@ pub(crate) fn compute(model: &ModelCore, opts: &DiscoptOptions) -> Result<Iis, S
         let (trial, others) = open.split_at(size);
         let mut less = rest.clone();
         trial.iter().for_each(|&m| remove(&mut less, m));
-        let answer = ask(&less, probe())?;
+        let answer = match ask(&less, probe()) {
+            // Without these a function leaves the part of its domain it is solved on.
+            Err(SolverError::IncompatibleModel(_)) => Some(true),
+            answer => answer?,
+        };
         if answer == Some(false) {
             (rest, open) = (less, others);
             size *= 2;

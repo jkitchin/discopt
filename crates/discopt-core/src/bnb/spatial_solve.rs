@@ -82,6 +82,10 @@ const TIGHTEN_MAX: Duration = Duration::from_secs(20);
 /// search and one in it, and their share of all work after that (#2827). The same in time, for
 /// the same reason as above.
 const LOCAL_FREE_CALLS: u64 = 2;
+/// Most halvings of the free work of calls that find no better point.
+const MOST_HALVINGS: u32 = 5;
+/// How near the best value a local optimum is taken for the same one, relative.
+const SAME_VALUE: f64 = 1e-6;
 const LOCAL_SHARE: f64 = 0.1;
 const LOCAL_FREE: Duration = Duration::from_secs(4);
 const LOCAL_TIME_SHARE: f64 = 0.27;
@@ -1213,6 +1217,8 @@ pub(super) struct LocalSearch<'a, S: LocalSolver + ?Sized = dyn LocalSolver + 'a
     spent: Duration,
     fruitless: Duration,
     fruitless_work: u64,
+    /// Calls since the last better point that came back to the best value there is.
+    repeats: u32,
     /// Iterations of the next call.
     iterations: usize,
     /// Nodes of the search so far, and of all searches in parts of the box.
@@ -1307,6 +1313,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             spent: Duration::ZERO,
             fruitless: Duration::ZERO,
             fruitless_work: 0,
+            repeats: 0,
             iterations: LOCAL_ITERATIONS,
             nodes: 0,
             part_nodes: 0,
@@ -2615,6 +2622,7 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         if improved {
             self.improvements += 1;
             (self.fruitless, self.fruitless_work) = (Duration::ZERO, 0);
+            self.repeats = 0;
         } else {
             self.fruitless += took;
             self.fruitless_work += self.work().saturating_sub(before);
@@ -2728,8 +2736,10 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
         }
         let (now, before) = (self.mark(), self.work());
         let searched = self.elapsed_at(now.0).saturating_sub(self.spent);
+        // Each call that ends at the best value again makes it likelier that it is the optimum.
+        let free = self.free_work() as f64 / f64::from(1u32 << self.repeats.min(MOST_HALVINGS));
         if self.fruitless > LOCAL_FREE + searched.mul_f64(LOCAL_TIME_SHARE)
-            || self.fruitless_work as f64 > self.free_work() as f64 + LOCAL_SHARE * before as f64
+            || self.fruitless_work as f64 > free + LOCAL_SHARE * before as f64
         {
             return None;
         }
@@ -2760,10 +2770,18 @@ impl<'a, S: LocalSolver + ?Sized> LocalSearch<'a, S> {
             (lo[j], hi[j]) = (x0[j], x0[j]);
         }
         self.calls += 1;
+        let cap = self.iterations;
         let found = self.local((&x0, &lo, &hi), effort, near);
+        if incumbent.is_some() {
+            // Longer calls are for a first point.
+            self.iterations = cap;
+        }
         let best = taken.as_ref().map(|t| t.0).or(incumbent);
         let better = found.and_then(|y| {
             let value = points.offer(&y)?;
+            if best.is_some_and(|b| (value - b).abs() <= SAME_VALUE * b.abs().max(1.0)) {
+                self.repeats += 1;
+            }
             beats(value, best).then_some((value, y))
         });
         let better = better.or(taken);
@@ -2820,7 +2838,7 @@ fn uni_width_share_enabled() -> bool {
 }
 
 /// `DISCOPT_SPATIAL_STRONG_BRANCH`: [`SpatialTreeConfig::spatial_reliability`] of the search is 1.
-/// Default ON; `0` opts out, for a comparison (performance-plan section 315).
+/// Default ON; `0` opts out, for a comparison (performance-plan section 316).
 fn spatial_strong_branch_enabled() -> bool {
     match std::env::var("DISCOPT_SPATIAL_STRONG_BRANCH") {
         Err(_) => true,
@@ -3082,10 +3100,13 @@ fn search_spatial(
     let zeros = opts.completion.as_ref().map_or(&[][..], |c| c.zeros());
     let shape = (opts.memory.as_ref()).and_then(|m| Some((m, Shape::of(model)?.with_zeros(zeros))));
     let before = shape.as_ref().and_then(|(m, shape)| m.tree(shape));
+    let goes_on = before.is_some();
+    // Its best point is not on its rows where the start is there in its place.
     let last = (before.as_ref().zip(shape.as_ref()))
+        .filter(|_| !opts.on_the_way)
         .and_then(|((tree, column), (_, shape))| tree.point(shape, column, model))
         .and_then(|x| check.check(&x).ok());
-    let goes_on = last.is_some();
+    let goes_on = last.is_some() || (goes_on && opts.on_the_way && given.is_some());
     if let Some(p) = last {
         let better = |g: &CheckedPoint| sign * p.objective < sign * g.objective;
         if given.as_ref().is_none_or(better) {

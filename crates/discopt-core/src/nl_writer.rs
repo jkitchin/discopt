@@ -1142,9 +1142,13 @@ mod func_table_tests {
             | MathFunc::Custom(_)
             | MathFunc::Entropy
             | MathFunc::Centropy
+            | MathFunc::Atan2
             | MathFunc::Norm1
             | MathFunc::NormInf
-            | MathFunc::NormP(_) => false,
+            | MathFunc::NormP(_)
+            | MathFunc::NormCdf
+            | MathFunc::LogNormCdf
+            | MathFunc::SignedPower(_) => false,
         }
     }
 
@@ -1179,9 +1183,12 @@ mod func_table_tests {
         MathFunc::Softplus,
         MathFunc::Entropy,
         MathFunc::Centropy,
+        MathFunc::Atan2,
         MathFunc::Norm1,
         MathFunc::NormInf,
         MathFunc::NormP(3),
+        MathFunc::NormCdf,
+        MathFunc::LogNormCdf,
     ];
 
     #[test]

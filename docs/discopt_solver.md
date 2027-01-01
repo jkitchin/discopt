@@ -79,13 +79,25 @@ shows up to 20 variables that are not 0. `-w FILE` writes them all.
 Only the first three rows are proofs. In the others `bound` still holds, and `objective` is the best
 solution that was found, if there is one.
 
+A linear model is taken with the numbers as the machine has them. If its costs are a multiple of a
+constraint but for the last digit, as `0.1 x + 0.2 y + 0.30000000000000004 z` and `x + 2 y + 3 z >= 5`
+are, and its variables have no bounds, the objective can improve for ever by less than any tolerance.
+Such a model is `unbounded`, where solvers that take a cost of `1e-17` for 0 say `optimal`. The command
+and the Rust library give the solution those find with it, and `Model.solve()` in Python gives none.
+Bounds on the variables give the model an optimum.
+
 ## Model files
 
 | Ending | Format | What it cannot say here |
 |---|---|---|
-| `.nl` | AMPL's, as text or binary, with complementarity constraints and SOS sets | functions without a valid relaxation, such as `floor`, `round` and `if`, are refused; there are no names, so the variables are `x0`, `x1`, ... |
+| `.nl` | AMPL's, as text or binary, with complementarity constraints, SOS sets, logical constraints (`and`, `or`, `not`, `==>`, counts, `alldiff`), `if` and the remainder | functions without a valid relaxation, such as `floor` and `round`, and imported functions are refused; there are no names, so the variables are `x0`, `x1`, ... |
 | `.lp` | CPLEX's LP format | the objective can be quadratic, the constraints not |
 | `.mps` | free MPS format | linear only |
+
+A condition of a `.nl` file may be a strict inequality between numbers that are not whole. Every
+point of an answer then keeps it, and where the best value is only approached and never reached, as
+in `min x` with `x > 1`, the status is `unresolved` with the best point found and a valid bound.
+`discopt.modeling.from_nl` in Python reads files without conditions only.
 
 An `.lp` file is easy to write by hand. This one has a product in its objective, so it is not convex:
 

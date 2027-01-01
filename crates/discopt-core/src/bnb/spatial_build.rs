@@ -55,6 +55,7 @@ use crate::presolve::directed::{
     add_down, add_up, div_down, div_up, lib_down, lib_up, mul_down, mul_up, sub_down, sub_up,
 };
 use crate::presolve::fbbt;
+use crate::signed_power::SignedPower;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -255,6 +256,8 @@ pub enum Func {
     Entropy,
     /// one of the functions relaxed by rule
     Elementary(Elementary),
+    /// `sign(t) |t|^p`
+    SignedPower(SignedPower),
 }
 
 impl Func {
@@ -274,6 +277,7 @@ impl Func {
             MathFunc::Custom(op) => Func::Custom(op),
             MathFunc::Abs => Func::Abs,
             MathFunc::Entropy => Func::Entropy,
+            MathFunc::SignedPower(f) => Func::SignedPower(f),
             f => Func::Elementary(Elementary::of(f)?),
         })
     }
@@ -295,6 +299,7 @@ impl Func {
             Func::Abs => "abs",
             Func::Entropy => "entropy",
             Func::Elementary(e) => e.name(),
+            Func::SignedPower(f) => return format!("signpow {}", py_float(f.exponent())).into(),
         };
         name.into()
     }
@@ -316,6 +321,7 @@ impl Func {
             Func::Abs => Univariate::Abs,
             Func::Entropy => Univariate::XLogX,
             Func::Elementary(e) => Univariate::Elementary(e),
+            Func::SignedPower(f) => Univariate::SignedPower(f),
         }
     }
 }
@@ -1135,6 +1141,7 @@ pub(super) fn iv_call(f: Func, a: Iv) -> Iv {
         Func::Erf => ends(libm::erf),
         Func::Custom(op) => op.range(a),
         Func::Elementary(e) => e.range(a.0, a.1),
+        Func::SignedPower(f) => f.range(a.0, a.1),
         Func::Log => iv_log(a),
         Func::Log2 => iv_div(iv_log(a), std::f64::consts::LN_2),
         Func::Log10 => iv_div(iv_log(a), std::f64::consts::LN_10),
@@ -1219,6 +1226,7 @@ pub(super) fn atom_range(atom: Univariate, a: Iv) -> Iv {
         Univariate::XLogX => Func::Entropy,
         Univariate::Custom(op) => Func::Custom(op),
         Univariate::Elementary(e) => Func::Elementary(e),
+        Univariate::SignedPower(f) => Func::SignedPower(f),
     };
     iv_call(f, a)
 }
@@ -3565,6 +3573,10 @@ mod tests {
                 Func::Erf,
                 Func::Abs,
                 Func::Entropy,
+                Func::Elementary(Elementary::NormCdf),
+                Func::Elementary(Elementary::LogNormCdf),
+                Func::SignedPower(SignedPower::new(0.4).unwrap()),
+                Func::SignedPower(SignedPower::new(1.852).unwrap()),
             ] {
                 check(iv_call(f, (lo, hi)), &|t| f.atom().f(t), &f.name());
             }

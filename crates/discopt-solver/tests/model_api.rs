@@ -201,17 +201,14 @@ fn sos_constraints() {
 }
 
 #[test]
-fn a_missing_bound_is_derived_or_refused() {
+fn a_missing_bound_is_derived_or_a_case() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, 0.0, INF).unwrap();
     let z = m.add_var(Binary, 0.0, 1.0).unwrap();
     m.add_indicator(z, true, -INF, x, 1.0).unwrap();
     m.set_objective(Maximize, x + 10.0 * z).unwrap();
-    let why = m.solve().unwrap_err();
-    assert!(
-        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("indicator")),
-        "{why}"
-    );
+    // With z at 0 nothing holds x.
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Unbounded);
     // Another constraint bounds x by 6.
     m.add_constraint(-INF, 2.0 * x + z, 12.0).unwrap();
     let s = optimal(&m, 11.0);
@@ -221,11 +218,8 @@ fn a_missing_bound_is_derived_or_refused() {
     let x = m.add_var(Continuous, 0.0, INF).unwrap();
     let y = m.add_var(Continuous, 0.0, 2.0).unwrap();
     m.add_sos1(&[y, x]).unwrap();
-    let why = m.solve().unwrap_err();
-    assert!(
-        matches!(&why, ModelError::NoFiniteBound(w) if w.contains("member 1")),
-        "{why}"
-    );
+    m.set_objective(Minimize, (x - 3.0).pow(2.0) - y).unwrap();
+    near(&optimal(&m, 0.0), x, 3.0);
 }
 
 #[test]
@@ -890,7 +884,7 @@ fn entropies_are_closed_at_zero() {
 #[test]
 fn each_function_is_solved_to_its_grid_optimum() {
     type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
-    let cases: [F; 20] = [
+    let cases: [F; 28] = [
         ("tan", Expr::tan, f64::tan, -1.2, 1.3),
         ("asin", Expr::asin, f64::asin, -1.0, 0.9),
         ("acos", Expr::acos, f64::acos, -0.9, 1.0),
@@ -920,6 +914,8 @@ fn each_function_is_solved_to_its_grid_optimum() {
         ("log2", Expr::log2, f64::log2, 0.2, 4.0),
         ("log10", Expr::log10, f64::log10, 0.2, 4.0),
         ("xlogx", Expr::xlogx, xlogx, 0.0, 2.0),
+        ("entropy", Expr::entropy, |t| -xlogx(t), 0.0, 2.0),
+        ("exp2", Expr::exp2, f64::exp2, -2.0, 1.5),
         (
             "centropy",
             |x| x.clone().centropy(3.0 - x),
@@ -927,6 +923,36 @@ fn each_function_is_solved_to_its_grid_optimum() {
             0.0,
             2.5,
         ),
+        ("norm_cdf", Expr::norm_cdf, norm_cdf, -3.0, 2.0),
+        (
+            "log_norm_cdf",
+            Expr::log_norm_cdf,
+            |t| norm_cdf(t).ln(),
+            -3.0,
+            2.0,
+        ),
+        (
+            "signed_pow above 1",
+            |x| x.signed_pow(1.852),
+            |t| t * t.abs().powf(0.852),
+            -1.5,
+            2.0,
+        ),
+        (
+            "signed_pow below 1",
+            |x| x.signed_pow(0.54),
+            |t| t.signum() * t.abs().powf(0.54),
+            -1.5,
+            2.0,
+        ),
+        (
+            "signed_pow of 2",
+            |x| x.signed_pow(2.0),
+            |t| t * t.abs(),
+            -2.0,
+            1.0,
+        ),
+        ("cbrt", Expr::cbrt, f64::cbrt, -2.0, 1.0),
         ("max", |x| x.max(0.4), |t| t.max(0.4), -1.0, 2.0),
         (
             "min",
@@ -964,6 +990,311 @@ fn each_function_is_solved_to_its_grid_optimum() {
             assert!(b >= best - tol, "{name}: {b} {best}");
         }
     }
+}
+
+/// An angle on each side of its jump, as far as the bounds or the rows tell, against a grid.
+#[test]
+fn angles_are_solved_to_their_grid_optimum() {
+    type Box = [(f64, f64); 2];
+    // The box of `y` and `x`, and a row `c . (y, x) >= 0.25`.
+    let cases: [(&str, Box, Option<[f64; 2]>); 8] = [
+        ("right", [(-2.0, 2.0), (0.2, 3.0)], None),
+        ("above", [(0.3, 2.0), (-3.0, 2.0)], None),
+        ("below", [(-2.0, -0.3), (-3.0, 2.0)], None),
+        ("above and right", [(0.3, 2.0), (1.0, 2.0)], None),
+        (
+            "right by a row",
+            [(-2.0, 2.0), (-1.0, 3.0)],
+            Some([0.0, 1.0]),
+        ),
+        (
+            "below by a row",
+            [(-2.0, 1.0), (-3.0, 3.0)],
+            Some([-1.0, 0.0]),
+        ),
+        ("x is a number", [(-2.0, 3.0), (2.0, 2.0)], None),
+        ("y is a number", [(-1.0, -1.0), (-2.0, 3.0)], None),
+    ];
+    for (name, [of_y, of_x], row) in cases {
+        for sense in [Minimize, Maximize] {
+            let mut m = Model::new();
+            let y = m.add_var(Continuous, of_y.0, of_y.1).unwrap();
+            let x = m.add_var(Continuous, of_x.0, of_x.1).unwrap();
+            if let Some([a, b]) = row {
+                m.add_constraint(0.25, a * y + b * x, f64::INFINITY)
+                    .unwrap();
+            }
+            let cost = y.atan2(x) * x + 0.3 * y.pow(2.0) - 0.2 * x;
+            m.set_objective(sense, cost.clone()).unwrap();
+            assert_eq!(m.refusal().unwrap(), None, "{name}");
+            let sign = if sense == Minimize { 1.0 } else { -1.0 };
+            let at = |(l, u): (f64, f64), k: u32| l + (u - l) * f64::from(k) / 800.0;
+            let mut best = f64::INFINITY;
+            for (i, k) in (0..=800).flat_map(|i| (0..=800).map(move |k| (i, k))) {
+                let (y, x) = (at(of_y, i), at(of_x, k));
+                if row.is_none_or(|[a, b]| a * y + b * x >= 0.25) {
+                    best = best.min(sign * (y.atan2(x) * x + 0.3 * y * y - 0.2 * x));
+                }
+            }
+            let s = m.solve().unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{name}");
+            let (v, b) = (sign * s.objective.unwrap(), sign * s.bound.unwrap());
+            assert!(
+                (s.evaluate(&cost).unwrap() - sign * v).abs() <= 1e-9,
+                "{name}"
+            );
+            let tol = 1e-2 * (1.0 + best.abs());
+            assert!(
+                b <= best + 1e-9 && v <= best + 1e-6,
+                "{name}: {v} {b} {best}"
+            );
+            assert!(b >= best - tol, "{name}: {b} {best}");
+        }
+    }
+}
+
+/// An angle of fixed variables is a number, and the linear model that is left has no optimum.
+#[test]
+fn an_angle_does_not_hold_an_unbounded_model() {
+    let mut m = Model::new();
+    let y = m.add_var(Continuous, 1.0, 1.0).unwrap();
+    let x = m.add_var(Continuous, -2.0, -2.0).unwrap();
+    let z = m.add_var(Continuous, f64::NEG_INFINITY, 1.0).unwrap();
+    m.set_objective(Minimize, y.atan2(x) + z).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Unbounded);
+    m.set_objective(Maximize, y.atan2(x) + z).unwrap();
+    optimal(&m, 1f64.atan2(-2.0) + 1.0);
+}
+
+/// What a function needs of its arguments is asked of the model before a solve, and the solve
+/// gives the same answer.
+#[test]
+fn a_function_outside_of_its_part_is_refused() {
+    let same = |m: &Model, what: &str| {
+        let why = m.refusal().unwrap().expect(what).to_string();
+        assert!(why.contains(what), "{why}");
+        match m.solve() {
+            Err(ModelError::Refused(by)) => assert_eq!(by.to_string(), why),
+            other => panic!("{what}: {other:?}"),
+        }
+    };
+    let solved = |m: &Model, want: f64| {
+        assert_eq!(m.refusal().unwrap(), None);
+        optimal(m, want);
+    };
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    m.set_objective(Minimize, y.atan2(x)).unwrap();
+    same(&m, "atan2");
+    // Not read any more, and in a row that says nothing of `x`.
+    m.set_objective(Minimize, x).unwrap();
+    solved(&m, -1.0);
+    let row = m.add_constraint(0.5, y.atan2(x), 1.0).unwrap();
+    same(&m, "atan2");
+    m.add_constraint(0.5, x + 0.1 * y, 2.0).unwrap();
+    solved(&m, 0.5 / (1.0 + 0.1 * 1f64.tan()));
+    m.delete_constraint(row).unwrap();
+    // No point at all: there is nothing to refuse.
+    m.set_objective(Minimize, y.atan2(x - 0.9)).unwrap();
+    same(&m, "atan2");
+    m.add_constraint(5.0, x + y, 6.0).unwrap();
+    assert_eq!(m.refusal().unwrap(), None);
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    let n = m.add_var(Integer, 2.0, 3.0).unwrap();
+    m.set_objective(Minimize, x.powf(n)).unwrap();
+    same(&m, "variable exponent");
+    m.add_constraint(0.5, x, 1.0).unwrap();
+    solved(&m, 0.125);
+    // Two values, which a table has.
+    m.set_objective(Minimize, Expr::from(-2.0).powf(n)).unwrap();
+    solved(&m, -8.0);
+    m.set_objective(Minimize, Expr::from(2.0).powf(-n)).unwrap();
+    solved(&m, 0.125);
+}
+
+/// The angle of two numbers or fixed variables. Zero has no sign, as the numbers 0 and -0 are the same.
+#[test]
+fn angles_of_numbers() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let mut m = Model::new();
+    let t = m.add_var(Continuous, 2.0, 3.0).unwrap();
+    let a = m.add_var(Continuous, 0.0, 0.0).unwrap();
+    let b = m.add_var(Continuous, 0.0, 0.0).unwrap();
+    for (y, x, angle) in [
+        (1.0, 1.0, FRAC_PI_4),
+        (-1.0, -1.0, -3.0 * FRAC_PI_4),
+        (0.0, -1.0, PI),
+        (-0.0, -1.0, PI),
+        (0.0, -0.0, 0.0),
+        (-3.0, 0.0, -FRAC_PI_2),
+    ] {
+        let want = angle * if angle < 0.0 { 3.0 } else { 2.0 };
+        let of_numbers = Expr::from(y).atan2(x);
+        m.set_bounds(a, y, y).unwrap();
+        m.set_bounds(b, x, x).unwrap();
+        for of in [of_numbers, a.atan2(b)] {
+            m.set_objective(Minimize, t * of).unwrap();
+            let s = m.solve().unwrap();
+            assert!((s.objective.unwrap() - want).abs() < 1e-9, "{y} {x}");
+        }
+        let s = m.solve().unwrap();
+        assert_eq!(s.evaluate(&(y * t / t).atan2(x * t / t)).unwrap(), angle);
+    }
+}
+
+/// A rotated cone holds no point with two negative sides, whose product is as good.
+#[test]
+fn a_rotated_cone_has_one_half() {
+    let mut m = Model::new();
+    let u = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let v = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let w = m.add_var(Continuous, 3.0, 9.0).unwrap();
+    let cone = m
+        .add_rotated_norm([w.into(), Expr::from(4.0)], u, v)
+        .unwrap();
+    m.set_objective(Minimize, u + v).unwrap();
+    let s = optimal(&m, 50f64.sqrt());
+    near(&s, u, 12.5f64.sqrt());
+    near(&s, w, 3.0);
+    // `|(2 w, 8, 2 u - v)| <= 2 u + v`: moving that side by `d` moves `u + v` by `d * force`.
+    let force = m.multipliers(&s).unwrap().dual(cone).unwrap().abs();
+    let less = |d: f64| {
+        let mut m = Model::new();
+        let u = m.add_var(Continuous, 0.0, 10.0).unwrap();
+        let v = m.add_var(Continuous, 0.0, 10.0).unwrap();
+        m.add_norm([Expr::from(6.0), 8.0.into(), 2.0 * u - v], 2.0 * u + v - d)
+            .unwrap();
+        m.set_objective(Minimize, u + v).unwrap();
+        m.solve().unwrap().objective.unwrap()
+    };
+    let slope = (less(1e-2) - less(-1e-2)) / 2e-2;
+    assert!((force - slope).abs() < 1e-3, "{force} {slope}");
+    m.set_bounds(v, -10.0, -1.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+}
+
+/// `(1 + erf(t / sqrt(2))) / 2` by the series of `erf`, for `|t| <= 3`.
+fn norm_cdf(t: f64) -> f64 {
+    let (mut term, mut sum) = (t, t);
+    for k in 1..60 {
+        term *= -t * t / (2.0 * f64::from(k));
+        sum += term / f64::from(2 * k + 1);
+    }
+    0.5 + sum / (2.0 * std::f64::consts::PI).sqrt()
+}
+
+/// The exponent of a signed power decides what it is, and the logarithm of a normal distribution
+/// has a value where the distribution function has none.
+#[test]
+fn signed_powers_and_normal_distributions_by_value() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -50.0, 50.0).unwrap();
+    m.set_objective(Minimize, 0.0 * x).unwrap();
+    let mut at = |t: f64| {
+        m.set_bounds(x, t, t).unwrap();
+        let s = m.solve().unwrap();
+        move |e: Expr| s.evaluate(&e).unwrap()
+    };
+    let near = |a: f64, b: f64| assert!((a - b).abs() <= 1e-13 * b.abs(), "{a} is not {b}");
+    for t in [-8.0, -0.3, 0.0, 0.3, 8.0] {
+        let of = at(t);
+        near(of(x.signed_pow(1.0)), t);
+        near(of(x.signed_pow(3.0)), t * t * t);
+        near(of(x.signed_pow(2.0)), t * t.abs());
+        near(of(x.cbrt()), t.cbrt());
+    }
+    // By mpmath.
+    let of = at(-10.0);
+    near(of(x.norm_cdf()), 7.619_853_024_160_527e-24);
+    near(of(x.log_norm_cdf()), -53.231_285_150_512_47);
+    near(of(x.norm_cdf().log()), -53.231_285_150_512_47);
+    let of = at(-40.0);
+    assert_eq!(of(x.norm_cdf()), 0.0);
+    near(of(x.log_norm_cdf()), -804.608_442_013_753_8);
+    near(of(x.norm_cdf().log()), -804.608_442_013_753_8);
+    let ln_10 = std::f64::consts::LN_10;
+    near(of(x.norm_cdf().log10()), -804.608_442_013_753_8 / ln_10);
+    for p in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+        let refused = m.add_constraint(0.0, x.signed_pow(p), 1.0);
+        assert!(matches!(refused, Err(ModelError::BadNumber(_))), "{p}");
+    }
+}
+
+/// The flows of a looped water network by the Hazen-Williams law, with pipes whose direction is
+/// not known beforehand: the heads lost around the loop add up to 0.
+#[test]
+fn flows_in_a_loop_balance_their_heads() {
+    let mut m = Model::new();
+    let ab = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let ac = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let bc = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    // 5 in at a, 2 out at b and 3 at c.
+    m.add_constraint(5.0, ab + ac, 5.0).unwrap();
+    m.add_constraint(2.0, ab - bc, 2.0).unwrap();
+    let lost = |q: Var, k: f64| k * q.signed_pow(1.852);
+    m.add_constraint(0.0, lost(ab, 1.0) + lost(bc, 2.0) - lost(ac, 0.5), 0.0)
+        .unwrap();
+    // The flow on the third pipe, by bisection.
+    let law = |q: f64| q.signum() * q.abs().powf(1.852);
+    let (mut low, mut high) = (-10.0, 10.0);
+    for _ in 0..100 {
+        let q = 0.5 * (low + high);
+        match law(q + 2.0) + 2.0 * law(q) - 0.5 * law(3.0 - q) < 0.0 {
+            true => low = q,
+            false => high = q,
+        }
+    }
+    for sense in [Minimize, Maximize] {
+        m.set_objective(sense, bc).unwrap();
+        let s = optimal(&m, low);
+        near(&s, bc, low);
+    }
+}
+
+/// Multipliers of the new functions are slopes, and where a slope is infinite there are none.
+#[test]
+fn multipliers_of_signed_powers_and_tails() {
+    let slope = |f: fn(Expr) -> Expr, lo: f64, hi: f64| {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, lo, hi).unwrap();
+        m.set_objective(Minimize, f(x.into())).unwrap();
+        let s = m.solve().unwrap();
+        m.multipliers(&s).and_then(|d| d.reduced_cost(x))
+    };
+    let close = |a: f64, b: f64| assert!((a - b).abs() <= 1e-3 * b.abs(), "{a} is not {b}");
+    close(slope(|x| x.cbrt(), -8.0, 1.0).unwrap(), 1.0 / 12.0);
+    close(slope(|x| x.signed_pow(1.5), 4.0, 9.0).unwrap(), 3.0);
+    // `1 / F(-6)` is 1e9, and its cube root has a slope of 2e3.
+    let rate = slope(|x| -(1.0 / (-x).norm_cdf()).cbrt(), 1.0, 6.0);
+    close(rate.unwrap(), -2_062.088_214_624_774);
+    // At 0, held by a bound and by a row.
+    for (lo, by_row) in [(0.0, false), (-1.0, true)] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, lo, 1.0).unwrap();
+        if by_row {
+            m.add_constraint(0.0, x, 0.0).unwrap();
+        }
+        m.set_objective(Minimize, x.cbrt()).unwrap();
+        let s = optimal(&m, 0.0);
+        assert_eq!(s.value(x).unwrap(), 0.0);
+        let none = m.multipliers(&s);
+        assert!(matches!(none, Err(ModelError::NoPoint)), "{lo}: {none:?}");
+    }
+}
+
+/// A chance constraint far in the tail: `P(a x + z > 20) <= 1e-9`, whose answer is a quantile.
+#[test]
+fn a_chance_constraint_reaches_its_quantile() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 30.0).unwrap();
+    let risk = (x - 20.0).norm_cdf().log10();
+    m.add_constraint(-INF, risk, -9.0).unwrap();
+    m.set_objective(Maximize, x).unwrap();
+    optimal(&m, 20.0 - 5.997_807_015_007_687);
 }
 
 /// Free variables in products, an objective without a bound of its own, a product of

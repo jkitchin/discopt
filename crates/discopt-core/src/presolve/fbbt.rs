@@ -3,11 +3,13 @@
 //! Implements interval arithmetic and forward/backward propagation
 //! through the expression DAG to tighten variable bounds.
 
+use crate::bnb::elementary::Elementary;
 use crate::clock::Instant;
 use crate::expr::{
     xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
     ModelRepr, ObjectiveSense, UnOp, VarType, XLOG_FLOOR,
 };
+use crate::normal;
 use crate::presolve::directed::{
     abs_down, abs_up, add_down, add_up, div_down, div_up, lib_down, lib_down_exact0, lib_up,
     lib_up_exact0, mul_down, mul_up, next_down, next_up, powi_down, powi_up, root_down, root_up,
@@ -1407,10 +1409,26 @@ fn eval_node_interval(
                     let sp = |x: f64| x.max(0.0) + (-x.abs()).exp().ln_1p();
                     Interval::new(lib_down(sp(a0.lo)).max(0.0), lib_up(sp(a0.hi)))
                 }
+                MathFunc::NormCdf => {
+                    let (lo, hi) = Elementary::NormCdf.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
+                MathFunc::LogNormCdf => {
+                    let (lo, hi) = Elementary::LogNormCdf.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
+                MathFunc::SignedPower(f) => {
+                    let (lo, hi) = f.range(a0.lo, a0.hi);
+                    Interval::new(lo, hi)
+                }
                 MathFunc::Entropy => entropy_interval(&a0),
                 MathFunc::Centropy => match args.get(1) {
                     Some(b) => centropy_interval(&a0, &node_bounds[b.0]),
                     None => Interval::new(f64::NEG_INFINITY, f64::INFINITY),
+                },
+                MathFunc::Atan2 => match args.get(1) {
+                    Some(b) => atan2_interval(&a0, &node_bounds[b.0]),
+                    None => Interval::entire(),
                 },
                 MathFunc::Abs => interval_abs(&a0),
                 MathFunc::Sign => Interval::new(-1.0, 1.0),
@@ -2735,6 +2753,39 @@ fn backward_step(
                     );
                     next.push((args[0], pre));
                 }
+                MathFunc::NormCdf => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        0.0,
+                        1.0,
+                        normal::norm_cdf_inverse,
+                        |x| lib_up(normal::norm_cdf(x)),
+                        |x| lib_down(normal::norm_cdf(x)),
+                    );
+                    next.push((args[0], pre));
+                }
+                MathFunc::LogNormCdf => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        f64::NEG_INFINITY,
+                        0.0,
+                        normal::log_norm_cdf_inverse,
+                        |x| lib_up(normal::log_norm_cdf(x)),
+                        |x| lib_down(normal::log_norm_cdf(x)),
+                    );
+                    next.push((args[0], pre));
+                }
+                MathFunc::SignedPower(f) => {
+                    let pre = increasing_preimage(
+                        &tightened,
+                        f64::NEG_INFINITY,
+                        f64::INFINITY,
+                        |y| f.inverse(y),
+                        |x| f.range(x, x).1,
+                        |x| f.range(x, x).0,
+                    );
+                    next.push((args[0], pre));
+                }
                 MathFunc::Sin => {
                     // sin has extrema at pi/2 + k*pi; piece k = [e_k, e_{k+1}] is
                     // increasing for odd k (x = asin(y) + (k+1)*pi) and decreasing
@@ -3791,6 +3842,20 @@ fn centropy_interval(a: &Interval, b: &Interval) -> Interval {
         return whole;
     }
     Interval::new(lo, hi)
+}
+
+/// The angles `atan2(y, x)` of the points of a box. Where that is on one side of the origin, away
+/// from the jump at `y = 0, x < 0`, the ends are at corners: a ray from the origin that only
+/// touches a box does so at a corner.
+pub(crate) fn atan2_interval(y: &Interval, x: &Interval) -> Interval {
+    let (mut lo, mut hi) = (-std::f64::consts::PI, std::f64::consts::PI);
+    if (x.lo > 0.0 || y.lo > 0.0 || y.hi < 0.0) && y.lo <= y.hi && x.lo <= x.hi {
+        let corners = [(y.lo, x.lo), (y.lo, x.hi), (y.hi, x.lo), (y.hi, x.hi)];
+        let angles = corners.map(|(y, x)| y.atan2(x));
+        lo = angles.into_iter().fold(f64::INFINITY, f64::min);
+        hi = angles.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    }
+    Interval::new(lib_down_exact0(lo), lib_up_exact0(hi))
 }
 
 /// Whether `x*ln(x/y)` is defined on the whole box with finite bounds.
@@ -6263,6 +6328,43 @@ mod entropy_tests {
         );
     }
 
+    #[test]
+    fn angles_of_a_box_are_enclosed() {
+        let ends = [-1e6, -3.0, -0.4, -1e-9, 0.0, 1e-9, 0.7, 2.0, 1e6];
+        let (mut checked, mut narrow) = (0usize, 0usize);
+        for (i, &yl) in ends.iter().enumerate() {
+            for &yh in &ends[i..] {
+                for (j, &xl) in ends.iter().enumerate() {
+                    for &xh in &ends[j..] {
+                        let r = atan2_interval(&Interval::new(yl, yh), &Interval::new(xl, xh));
+                        for a in 0..=10 {
+                            for b in 0..=10 {
+                                let y = (yl + (yh - yl) * f64::from(a) / 10.0).min(yh);
+                                let x = (xl + (xh - xl) * f64::from(b) / 10.0).min(xh);
+                                let v = crate::expr::atan2(y, x);
+                                assert!(r.lo <= v && v <= r.hi, "{v} at {y}, {x} is not in {r:?}");
+                                checked += 1;
+                            }
+                        }
+                        if xl > 0.0 || yl > 0.0 || yh < 0.0 {
+                            let corners = [(yl, xl), (yl, xh), (yh, xl), (yh, xh)];
+                            let met = |end: f64| {
+                                let at = |&(y, x): &(f64, f64)| (y.atan2(x) - end).abs() < 1e-14;
+                                corners.iter().any(at)
+                            };
+                            assert!(met(r.lo) && met(r.hi), "{r:?}");
+                            narrow += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 200_000 && narrow > 1000, "{checked} {narrow}");
+        let (up, all) = (Interval::new(2.0, f64::INFINITY), Interval::entire());
+        let r = atan2_interval(&up, &all);
+        assert!(r.lo <= 0.0 && r.lo > -1e-14 && (r.hi - std::f64::consts::PI).abs() < 1e-14);
+    }
+
     // -- centropy x*ln(x/y) (#1661) --
 
     #[test]
@@ -6814,6 +6916,7 @@ mod prod_reduction_tests {
 mod tests_1908 {
     use super::*;
     use crate::expr::*;
+    use crate::signed_power::SignedPower;
     use std::f64::consts::FRAC_PI_2;
 
     /// Backward-propagate `func(x) in out` on `x in [lo, hi]`; the new box of x.
@@ -6922,13 +7025,19 @@ mod tests_1908 {
     #[test]
     fn increasing_inverses_never_cut_a_sampled_feasible_point() {
         type F = fn(f64) -> f64;
-        let cases: [(MathFunc, F, f64); 6] = [
+        let signed = |p| MathFunc::SignedPower(SignedPower::new(p).unwrap());
+        let cases: [(MathFunc, F, f64); 11] = [
             (MathFunc::Expm1, f64::exp_m1, 60.0),
             (MathFunc::Tanh, f64::tanh, 40.0),
             (MathFunc::Atan, f64::atan, 1e17),
             (MathFunc::Sigmoid, sigmoid, 60.0),
             (MathFunc::Erf, libm::erf, 8.0),
             (MathFunc::Softplus, softplus, 60.0),
+            (MathFunc::NormCdf, normal::norm_cdf, 37.0),
+            (MathFunc::LogNormCdf, normal::log_norm_cdf, 38.0),
+            (MathFunc::LogNormCdf, normal::log_norm_cdf, 1e6),
+            (signed(2.0), |t| t * t.abs(), 1e6),
+            (signed(0.5), |t| t.signum() * t.abs().sqrt(), 1e6),
         ];
         let mut rng = Lcg(1908);
         let mut checks = 0usize;
@@ -6960,7 +7069,7 @@ mod tests_1908 {
                 checks += 1;
             }
         }
-        assert_eq!(checks, 2400);
+        assert_eq!(checks, 4400);
     }
 
     #[test]

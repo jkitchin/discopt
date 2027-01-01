@@ -290,6 +290,32 @@ fn logic_oa_at_the_edges() {
     assert_eq!(m.solve_logic_oa().unwrap().status, SolveStatus::Unbounded);
 }
 
+/// Without its disjunctions each of these goes down for ever, from a point that is in a case of
+/// each, and the first two end at the lower sides of the cases. They were called unbounded.
+#[test]
+fn a_direction_without_an_end_may_leave_a_case() {
+    for (least, best) in [(-5.0, Some(-11.0)), (1.0, Some(1.0)), (-INF, None)] {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -INF, 10.0).unwrap();
+        let y = m.add_var(Continuous, -INF, INF).unwrap();
+        m.add_constraint(-1.0, x - y, 1.0).unwrap();
+        m.add_either(vec![
+            vec![(least, x.into(), INF)],
+            vec![(least + 2.0, x.into(), 7.0)],
+        ])
+        .unwrap();
+        m.set_objective(Minimize, x + y).unwrap();
+        let s = m.solve_logic_oa().unwrap();
+        let Some(best) = best else {
+            assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+            continue;
+        };
+        assert_eq!(s.status, SolveStatus::Optimal, "{best}: {s:?}");
+        assert!((s.objective.unwrap() - best).abs() < 1e-6, "{best}: {s:?}");
+        assert!(s.bound.unwrap() <= best, "{best}: {s:?}");
+    }
+}
+
 #[test]
 fn a_case_search_finds_points_and_claims_nothing_more() {
     let mut hits = 0;

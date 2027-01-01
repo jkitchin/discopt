@@ -411,9 +411,9 @@ impl Model {
     /// ([`add_disjunction`](Self::add_disjunction), [`add_either`](Self::add_either)).
     ///
     /// Each node is a global solve with the rows of the cases chosen so far, so the answer
-    /// is a global one. The rows need no bounds, which [`solve`](Self::solve) asks for, and
-    /// are never evaluated outside their case. With many disjunctions, or cases that bind
-    /// little, `solve` is the faster one.
+    /// is a global one. The rows need no bounds and are never evaluated outside their
+    /// case. [`solve`](Self::solve) does this itself for the choices that have no finite
+    /// bounds. With many disjunctions, or cases that bind little, it is the faster one.
     ///
     /// ```
     /// use discopt_solver::{Model, ObjectiveSense, VarType};
