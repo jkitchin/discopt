@@ -1809,6 +1809,7 @@ impl Model {
     /// | `ratios` | 1 | 0 gets no ends of variables from the ratios of neighbours that stand in products with each other, as in the outline of a cam |
     /// | `pairs` | 1 | 0 tries no proof by one local solve on a continuous quadratic model in which no product joins more than two variables, such as an optimal control problem |
     /// | `running_sums` | 1 | 0 makes no table over one number for a model whose cost weighs a running sum by what one row adds up, such as the height of a chain by its length |
+    /// | `second_order` | 1 | 0 tries no proof by one local solve and one matrix on a continuous model of at most 400 variables, such as one that is convex only in the few variables that the others follow from |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

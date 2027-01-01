@@ -549,6 +549,7 @@ const CURVATURE: Extra = Extra {
     ratios: true,
     pairs: true,
     running_sums: true,
+    second_order: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

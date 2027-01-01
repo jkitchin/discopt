@@ -731,6 +731,10 @@ pub struct Extra {
     /// chain by its length, gets its bound from a table over one number
     /// (`docs/dev/performance/3045-running-sums.md`). Read by the solver crate.
     pub running_sums: bool,
+    /// A continuous model of at most 400 variables is tried with one local solve and a matrix that
+    /// shows whether any point of the box can be better
+    /// (`docs/dev/performance/3045-second-order.md`). Read by the solver crate.
+    pub second_order: bool,
 }
 
 impl Default for Extra {
@@ -755,13 +759,14 @@ impl Default for Extra {
             ratios: true,
             pairs: true,
             running_sums: true,
+            second_order: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 19] = [
+    pub const NAMES: [&'static str; 20] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -781,6 +786,7 @@ impl Extra {
         "ratios",
         "pairs",
         "running_sums",
+        "second_order",
     ];
 
     /// The switch of the method called `name`.
@@ -805,6 +811,7 @@ impl Extra {
             "ratios" => Some(&mut self.ratios),
             "pairs" => Some(&mut self.pairs),
             "running_sums" => Some(&mut self.running_sums),
+            "second_order" => Some(&mut self.second_order),
             _ => None,
         }
     }

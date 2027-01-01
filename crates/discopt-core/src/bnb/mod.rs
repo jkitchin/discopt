@@ -44,6 +44,7 @@ pub mod relu_ideal;
 pub mod root_cuts;
 pub mod root_tighten;
 pub mod search_memory;
+pub mod second_order;
 mod sides;
 mod slp;
 pub mod spatial_build;

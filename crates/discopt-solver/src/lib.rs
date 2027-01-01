@@ -85,6 +85,7 @@ mod rewrite;
 mod routes;
 mod running;
 mod scale;
+mod second_order;
 mod separate;
 mod shares;
 mod shrink;
@@ -1316,6 +1317,18 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         return Ok(then_search(first, opts, started, sense, |rest| {
             let mut whole = rest.clone();
             whole.extra.shrink = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
+    // After it, so that it has the fewest variables that there are.
+    if let Some(first) = second_order::solve(model, &remaining(opts, started)) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.second_order = false;
             search_nonlinear(model, &whole)
         }));
     }
