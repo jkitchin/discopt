@@ -183,6 +183,32 @@ fn the_best_few() {
 }
 
 #[test]
+fn the_best_few_without_bounds() {
+    for how in ["big_m", "hull"] {
+        for power in [true, false] {
+            let mut m = Model::new();
+            let n = m.add_var(Integer, -INF, INF).unwrap();
+            let x = m.add_var(Continuous, -10.0, 10.0).unwrap();
+            let y = m.add_var(Continuous, 1.0, 2.0).unwrap();
+            m.set_option("disjunctions", how).unwrap();
+            m.set_option("time_limit", 20.0).unwrap();
+            let cases = [(1.0, 3.0), (4.0, 5.0)].map(|(l, u)| vec![(l, x.into(), u)]);
+            m.add_either(cases.to_vec()).unwrap();
+            let f = if power { x.powf(y) } else { x.log() + 1.0 };
+            m.set_objective(Minimize, f + (n - 1.3).pow(2.0)).unwrap();
+            let found = m.solve_pool(4).unwrap();
+            assert_eq!(found.len(), 4);
+
+            for (s, v) in found.iter().zip([1.0, 2.0, 0.0, 3.0]) {
+                assert_eq!(s.status, SolveStatus::Optimal, "{how} {power}");
+                assert_eq!(s.value(n).unwrap(), v);
+                near(s.objective.unwrap(), 1.0 + (v - 1.3).powi(2), 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_local_solve_claims_nothing() {
     let mut m = Model::new();
     let x = m.add_var(Continuous, -3.0, 3.0).unwrap();
