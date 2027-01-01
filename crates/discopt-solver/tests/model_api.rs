@@ -1904,6 +1904,22 @@ fn a_reciprocal_past_the_lp_infinity_is_no_refusal() {
     }
 }
 
+/// `x >= 3 + 2 exp(x)` for no `x`, and each round of tightening puts `x` further up, in the end
+/// past the LP infinity. That was refused, as a box that is given like that is.
+#[test]
+fn a_variable_past_the_lp_infinity_by_its_rows_is_no_refusal() {
+    let mut m = Model::new();
+    let [x, y] = [(); 2].map(|()| m.add_var(Continuous, -1.0, INF).unwrap());
+    m.add_constraint(3.0, x - 2.0 * x.exp(), INF).unwrap();
+    m.set_objective(Maximize, x - y + 0.5 * (1.0 + x.exp()).log())
+        .unwrap();
+    m.set_option("max_nodes", 100).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.objective.is_none() && s.bound.is_none(), "{s:?}");
+    let undecided = [SolveStatus::Infeasible, SolveStatus::NodeLimit];
+    assert!(undecided.contains(&s.status), "{s:?}");
+}
+
 /// A lifted column past the infinity of the LP is held just short of it, at 9.99e19, and the
 /// envelopes that read it have entries of that size. On a fixed box the bound of the root, and
 /// of a few nodes, stays at or below the value of every feasible point.

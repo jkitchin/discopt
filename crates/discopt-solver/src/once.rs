@@ -7,7 +7,7 @@
 use crate::exact_sums::{exact_sums, with_columns};
 use crate::pounce_local::{Duals, LocalRun, PounceLocal};
 use crate::rewrite::Rewritten;
-use crate::{as_given, falls, linear, point_on_rows, remaining, rewrite, with_numbers};
+use crate::{as_given, curves, falls, linear, point_on_rows, remaining, rewrite, with_numbers};
 use discopt_core::bnb::convex_solve::prove_convex_with;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::PointCheck;
@@ -47,9 +47,10 @@ pub struct OnePoint {
 ///
 /// An answer whose bound does not close the gaps of `opts` is [`SolveStatus::Unresolved`], with
 /// its point: another method can go on from it. A model whose objective has no end along columns
-/// that occur only linearly is answered without a local solve, which would stop wherever its
-/// steps had taken it by then, and without a proof that it is convex. `Ok(None)` for any other
-/// model, a linear one, and a solve without a point.
+/// that occur only linearly, or that is convex and has none along a curve, is answered without a
+/// local solve, which would stop wherever its steps had taken it by then, and the first without a
+/// proof that it is convex. `Ok(None)` for any other model, a linear one, and a solve without a
+/// point.
 pub fn solve_convex_once(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -136,8 +137,7 @@ fn on_rows(
         (a, b) => a.or(b),
     };
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
-    // Convex or not.
-    if let Some(mut solution) = falls::no_end(model, &remaining(&own, started)) {
+    let without_end = |mut solution: Solution| {
         solution.method = SolveMethod::Convex;
         as_given(&mut solution, given, &summed, opts);
         let mut one = OnePoint {
@@ -146,7 +146,11 @@ fn on_rows(
             at_domain_end: None,
         };
         one.narrow(given.n_vars, given.constraints.len());
-        return Ok(Some(one));
+        Ok(Some(one))
+    };
+    // Convex or not.
+    if let Some(answer) = falls::no_end(model, &remaining(&own, started)) {
+        return without_end(answer);
     }
     let prove = |m| match prove_convex_with(m, opts.extra, prove_by) {
         Err(why) if why.kind == RefusalKind::Deadline => Ok(None),
@@ -169,6 +173,9 @@ fn on_rows(
             }
         }
     };
+    if let Some(answer) = curves::no_end(model, &remaining(&own, started)) {
+        return without_end(answer);
+    }
     let mut local = PounceLocal::new(model)
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)

@@ -17,3 +17,11 @@
   to the time limit with `solver="rust"`. The singular matrix is now decided in exact arithmetic where rounding is too much.
 - **The square of a fixed variable does not keep a convex integer model from its solver.** Each node of `max x^2 + y` with a fixed
   `x` was solved a second time, after a warning about a matrix that is not semidefinite.
+- **Models without an end along a curve are `unbounded` too.** `min x^3`, `min -log(x + 1)`, `min x y` with `-1 <= y <= 1` and
+  `min 5 x - y` under `y <= x^2` ended as `feasible` at a point far out, or at the time limit. The Rust solver follows such a curve
+  for ever by the exact order of its terms, so that no large number has to be evaluated.
+- **Directions along which a model does not change no longer leave it without a bound.** `min (x - y)^2 + x - y` with free variables
+  was searched to the time limit with `solver="rust"`. Integer models without bounds, such as `min 18 y - 27 x` over
+  `6 y - 9 x >= 1`, had the same bound after 86,943 nodes. Both close at the root.
+- **Bounds past the largest number are no error.** Tightening could leave a variable with an upper bound of `-inf`, as in
+  `2 log(1 + exp(x)) + 2 y^2 <= 0`, or with a lower bound above 1e20, as in `x >= 3 + 2 exp(x)`. The solve then raised `ValueError`.

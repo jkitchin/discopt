@@ -40740,8 +40740,8 @@ _CRATE_CLASSES = {
     ),
 }
 
-#: The route of a model with a direction of its linear columns along which the objective has no
-#: end, when an entry for convex models found it.
+#: The route of a model whose objective has no end, along a line or a curve such as ``y = x**3``,
+#: when an entry for convex models found it.
 _CRATE_NO_END_ROUTE = "rust-unbounded: discopt-solver, a direction along which there is no end"
 
 #: The model whose ``Model.solve`` has asked the crate already, so that ``solve_model``,
