@@ -313,6 +313,42 @@ gave the answer:
 A note in brackets can stand before it: `[presolve-apply 12->7 cols]` says that presolve
 took columns out first.
 
+**0/1 polynomials without constraints** (QUBO, max-cut, spin glasses, and higher degrees) have
+two exact methods inside that last row, and need no option. Both compute in whole numbers, so
+the optimum has no tolerance:
+
+- *Elimination* {cite:p}`Dechter1999,CramaHansenJaumard1990` removes one variable after the
+  other. It takes 2 to the power of the variables that one meets when it goes, so it suits
+  sparse and long graphs of any size.
+- *Fixing signs* is for the opposite case: at most 64 variables, nearly all of which meet. With
+  -1 and 1 in place of 0 and 1, each variable that is fixed makes coefficients cancel, and the
+  constant less the sum of the absolute values of the others is a bound.
+
+What each one takes is known or estimated {cite:p}`Knuth1975` before it starts, against half of
+the time that is left. The cheaper one runs, and if neither fits, the model goes to spatial
+branch and bound. More time or `threads` can therefore change which method you get. The log says
+`solved by elimination` or `solved by fixing signs`; `algorithm_route` begins with
+`rust-spatial` for both. A single constraint is enough to rule both out.
+
+Where neither fits, a search for a good point comes first, for a twentieth of the time and at
+most 5 s, and the log gives its value as `a point to start from`. On dense polynomials it flips
+one variable at a time {cite:p}`LuGloverHao2010`; on sparse ones it fixes a few variables and
+finds the best values of all others together, again and again
+{cite:p}`HamzeDeFreitas2004,Selby2014`. The point proves nothing by itself: the gap that is
+reported is still that of the search after it.
+
+Models that have no scale of their own get a method as well. A phase of a mixture is one: twice
+the amounts have twice the Gibbs energy. Such a function takes its least value over a box at 0 or
+on the far ends of the variables, so only those faces are searched; a search of the whole box
+stalls on the rays along which the value is the same. It applies to up to 8 continuous variables,
+and the log says `bound by 3 faces of the box`. Where linear rows hold several such functions
+together, as the balances of the components do with the phases, the multipliers of the best
+point take the rows into the objective, and each phase is solved by itself
+(`3 blocks at the multipliers of the best point`). If the gap closes, that point is proved to be
+the equilibrium; this is the tangent plane criterion {cite:p}`Michelsen1982`, which others have
+used for global optimization of the same models {cite:p}`McDonaldFloudas1997`. If not, the search
+goes on from that bound and point. The option `faces` of the Rust solver switches both off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

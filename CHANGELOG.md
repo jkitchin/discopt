@@ -20,6 +20,31 @@ The release procedure that produces these entries is documented in
   optimal for every cost, bound and side. `Model::solve_objectives` takes several objectives by priority and weight. The page
   of `discopt-solver` lists the HiGHS call that each one stands for.
 
+### Changed
+
+- **Polynomials over 0/1 variables are solved exactly at larger sizes.** Where no constraint holds the variables, the Rust solver
+  eliminates one variable after the other. Its tables now hold the smallest integers that fit, several threads fill one, and the
+  choices are kept for a part of the order at a time, so it takes models with up to 30 times the work it refused before. MINLPLib's
+  `sporttournament40` to `50`, which no solver listed there has closed, are proved in 2 s to 2 minutes. Of the 112 MINLPLib
+  models of this kind 71 are proved in 10 s on one thread, 65 before, and none is lost.
+
+- **Dense polynomials over 0/1 variables are solved exactly too.** Where nearly all of up to 64 variables meet in products and none
+  is held by a constraint, elimination is hopeless and the general search has weak bounds. The Rust solver now writes such a model
+  in variables of -1 and 1 and fixes them one by one, with the sum of the remaining coefficients as the bound. It estimates the
+  work first and takes the cheaper of the two methods, or neither. Of 24 random dense models of degree 2 to 4 with 25 to 60
+  variables, 17 are proved in 10 s on one thread, 6 before. Of MINLPLib's `autocorr_bern*`, `35-35fix` and `40-40`, which no solver
+  listed there has closed, take 1.4 s on one thread and 4 s on four.
+- **Much better points for 0/1 polynomials without constraints that stay open** (QUBO, max-cut, spin glasses). The Rust solver
+  first searches for a point for a twentieth of the time, at most 5 s: by flips on dense ones, and on sparse ones by optimizing most
+  variables at once by elimination while a few are fixed. On the 40 such models of MINLPLib that are open after 10 s, the median
+  distance to the best known value goes from 20.9 % to 0.21 %, 11 reach it and 0 did, and no proof is lost.
+- **Phase equilibrium by the tangent plane criterion.** The Rust solver recognizes functions that grow with a power of a factor on
+  all their variables, as the Gibbs energy of a phase does. It searches only the far faces of their box, and where linear balances
+  hold several of them together it takes these into the objective at the multipliers of the best point. Of 150
+  random mixtures 135 are proved in 10 s on one thread, 101 before, and none is lost.
+  MINLPLib's `ex6_2_5`, `ex6_2_7` and `ex6_2_13`, which no solver listed there has closed, are proved in under 1 s each. The option
+  `faces = 0` of the Rust solver switches it off.
+
 ### Fixed
 
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
@@ -51,6 +76,8 @@ The release procedure that produces these entries is documented in
 - **A free variable of an LP is not put at 1e20.** Presolve can take a free column without a cost for the slack of its equation,
   and gave it the upper bound that it does not have when the solution was mapped back.
 - **A start basis for an LP without rows no longer panics.**
+- **The MILP engine's path and tableau cuts keep the time limit.** They did not look at the clock, and a single node
+  of MINLPLib's `hadamard_7` ran 15 s past a limit of 10 s.
 - **A stop request is obeyed inside a local NLP solve.** The Rust solver asked its interrupt flag only between NLP solves, so a
   flag raised during a long one waited for its end; on a convex model of 4000 variables that one solve is most of the run, and
   the answer was `optimal` up to 1.8 s later. POUNCE now asks the flag at every iteration. Solves that are not stopped are the same.

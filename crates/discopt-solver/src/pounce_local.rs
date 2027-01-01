@@ -849,6 +849,59 @@ impl PounceLocal {
         Some(self.of_the_model(&last, model))
     }
 
+    /// The multipliers of the rows at `x`, by the least squares of what the forces miss by, each
+    /// variable and inequality weighed by its distance from its nearest end, as in affine
+    /// scaling (Dikin 1967). What holds with equality so has any force, and what does not has
+    /// none, where an interior point leaves it the barrier parameter over that distance. No
+    /// solve. `None` where the rows depend on each other there, or the function was given added
+    /// columns.
+    pub(crate) fn multipliers_by_distance(
+        &mut self,
+        x: &[f64],
+        model: &ModelRepr,
+    ) -> Option<Vec<f64>> {
+        let mut nlp = Lifted {
+            inner: self.nlp.clone(),
+            uses: self.uses.clone(),
+        };
+        let info = nlp.get_nlp_info()?;
+        let (n, m) = (self.n_vars, model.constraints.len());
+        if info.n as usize != n || info.m as usize != m || x.len() != n {
+            return None;
+        }
+        let mut gradient = vec![0.0; n];
+        nlp.eval_grad_f(x, true, &mut gradient).then_some(())?;
+        let slopes = entries(info.nnz_jac_g, info.index_style, &mut |mode| {
+            nlp.eval_jac_g(Some(x), true, mode)
+        })?;
+        let mut g = vec![0.0; m];
+        nlp.eval_g(x, true, &mut g).then_some(())?;
+        let distance = |v: f64, lo: f64, hi: f64| (v - lo).min(hi - v).clamp(0.0, 1.0);
+        let weights: Vec<f64> = (x.iter().zip(&model.variables))
+            .map(|(&v, d)| match d.var_type {
+                VarType::Continuous => distance(v, d.lb[0], d.ub[0]),
+                VarType::Binary | VarType::Integer => 0.0,
+            })
+            .collect();
+        let mut columns = vec![vec![0.0; n + m]; m];
+        for &(r, c, v) in &slopes {
+            columns[r][c] += weights[c] * v;
+        }
+        for (r, c) in model.constraints.iter().enumerate() {
+            columns[r][n + r] = match c.sense {
+                ConstraintSense::Eq => 0.0,
+                ConstraintSense::Le => distance(g[r], f64::NEG_INFINITY, c.rhs),
+                ConstraintSense::Ge => distance(g[r], c.rhs, f64::INFINITY),
+            };
+        }
+        let mut goal: Vec<f64> = gradient.iter().zip(&weights).map(|(g, w)| -g * w).collect();
+        goal.resize(n + m, 0.0);
+        let every: Vec<usize> = (0..m).collect();
+        let rows = crate::cones::least_squares(&columns, &every, &goal)?;
+        let sound = rows.iter().all(|v| v.is_finite());
+        sound.then_some(rows)
+    }
+
     /// [`multipliers`](Self::multipliers) at `x`, a solution, and not at another one. `-x y`
     /// over `[-1, 0] x [0, 1]` is best wherever one of the two is 0, and from `(-1, 0)` the
     /// solver goes on to the middle of that edge, where the reduced cost of `y` is 0.49 for 1.
