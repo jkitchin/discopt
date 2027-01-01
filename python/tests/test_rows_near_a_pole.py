@@ -270,6 +270,72 @@ def test_a_function_that_the_crate_does_not_know_stands_at_its_value(declare):
     assert r.status not in ("optimal", "feasible", "error")
 
 
+def _itself_in_the_row(m, z, t):
+    w = m.continuous("w", lb=0, ub=1)
+    m.subject_to(z + w <= t)
+
+
+#: Points that local solves returned, in CI and here. ``w`` is below its bound of 0 by a rounding.
+OFF_THE_BOUND = [
+    (7.59538022e-17, 5.39850853e-18, -1.05730112e-16),
+    (2.7962713667752632e-18, 1.1052719545620442e-18, -1.7545376887495686e-18),
+    (8.282815671000893e-14, 4.1414054263395556e-14, -6.214379109545615e-14),
+    (2e-12, 1e-12, -1e-12),
+    (2e-9, 1e-9, -1e-9),
+]
+
+
+@pytest.mark.parametrize("declare", [_itself_in_the_row, _identity_in_the_row])
+def test_a_bound_missed_by_a_rounding_is_no_room_near_a_pole(declare):
+    """``z + w <= t`` held by ``w`` below 0 alone, and with it ``z / t >= 2``."""
+    m = dm.Model("bound")
+    z, t = _unit(m, "zt")
+    declare(m, z, t)
+    m.subject_to(z / t >= 2)
+    m.minimize(z + t)
+    for point in OFF_THE_BOUND:
+        verdict = verify_point(m, np.array(point))
+        assert not verdict.ok and "near a pole" in verdict.reason, point
+
+
+@pytest.mark.parametrize("declare", [_itself_in_the_row, _identity_in_the_row])
+def test_a_bound_missed_by_a_rounding_is_no_fault_away_from_a_pole(declare):
+    m = dm.Model("bound")
+    z, t = _unit(m, "zt")
+    declare(m, z, t)
+    m.subject_to(z / t >= 0.5)
+    m.minimize(z + t)
+    assert verify_point(m, np.array([0.5, 0.5, -1e-12])).ok
+
+
+@pytest.mark.parametrize("point", OFF_THE_BOUND[:3])
+def test_a_solve_does_not_return_a_point_off_its_bounds_near_a_pole(monkeypatch, point):
+    """The local solve returned such a point where its clock had cut off the one before it, in a
+    few solves of a thousand. Here it always does."""
+    import dataclasses
+
+    from discopt.solvers import nlp_pounce
+
+    solve_nlp, returned = nlp_pounce.solve_nlp, []
+
+    def to_the_point(evaluator, x0, *args, **kwargs):
+        res = solve_nlp(evaluator, x0, *args, **kwargs)
+        if res.x is None or np.size(res.x) != len(point):
+            return res
+        returned.append(res)
+        return dataclasses.replace(res, x=np.array(point), objective=point[0] + point[1])
+
+    monkeypatch.setattr(nlp_pounce, "solve_nlp", to_the_point)
+    m = dm.Model("function")
+    z, t = _unit(m, "zt")
+    _identity_in_the_row(m, z, t)
+    m.subject_to(z / t >= 2)
+    m.minimize(z + t)
+    r = m.solve(time_limit=1)
+    assert returned, "no local solve: nothing was tested"
+    assert r.x is None and r.objective is None
+
+
 @pytest.mark.requires_jax
 def test_a_traced_function_gives_no_certificate_at_a_pole():
     """``a - 2 b >= 0`` in a ``dm.custom``, with ``z <= t``: this was ``optimal``."""
