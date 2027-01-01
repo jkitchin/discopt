@@ -116,6 +116,19 @@ def test_a_given_point_is_checked_before_it_is_believed():
         report_on(_plan(), time_limit=5, point={"x": 1})
 
 
+def test_a_feasible_point_and_a_proof_that_there_is_none_do_not_both_stand(monkeypatch):
+    solve = dm.Model.solve
+
+    def wrong(self, *args, **kwargs):
+        r = solve(self, *args, **kwargs)
+        r.status, r.x, r.objective, r.bound, r.gap = "infeasible", None, None, None, None
+        return r
+
+    monkeypatch.setattr(dm.Model, "solve", wrong)
+    with pytest.raises(RuntimeError, match="the model has no solution"):
+        report_on(_plan(), time_limit=10, point={"x": 1.0, "y": 1.0})
+
+
 def test_a_good_point_is_where_the_next_solve_starts():
     first = report_on(_cube(True), time_limit=20)
     again = report_on(_cube(True), time_limit=20, point=first.point)

@@ -212,9 +212,8 @@ def _components(n: int, cliques: list[np.ndarray], pairs: np.ndarray) -> np.ndar
     if not a:
         return np.arange(n)
     i, j = np.concatenate(a), np.concatenate(b)
-    return connected_components(
-        coo_matrix((np.ones(i.size, dtype=np.int8), (i, j)), shape=(n, n)), directed=False
-    )[1]
+    joined = coo_matrix((np.ones(i.size, dtype=np.int8), (i, j)), shape=(n, n))
+    return np.asarray(connected_components(joined, directed=False)[1])
 
 
 def _curvature(model: Model, v: _View, time_limit: float):

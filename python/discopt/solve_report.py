@@ -494,7 +494,7 @@ def _conflict(model: Model, time_limit: float) -> dict[str, Any]:
     members = [{"kind": "constraint", "says": _said_by(c), "name": c.name} for c in iis.constraints]
 
     def element(v: Any, index: tuple) -> str:
-        return v.name + (f"[{', '.join(map(str, index))}]" if index else "")
+        return f"{v.name}[{', '.join(map(str, index))}]" if index else str(v.name)
 
     for v, side, index in iis.bound_elements:
         bound = np.broadcast_to(np.asarray(v.lb if side == "lower" else v.ub), v.shape)[index]
@@ -748,6 +748,13 @@ def _take(
     solve["said"].append(
         f"The given point is feasible, with the value {_number(value)}. The solve started there."
     )
+    if solve["status"] == "infeasible":
+        raise RuntimeError(
+            f"the given point is feasible, with the value {value!r}, and the solver says that the "
+            "model has no solution: one of the two is wrong, or the constraints contradict each "
+            "other by less than a point may miss them by. Check the point by hand, and report it "
+            "as a bug if it holds."
+        )
     sign = -1.0 if solve["sense"] == "maximize" else 1.0
     bound = solve["bound"]
     if bound is not None and sign * (value - bound) < -1e-6 * max(1.0, abs(bound)):
