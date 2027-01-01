@@ -2,7 +2,7 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2026-12-31. **29 models, 26 of them by discopt itself.**
+2027-01-01. **34 models, 31 of them by discopt itself.**
 
 | models | value | best listed bound | method (`performance-plan.md`) | time |
 |---|---|---|---|---|
@@ -16,6 +16,10 @@ it is proved to that gap here. In every case the value is the one already listed
 | `transswitch0014r`, `0014p` | 8082.58 | 0, 7622.89 | tree over switches, 312 | 2.7, 4.4 s with four threads |
 | `transswitch0030r`, `0030p` | 573.918 | 0, 0 | tree over switches, 312 | 22, 43 s with four threads |
 | `transswitch0039r`, `0039p` | 41866.12 | 27081.57, 19029.24 | tree over switches, 312 | 6.5, 6.0 s with four threads |
+| `etamac` | -15.294676 | -15.405671 | convex sides at their multipliers, 314 | 0.02 s |
+| `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 314 | 4, 13 s with four threads |
+| `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 314 | 17 to 20 s with four threads |
+| `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 315 | 0.3 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
@@ -26,12 +30,21 @@ How each was checked, besides the solver's own proof:
 - `powerflow`: a second program bounds the Lagrange function by the smallest eigenvalue of its matrix, from the `.gms` text.
 - `transswitch`: a second program with its own tree and another conic solver, from the `.gms` text; for `0030p` through `0030r`,
   whose rows are all rows of the other in rectangular coordinates.
+- `etamac`, `arki`: a linear program from the `.gms` text (HiGHS). Every production function is replaced by what its unit
+  cost function at the prices of the best point says about it (Shephard's duality), logarithms, roots and squares by tangents.
+  Bounds -15.2946758, -187908.6905 and -207096.6232.
+- `dtoc5`: the Lagrange function from the `.gms` text is a sum of quadratics of one variable each, minimised in exact
+  rationals: 5.38967211918.
+- `pricing050`: a second program from the `.gms` text, with multipliers by least squares and each variable over 400,000 cells,
+  on which the second derivative bounds how far a function can go below its ends: at most -1813.82907843.
 - `hadamard`: one program; the values agree with the maximal determinants in OEIS A003432.
 
-Not new to mathematics: the maximal determinants are known. The `ex6_2` models come from a handbook of test problems and were
-probably solved by special methods there. Shor's relaxation is known to be exact for IEEE networks (Lavaei and Low 2012), and
-Kocuk, Dey and Sun (2017) report gaps of 0.01 to 0.03 % for switching on similar data. For the others no earlier proof is known
-to us, which is not a claim that there is none.
+Not new to mathematics: the maximal determinants are known. That a planner's problem with concave production is convex,
+and that prices prove its solution, is what such models are built on; the solvers on the list treat them as nonconvex.
+The `ex6_2` models come from a handbook of test problems and were probably solved by special methods there. Shor's
+relaxation is known to be exact for IEEE networks (Lavaei and Low 2012), and Kocuk, Dey and Sun (2017) report gaps of
+0.01 to 0.03 % for switching on similar data. For the others no earlier proof is known to us, which is not a claim that
+there is none.
 
 `ex6_2_13` is a close call: the best listed bound is off by 1.01e-4.
 
