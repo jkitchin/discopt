@@ -1,6 +1,6 @@
 # The height of a chain times its length: one sum by the steps of the other (2027-01-01)
 
-*Question*: `chain50`, `100`, `200` and `400` (the hanging chain of the COPS collection) have the best listed bounds -37.1, -77.5, -145.9 and -286.8 for values near 5.07. The tree here had 0.79, 0.63, 0.40 and -1324 after 10 s, and the bounds get worse as the grid gets finer.
+*Question*: `chain50`, `100`, `200` and `400` (the hanging chain of the COPS collection) have the best listed bounds 0.17, 0.09, 0.08 and 0.10 (ANTIGONE, on their pages at minlplib.org; those of the other solvers are between -33 and -862) for values near 5.07. The tree here had 0.79, 0.63, 0.40 and -1324 after 10 s, and the bounds get worse as the grid gets finer.
 
 *Structure*: the cost is `sum_k w_k sqrt(1 + u_k^2) x_k`, with heights `x_k` that the slopes `u` add up, and a row says `sum_k w_k sqrt(1 + u_k^2) = 4`. The cost weighs one running sum by the steps of another one whose end is known. Summed by the steps of the height instead, the cost is `4 x_0` plus each step of the height times the length still to come. The heights are gone. The only number that goes from one slope to the next is the length so far, and where the height ends gets a price.
 

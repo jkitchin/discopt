@@ -26,7 +26,7 @@ it is proved to that gap here. In every case the value is the one already listed
 | `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 2.7 s |
 | `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3045-two-term-rows.md) | 0.8 s |
 | `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3045-pairs.md) | 15.5 s |
-| `chain50`, `chain100`, `chain200`, `chain400` | 5.0722615, 5.0697846, 5.0689173, 5.0686217 | -37.10, -77.46, -145.89, -286.81 | table over the length so far, [running sums](performance/3045-running-sums.md) | 0.4, 0.9, 2.0, 4.3 s |
+| `chain50`, `chain100`, `chain200`, `chain400` | 5.0722615, 5.0697846, 5.0689173, 5.0686217 | 0.1745, 0.0937, 0.0826, 0.0956 | table over the length so far, [running sums](performance/3045-running-sums.md) | 0.4, 0.9, 2.0, 4.3 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
