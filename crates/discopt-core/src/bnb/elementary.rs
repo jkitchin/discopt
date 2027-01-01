@@ -8,6 +8,7 @@
 
 use crate::bnb::mccormick_patch::Curv;
 use crate::expr::MathFunc;
+use crate::normal;
 use crate::presolve::directed::{lib_down, lib_up};
 use std::f64::consts::{FRAC_PI_2, PI};
 
@@ -38,6 +39,10 @@ pub enum Elementary {
     Sigmoid,
     /// `ln(1 + e^t)`
     Softplus,
+    /// the share of the standard normal distribution below `t`
+    NormCdf,
+    /// its logarithm
+    LogNormCdf,
     /// -1, 0 or 1
     Sign,
 }
@@ -48,10 +53,14 @@ use Elementary::*;
 /// the branch of an argument is not trusted: `k pi` is rounded.
 const TAN_MARGIN: f64 = 1e-12;
 
+/// Room for the rounding in a number below [`f64::MIN_POSITIVE`].
+const SUBNORMAL: f64 = 1e-322;
+
 impl Elementary {
     /// All of them.
-    pub const ALL: [Elementary; 13] = [
-        Tan, Atan, Sinh, Cosh, Asin, Acos, Asinh, Acosh, Atanh, Log1p, Sigmoid, Softplus, Sign,
+    pub const ALL: [Elementary; 15] = [
+        Tan, Atan, Sinh, Cosh, Asin, Acos, Asinh, Acosh, Atanh, Log1p, Sigmoid, Softplus, NormCdf,
+        LogNormCdf, Sign,
     ];
 
     /// The function `f` is, if it is one of these.
@@ -74,6 +83,8 @@ impl Elementary {
             Log1p => MathFunc::Log1p,
             Sigmoid => MathFunc::Sigmoid,
             Softplus => MathFunc::Softplus,
+            NormCdf => MathFunc::NormCdf,
+            LogNormCdf => MathFunc::LogNormCdf,
             Sign => MathFunc::Sign,
         }
     }
@@ -93,6 +104,8 @@ impl Elementary {
             Log1p => "log1p",
             Sigmoid => "sigmoid",
             Softplus => "softplus",
+            NormCdf => "norm_cdf",
+            LogNormCdf => "log_norm_cdf",
             Sign => "sign",
         }
     }
@@ -112,6 +125,8 @@ impl Elementary {
             Log1p => t.ln_1p(),
             Sigmoid => crate::expr::sigmoid(t),
             Softplus => t.max(0.0) + (-t.abs()).exp().ln_1p(),
+            NormCdf => normal::norm_cdf(t),
+            LogNormCdf => normal::log_norm_cdf(t),
             Sign if t > 0.0 => 1.0,
             Sign if t < 0.0 => -1.0,
             Sign => 0.0 * t,
@@ -136,6 +151,8 @@ impl Elementary {
             Log1p => 1.0 / (1.0 + t),
             Sigmoid => crate::expr::sigmoid(t) * crate::expr::sigmoid(-t),
             Softplus => crate::expr::sigmoid(t),
+            NormCdf => normal::norm_density(t),
+            LogNormCdf => normal::log_norm_cdf_slope(t),
             Sign => 0.0,
         }
     }
@@ -166,9 +183,9 @@ impl Elementary {
                 }
             }
             Sinh | Asin | Atanh => split(Curv::Convex, Curv::Concave),
-            Atan | Asinh | Acos | Sigmoid => split(Curv::Concave, Curv::Convex),
+            Atan | Asinh | Acos | Sigmoid | NormCdf => split(Curv::Concave, Curv::Convex),
             Cosh | Softplus => Some(Curv::Convex),
-            Acosh | Log1p => Some(Curv::Concave),
+            Acosh | Log1p | LogNormCdf => Some(Curv::Concave),
             Sign => (lo > 0.0 || hi < 0.0).then_some(Curv::Convex),
         }
     }
@@ -214,7 +231,8 @@ impl Elementary {
             Acos => (0.0, next(PI)),
             Acosh | Softplus => (0.0, f64::INFINITY),
             Cosh => (1.0, f64::INFINITY),
-            Sigmoid => (0.0, 1.0),
+            Sigmoid | NormCdf => (0.0, 1.0),
+            LogNormCdf => (f64::NEG_INFINITY, 0.0),
             Sign => return (self.f(lo), self.f(hi)),
             Sinh | Asinh | Atanh | Log1p => every,
         };
@@ -247,6 +265,12 @@ impl Elementary {
             Sigmoid | Softplus if high == 0.0 && hi != f64::NEG_INFINITY => next(0.0),
             _ => high,
         };
+        // The values of these go below the normal numbers, where a relative margin is nothing.
+        // To any other number this adds nothing.
+        let (low, high) = match self {
+            NormCdf | LogNormCdf => (low - SUBNORMAL, high + SUBNORMAL),
+            _ => (low, high),
+        };
         (out(low, lib_down).max(least), out(high, lib_up).min(most))
     }
 
@@ -267,7 +291,12 @@ impl Elementary {
         }
         let low = ends.iter().copied().fold(f64::INFINITY, f64::min);
         let high = ends.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        Some((lib_down(low), lib_up(high)))
+        let (low, high) = (lib_down(low), lib_up(high));
+        // A quotient of two functions has the error of both.
+        Some(match self {
+            LogNormCdf => (lib_down(low), lib_up(high)),
+            _ => (low, high),
+        })
     }
 
     /// A floating-point `t` with `f(t) = y`, to be verified by the caller; NaN where none
@@ -284,6 +313,8 @@ impl Elementary {
             Log1p => y.exp_m1(),
             Sigmoid => (y / (1.0 - y)).ln(),
             Softplus => y + (-(-y).exp()).ln_1p(),
+            NormCdf => normal::norm_cdf_inverse(y),
+            LogNormCdf => normal::log_norm_cdf_inverse(y),
             _ => f64::NAN,
         }
     }

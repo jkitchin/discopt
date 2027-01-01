@@ -40,6 +40,7 @@ mod extra_tests;
 mod files;
 mod first_order;
 mod flips;
+mod forms;
 mod formula;
 mod geometric;
 mod interchange;
@@ -209,6 +210,8 @@ pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = expanded.as_ref().unwrap_or(whole);
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
+    let fitted = forms::by_range(model);
+    let model = fitted.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {
@@ -291,6 +294,8 @@ fn convex_only(
     if linear::is_linear(model) {
         return Ok(None);
     }
+    let fitted = forms::by_range(model);
+    let model = fitted.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
     if let Some((own, numbers)) = summed.inexact.then(|| with_columns(model)).flatten() {

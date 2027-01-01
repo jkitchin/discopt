@@ -1,6 +1,6 @@
 //! An oximo model as plain numbers, and the solver's model made from and kept equal to them.
 
-use crate::expression::{Body, Functions, Reader, Step, INFINITE};
+use crate::expression::{expression, Body, Reader, Step, INFINITE};
 use crate::{backend, rejection};
 use discopt_solver::{Constr, Expr, Model as Native, ModelError, Var, VarType};
 use oximo_core::{AlgebraicConstraint, Domain, ModelCore, ObjectiveSense, SocHead, SosType};
@@ -289,7 +289,6 @@ pub(crate) struct Resident {
     pub(crate) cones: Vec<Option<Constr>>,
     pub(crate) sets: Vec<Option<Constr>>,
     pub(crate) indicators: Vec<Option<Constr>>,
-    functions: Functions,
     /// Constraints deleted so far; each leaves a place in the solver's model.
     deleted: usize,
 }
@@ -307,7 +306,6 @@ impl Resident {
             cones: Vec::new(),
             sets: Vec::new(),
             indicators: Vec::new(),
-            functions: Functions::default(),
             deleted: 0,
         };
         out.update(None, problem).map_err(backend)?;
@@ -454,8 +452,8 @@ impl Resident {
         Ok(())
     }
 
-    fn expression(&mut self, body: &Body) -> Expr {
-        self.functions.expression(body, &self.vars)
+    fn expression(&self, body: &Body) -> Expr {
+        expression(body, &self.vars)
     }
 
     /// A constraint that no point satisfies.

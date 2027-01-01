@@ -676,6 +676,9 @@ pub(crate) fn has_values(arena: &ExprArena, id: ExprId, ranges: &[Interval]) -> 
                     | MathFunc::Cos
                     | MathFunc::Tanh
                     | MathFunc::Erf
+                    | MathFunc::NormCdf
+                    | MathFunc::LogNormCdf
+                    | MathFunc::SignedPower(_)
                     | MathFunc::Abs
                     | MathFunc::Min
                     | MathFunc::Max => true,

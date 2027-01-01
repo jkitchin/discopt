@@ -820,7 +820,7 @@ fn expand_rows(
                 }
             }
             c if c >= OP_FUNC_BASE => {
-                let func = func_from_code(c - OP_FUNC_BASE)
+                let func = func_from_code(c - OP_FUNC_BASE, prog.k[i])
                     .ok_or_else(|| format!("instruction {i} has unknown function code {c}"))?;
                 let args = match of_several(i) {
                     [] => vec![operand(&ids, i, prog.a[i])?],
@@ -2114,6 +2114,7 @@ mod tests {
     // ── #1568: per-row expansion, the view cache, ported #1579 cases ─────
 
     use crate::expr::{IndexElem, MathFunc};
+    use crate::signed_power::SignedPower;
 
     fn opts_rows(expand: bool) -> InTreePresolveOptions {
         InTreePresolveOptions {
@@ -2825,8 +2826,9 @@ mod tests {
         assert_eq!(cache.builds(), 2);
     }
 
-    /// The five pointwise functions added to the FBBT expansion set (`asinh`,
-    /// `acosh`, `atanh`, `erf`, `entropy` = x ln x) expand ELEMENTWISE: for
+    /// The eight pointwise functions added to the FBBT expansion set (`asinh`,
+    /// `acosh`, `atanh`, `erf`, `entropy` = x ln x, the normal distribution function,
+    /// its logarithm and the signed powers) expand ELEMENTWISE: for
     /// `y - f(x) == 0` over vectors, ON equals the same rows written per
     /// element exactly, OFF derives nothing, and no feasible point is cut.
     #[test]
@@ -2837,12 +2839,19 @@ mod tests {
         fn xlogx(t: f64) -> f64 {
             crate::expr::xlogx(t)
         }
-        let cases: [(MathFunc, f64, f64, fn(f64) -> f64); 5] = [
+        fn signed_square(t: f64) -> f64 {
+            t * t.abs()
+        }
+        let signed = MathFunc::SignedPower(SignedPower::new(2.0).unwrap());
+        let cases: [(MathFunc, f64, f64, fn(f64) -> f64); 8] = [
             (MathFunc::Asinh, -3.0, 3.0, f64::asinh),
             (MathFunc::Acosh, 1.0, 4.0, f64::acosh),
             (MathFunc::Atanh, -0.9, 0.9, libm::atanh),
             (MathFunc::Erf, -2.0, 2.0, erf),
             (MathFunc::Entropy, 0.05, 3.0, xlogx),
+            (MathFunc::NormCdf, -2.0, 2.0, crate::normal::norm_cdf),
+            (MathFunc::LogNormCdf, -3.0, 2.0, crate::normal::log_norm_cdf),
+            (signed, -2.0, 2.0, signed_square),
         ];
         let (mut assertions, mut tightened) = (0usize, 0usize);
         for (func, xlo, xhi, f) in cases {
@@ -2945,11 +2954,11 @@ mod tests {
                 tightened += (on.bounds_tightened > 0) as usize;
             }
         }
-        assert_eq!(assertions, 5 * 100 * 6 * 2);
+        assert_eq!(assertions, 8 * 100 * 6 * 2);
         assert!(tightened > 250, "only {tightened} boxes tightened");
     }
 
-    /// The strict export expansion (tape, `.nl` writer) still refuses the five
+    /// The strict export expansion (tape, `.nl` writer) still refuses the eight
     /// FBBT-only functions: widening the FBBT set must not change what is
     /// exported.
     #[test]
@@ -2960,6 +2969,9 @@ mod tests {
             MathFunc::Atanh,
             MathFunc::Erf,
             MathFunc::Entropy,
+            MathFunc::NormCdf,
+            MathFunc::LogNormCdf,
+            MathFunc::SignedPower(SignedPower::new(2.0).unwrap()),
         ] {
             let mut a = ExprArena::new();
             let x = arr_var(&mut a, "x", 0, vec![2]);

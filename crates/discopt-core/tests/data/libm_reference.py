@@ -93,3 +93,27 @@ for _ in range(2 * N):
         [0.5, -0.5, 1 / 3, 1.5, 2.5, 0.6, rng.uniform(-8, 8), largest * rng.uniform(-1, 1)]
     )
     write("powf", [x, p], mp.power(mp.mpf(x), mp.mpf(p)))
+
+# The functions of `discopt_core::normal`. The second sampler is where a number is too small.
+normal = mixed(signed(1e-3, 37), uniform(-8, 8))
+logarithm = mixed(normal, lambda: -log_uniform(25, 1e5))
+
+
+def density(t):
+    return mp.exp(-t * t / 2) / mp.sqrt(2 * mp.pi)
+
+
+def share(t):
+    return mp.erfc(-t / mp.sqrt(2)) / 2
+
+
+# So far down the share is smaller than any double, so the precision is that of its digits.
+for name, exact, sample in [
+    ("norm_cdf", share, normal),
+    ("norm_density", density, normal),
+    ("log_norm_cdf", lambda t: mp.log(share(t)), logarithm),
+    ("log_norm_cdf_slope", lambda t: density(t) / share(t), logarithm),
+]:
+    for _ in range(N):
+        x = sample()
+        write(name, [x], exact(mp.mpf(x)))

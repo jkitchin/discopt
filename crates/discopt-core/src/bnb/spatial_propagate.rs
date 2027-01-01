@@ -435,7 +435,8 @@ fn uni_direction(atom: Univariate, t_lo: f64, t_hi: f64) -> Option<bool> {
         | Univariate::Tanh
         | Univariate::Log
         | Univariate::Log10
-        | Univariate::Log2 => Some(true),
+        | Univariate::Log2
+        | Univariate::SignedPower(_) => Some(true),
         Univariate::ScaledExp(c) if c != 0.0 => Some(c > 0.0),
         Univariate::Elementary(e) => e.rises(),
         Univariate::Pow(p) if p.is_finite() && p != 0.0 => {
@@ -465,6 +466,7 @@ fn uni_inverse_estimate(atom: Univariate, y: f64, t_hi: f64) -> f64 {
         Univariate::ScaledExp(c) => (y / c).ln(),
         Univariate::Expm1 => y.ln_1p(),
         Univariate::Elementary(e) => e.inverse(y),
+        Univariate::SignedPower(f) => f.inverse(y),
         Univariate::Tanh => y.atanh(),
         Univariate::Log => y.exp(),
         Univariate::Log10 => 10f64.powf(y),
@@ -1029,7 +1031,9 @@ pub fn order_crossed_box(lo: &mut [f64], hi: &mut [f64]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bnb::elementary::Elementary;
     use crate::bnb::spatial_kernel::FixedRow;
+    use crate::signed_power::SignedPower;
 
     /// #1917: a crossing within round-off is widened outward to contain both edges
     /// (never collapsed onto one), a real crossing is emptiness, and an ordered box
@@ -1807,6 +1811,7 @@ mod tests {
 
     /// Every atom [`uni_preimage`] inverts, with an argument range it is monotone on.
     fn monotone_atoms() -> Vec<(Univariate, f64, f64)> {
+        let signed = |p| Univariate::SignedPower(SignedPower::new(p).unwrap());
         vec![
             (Univariate::Sqrt, 0.0, 50.0),
             (Univariate::Exp, -20.0, 20.0),
@@ -1825,6 +1830,10 @@ mod tests {
             (Univariate::Pow(3.0), -1e2, 1e2),
             (Univariate::Pow(0.6), 0.0, 1e3),
             (Univariate::Pow(-1.7), 1e-2, 1e2),
+            (Univariate::Elementary(Elementary::NormCdf), -37.0, 5.0),
+            (Univariate::Elementary(Elementary::LogNormCdf), -1e3, 9.0),
+            (signed(1.852), -1e2, 1e2),
+            (signed(0.4), -1e2, 1e2),
         ]
     }
 
@@ -1861,7 +1870,7 @@ mod tests {
                 finite += usize::from(l.is_finite() || h.is_finite());
             }
         }
-        assert_eq!(checked, 17 * 4000);
+        assert_eq!(checked, 21 * 4000);
         assert!(finite > checked * 9 / 10, "vacuous: {finite}/{checked}");
     }
 

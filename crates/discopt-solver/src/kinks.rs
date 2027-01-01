@@ -286,7 +286,8 @@ fn rises(func: MathFunc, positive: bool) -> Option<bool> {
         | Func::Log10
         | Func::Sqrt
         | Func::Tanh
-        | Func::Erf => Some(true),
+        | Func::Erf
+        | Func::SignedPower(_) => Some(true),
         Func::Abs => positive.then_some(true),
         Func::Sin | Func::Cos | Func::Entropy | Func::Custom(_) => None,
         Func::Elementary(e) => match e {
@@ -299,6 +300,8 @@ fn rises(func: MathFunc, positive: bool) -> Option<bool> {
             | Elementary::Log1p
             | Elementary::Sigmoid
             | Elementary::Softplus
+            | Elementary::NormCdf
+            | Elementary::LogNormCdf
             | Elementary::Sign => Some(true),
             Elementary::Acos => Some(false),
             Elementary::Cosh => positive.then_some(true),
@@ -352,6 +355,7 @@ fn nonnegative(model: &ModelRepr) -> Vec<bool> {
                 MathFunc::Max => args.iter().any(|a| is[a.0]),
                 MathFunc::Abs | MathFunc::Exp | MathFunc::Sqrt | MathFunc::Cosh => true,
                 MathFunc::Sigmoid | MathFunc::Softplus | MathFunc::Acosh => true,
+                MathFunc::NormCdf => true,
                 MathFunc::Min
                 | MathFunc::Expm1
                 | MathFunc::Log1p
@@ -359,7 +363,8 @@ fn nonnegative(model: &ModelRepr) -> Vec<bool> {
                 | MathFunc::Erf
                 | MathFunc::Atan
                 | MathFunc::Sinh
-                | MathFunc::Asinh => args.iter().all(|a| is[a.0]),
+                | MathFunc::Asinh
+                | MathFunc::SignedPower(_) => args.iter().all(|a| is[a.0]),
                 _ => false,
             },
             _ => number(model, id).is_some_and(|v| v >= 0.0),

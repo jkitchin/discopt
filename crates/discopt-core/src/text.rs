@@ -217,6 +217,7 @@ pub fn function(f: MathFunc) -> String {
         MathFunc::Log => "log".into(),
         MathFunc::Custom(_) => "custom".into(),
         MathFunc::NormP(p) => format!("norm{p}"),
+        MathFunc::SignedPower(_) => "signpow".into(),
         f => format!("{f:?}").to_lowercase(),
     }
 }
@@ -230,6 +231,9 @@ pub(crate) fn univariate(f: Univariate, of: &Text) -> Text {
         Univariate::ScaledExp(c) => Text::sum([(c, call("exp"))], 0.0),
         Univariate::Custom(_) => call("custom"),
         Univariate::Elementary(e) => call(&format!("{e:?}").to_lowercase()),
+        Univariate::SignedPower(f) => {
+            Text::call("signpow", &[of.clone(), Text::number(f.exponent())])
+        }
         f => call(&format!("{f:?}").to_lowercase()),
     }
 }
@@ -290,7 +294,10 @@ impl Reader<'_> {
                 operand,
             } => Text::call("abs", &[self.read(*operand, deeper)]),
             ExprNode::FunctionCall { func, args } => {
-                let args: Vec<Text> = args.iter().map(|&a| self.read(a, deeper)).collect();
+                let mut args: Vec<Text> = args.iter().map(|&a| self.read(a, deeper)).collect();
+                if let MathFunc::SignedPower(f) = func {
+                    args.push(Text::number(f.exponent()));
+                }
                 Text::call(&function(*func), &args)
             }
             ExprNode::Index { base, index } => {

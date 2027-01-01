@@ -109,6 +109,13 @@ pub enum MathFunc {
     Sigmoid,
     /// Softplus (`softplus(x) = ln(1 + e^x)`).
     Softplus,
+    /// Distribution function of the standard normal distribution
+    /// (`norm_cdf(x) = (1 + erf(x / sqrt(2))) / 2`), to full precision also where it is small.
+    NormCdf,
+    /// The natural logarithm of `norm_cdf(x)`, which has a value for every `x`.
+    LogNormCdf,
+    /// `sign(x) |x|^p` for a constant `p > 0`, not 1.
+    SignedPower(crate::signed_power::SignedPower),
     /// Negative-entropy term (`entropy(x) = x*ln(x)`), extended by continuity to
     /// `entropy(0) = 0`. Convex on `[0, inf)`, minimized at `x = 1/e` with value
     /// `-1/e`. Undefined for `x < 0`.
@@ -2223,6 +2230,9 @@ impl ExprArena {
                     MathFunc::Sigmoid => sigmoid(a0),
                     // Numerically stable softplus: max(x,0) + ln(1 + e^{-|x|}).
                     MathFunc::Softplus => a0.max(0.0) + (-a0.abs()).exp().ln_1p(),
+                    MathFunc::NormCdf => crate::normal::norm_cdf(a0),
+                    MathFunc::LogNormCdf => crate::normal::log_norm_cdf(a0),
+                    MathFunc::SignedPower(f) => f.value(a0),
                     MathFunc::Entropy => xlogx(a0),
                     MathFunc::Centropy => args
                         .get(1)
@@ -2667,6 +2677,9 @@ impl ModelRepr {
                     MathFunc::Sigmoid => sigmoid(a0),
                     // Numerically stable softplus: max(x,0) + ln(1 + e^{-|x|}).
                     MathFunc::Softplus => a0.max(0.0) + (-a0.abs()).exp().ln_1p(),
+                    MathFunc::NormCdf => crate::normal::norm_cdf(a0),
+                    MathFunc::LogNormCdf => crate::normal::log_norm_cdf(a0),
+                    MathFunc::SignedPower(f) => f.value(a0),
                     MathFunc::Entropy => xlogx(a0),
                     MathFunc::Centropy => args
                         .get(1)

@@ -537,6 +537,8 @@ impl PyModelRepr {
                 dict.set_item("type", "function_call")?;
                 let func_name: String = if let MathFunc::NormP(p) = func {
                     format!("norm{p}")
+                } else if let MathFunc::SignedPower(f) = func {
+                    format!("signpow{}", f.exponent())
                 } else {
                     match func {
                         MathFunc::Exp => "exp",
@@ -563,6 +565,8 @@ impl PyModelRepr {
                         MathFunc::Acosh => "acosh",
                         MathFunc::Atanh => "atanh",
                         MathFunc::Erf => "erf",
+                        MathFunc::NormCdf => "normcdf",
+                        MathFunc::LogNormCdf => "lognormcdf",
                         MathFunc::Custom(_) => "custom",
                         MathFunc::Log1p => "log1p",
                         MathFunc::Expm1 => "expm1",
@@ -572,7 +576,7 @@ impl PyModelRepr {
                         MathFunc::Centropy => "centropy",
                         MathFunc::Norm1 => "norm1",
                         MathFunc::NormInf => "norminf",
-                        MathFunc::NormP(_) => unreachable!(),
+                        MathFunc::NormP(_) | MathFunc::SignedPower(_) => unreachable!(),
                     }
                     .to_string()
                 };

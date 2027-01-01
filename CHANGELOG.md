@@ -19,6 +19,10 @@ The release procedure that produces these entries is documented in
   the rays that prove it unbounded or infeasible, the rows and columns of its tableau, and the range over which the basis stays
   optimal for every cost, bound and side. `Model::solve_objectives` takes several objectives by priority and weight. The page
   of `discopt-solver` lists the HiGHS call that each one stands for.
+- **The Rust solver has the normal distribution function and the signed power.** `norm_cdf` and its logarithm `log_norm_cdf` keep
+  all their digits in the lower tail, where `(1 + erf) / 2` has none, and `signed_pow(p)` is `sign(t) |t|^p`, with `cbrt` for the
+  cube root. They have envelopes, curvature and bound tightening of their own. The oximo backend (`oximo-discopt`) made them from custom
+  operators before, and now passes `normcdf`, `signpow` and `cbrt` on as they are.
 
 - **The Rust solver reads the logic of a `.nl` file (#2610).** Logical constraints (`and`, `or`, `not`, `==>`, `<==>`, `count`,
   `atleast` and its relatives, `numberof`, `alldiff`), which is also how indicator constraints are written there, `if`, and the
