@@ -231,6 +231,72 @@ pub(crate) fn blocks(
         .collect()
 }
 
+/// What the blocks give at some multipliers of the rows between them, as the model is minimised.
+pub(crate) struct AtPrices {
+    /// A bound of the model, minus infinity where a block has none.
+    pub(crate) bound: f64,
+    /// What a bound from these multipliers is at most, by the points found.
+    pub(crate) most: f64,
+    pub(crate) blocks: Vec<BlockAt>,
+    pub(crate) nodes: usize,
+}
+
+/// A block there.
+pub(crate) struct BlockAt {
+    /// Its columns.
+    pub(crate) own: Vec<usize>,
+    /// The best point found for it.
+    pub(crate) x: Vec<f64>,
+    /// By how much that costs less than the given point.
+    pub(crate) gain: f64,
+}
+
+/// The blocks of `model` without the rows `coupling`, with these at the multipliers `u`, each kind
+/// of block solved to the absolute gap `gap` with at most `nodes` nodes. `x` is a point to compare
+/// with. `None` where a block is empty, or has neither a point nor a proof that it has none.
+pub(crate) fn at_prices(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    coupling: &BTreeSet<usize>,
+    (u, x): (&[f64], &[f64]),
+    (gap, nodes): (f64, usize),
+) -> Option<AtPrices> {
+    let options = DantzigWolfeOptions::default();
+    let how = How::plain(&options, model.n_vars);
+    let mut p = Pricing::new(model, coupling, &how)?;
+    let mut run = Run::new(opts);
+    (run.part_gap, run.part_nodes) = (Some(gap), nodes);
+    let root = Node::root(p.sides.len());
+    let u: Vec<f64> = (p.sides.iter().zip(u))
+        .map(|(s, &u)| signed(u, s.0))
+        .collect();
+    let found = p.relax(&root, &u, false, &mut run).ok()??;
+    let given = p.sides.iter().zip(&u);
+    let mut most = p.constant - given.map(|(s, u)| s.1 * u).sum::<f64>();
+    let mut blocks = Vec::new();
+    for low in found.lows {
+        let point = low.x?;
+        let cost = |k: usize, x: Vec<f64>| p.value(&p.column(k, x), k, &root, &u, false)[0];
+        let least = cost(low.blocks[0], point.clone());
+        most += low.blocks.len() as f64 * least;
+        blocks.extend(low.blocks.iter().map(|&k| {
+            let own = p.split.blocks[k].own.clone();
+            let here = own.iter().map(|&j| x[j]).collect();
+            BlockAt {
+                gain: cost(k, here) - least,
+                x: point[..own.len()].to_vec(),
+                own,
+            }
+        }));
+    }
+    Some(AtPrices {
+        bound: found.value,
+        most,
+        blocks,
+        nodes: run.nodes,
+    })
+}
+
 /// The terms of block `k` among those of a coupling row, written.
 fn own_terms(w: &mut Writer, terms: &[Placed], k: usize) -> Vec<ExprId> {
     (terms.iter().filter(|t| t.1 == Some(k)))

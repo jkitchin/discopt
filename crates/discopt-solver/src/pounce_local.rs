@@ -673,7 +673,7 @@ const FAR: f64 = 100.0;
 const PIVOT: f64 = 1e-9;
 
 /// The solution of the square system `matrix`, by rows, or `None` if it is singular.
-fn solve_dense(matrix: &mut [f64], rhs: &mut [f64]) -> Option<Vec<f64>> {
+pub(crate) fn solve_dense(matrix: &mut [f64], rhs: &mut [f64]) -> Option<Vec<f64>> {
     let n = rhs.len();
     for (row, b) in matrix.chunks_mut(n.max(1)).zip(rhs.iter_mut()) {
         let most = row.iter().fold(0.0f64, |m, v| m.max(v.abs()));
