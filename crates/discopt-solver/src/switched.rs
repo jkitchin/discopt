@@ -1123,6 +1123,59 @@ mod tests {
         );
     }
 
+    /// The column of an angle has another meaning once the angle is turned into coordinates, so an
+    /// angle of 0 or 1 is no switch there. Every row holds at a point, or there is no relaxation.
+    #[test]
+    fn an_angle_that_is_0_or_1_is_no_switch() {
+        let mut dice = Dice(23);
+        let mut looked = [0, 0];
+        for k in 0..40 {
+            let whole_angle = k % 2 == 1;
+            let kind = [VarType::Continuous, VarType::Binary][k % 2];
+            let mut m = Model::new();
+            let v = m.add_var(VarType::Continuous, 1.0, 2.0).unwrap();
+            let w = m.add_var(VarType::Continuous, 1.0, 2.0).unwrap();
+            let s = m.add_var(VarType::Continuous, -1.0, 1.0).unwrap();
+            let t = m.add_var(kind, 0.0, 1.0).unwrap();
+            let mut x = vec![
+                dice.within(1.0, 2.0),
+                dice.within(1.0, 2.0),
+                dice.within(-1.0, 1.0),
+                dice.unit(),
+            ];
+            if whole_angle {
+                x[3] = x[3].round();
+            }
+            let sum = v * w * (t - s).sin() * dice.within(-2.0, 2.0)
+                + v * w * (t - s).cos() * dice.within(-2.0, 2.0);
+            m.set_objective(Minimize, sum.clone()).unwrap();
+            let own = {
+                let r = whole(&m);
+                r.arena.evaluate(r.objective, &x)
+            };
+            m.add_constraint(own - 0.1, sum, own + 0.1).unwrap();
+            let r = whole(&m);
+            let (lo, hi) = root_box(&r, None).unwrap();
+            let Some(of) = Switched::of(&r, (&lo, &hi), None) else {
+                continue;
+            };
+            let y = of.flat.to(&x);
+            for &j in &of.switches {
+                assert!(y[j] == 0.0 || y[j] == 1.0, "a switch at {}", y[j]);
+            }
+            let range: Vec<_> = (of.switches.iter().map(|&j| (of.lo[j], of.hi[j]))).collect();
+            for row in of.rows(&range).1 {
+                let v = at(&row.body, &y);
+                let side = |s: &Option<Q>| s.as_ref().map(crate::certificate::near);
+                let low = side(&row.lower).is_none_or(|s| v >= s - 1e-9);
+                let high = side(&row.upper).is_none_or(|s| v <= s + 1e-9);
+                assert!(low && high, "{row:?}: {v} at {y:?}");
+                looked[k % 2] += 1;
+            }
+        }
+        assert!(looked[0] > 100 && looked[1] == 0, "{looked:?}");
+    }
+
     fn solved(m: &Model, by: bool, nodes: usize) -> Solution {
         let mut opts = SolveOptions {
             max_nodes: nodes,

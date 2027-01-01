@@ -196,10 +196,10 @@ impl Flat {
             .collect::<Option<_>>()?;
         let turns = turns.into_inner();
 
-        // Which distance goes with which angle.
-        let far = |j: usize| {
-            model.variables[j].var_type == VarType::Continuous && lo[j] >= 0.0 && hi[j] < INF
-        };
+        // Which distance goes with which angle. The columns of both hold coordinates then, so that
+        // neither may be whole.
+        let real = |j: usize| model.variables[j].var_type == VarType::Continuous;
+        let far = |j: usize| real(j) && lo[j] >= 0.0 && hi[j] < INF;
         let mut cases = Vec::new();
         for m in bodies.iter().chain([&objective]).flat_map(|p| p.0.keys()) {
             let of: Vec<Turn> = (m.iter().filter(|t| t.0 >= n))
@@ -211,7 +211,7 @@ impl Flat {
             }
         }
         let distance = matched(&cases)?;
-        if distance.values().any(|d| distance.contains_key(d)) {
+        if (distance.iter()).any(|(&t, d)| !real(t) || distance.contains_key(d)) {
             return None;
         }
         let turned: Vec<(usize, usize)> = distance.iter().map(|(&t, &d)| (d, t)).collect();
