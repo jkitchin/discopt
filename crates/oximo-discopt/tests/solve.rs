@@ -184,6 +184,42 @@ fn integers_and_the_solution_pool() {
 }
 
 #[test]
+fn a_pool_where_bounds_are_missing() {
+    let m = Model::untyped("pool without bounds");
+    variable!(m, n, Int);
+    variable!(m, z, Bin);
+    variable!(m, y);
+    indicator_constraint!(m, on, z == 1 => y + n >= 3.0);
+    indicator_constraint!(m, off, z == 0 => y <= -4.0);
+    objective!(m, Min, y.powi(2) + (n - 0.3).powi(2) + 2.0 * z);
+
+    let opts = DiscoptOptions::default();
+    let one = Discopt::new().solve(&m, &opts).unwrap();
+    let r = Discopt::new()
+        .solve(&m, &opts.clone().solutions(4))
+        .unwrap();
+    close(one.objective().unwrap(), r.objective().unwrap());
+    let found: Vec<f64> = r.solutions.iter().map(|s| s.objective.unwrap()).collect();
+    assert_eq!(found.len(), 4);
+
+    let all = [5.89, 6.49, 9.29, 11.09];
+    found.iter().zip(all).for_each(|(a, b)| close(*a, b));
+    assert!(r.raw_log.is_none(), "{:?}", r.raw_log);
+
+    let m = Model::untyped("pool with a limit");
+    variable!(m, n, Int);
+    variable!(m, k, Int);
+    objective!(m, Min, (n - 1.4).powi(2) + (k + 0.6).powi(2));
+    let r = Discopt::new()
+        .solve(&m, &opts.solutions(4).max_nodes(0))
+        .unwrap();
+    assert_eq!((r.termination.clone(), r.result_count()), (T::Optimal, 1));
+
+    close(r.objective().unwrap(), 0.32);
+    assert!(r.raw_log.as_ref().unwrap().contains("after the first 1"));
+}
+
+#[test]
 fn quadratic_models() {
     let m = Model::untyped("qp");
     variable!(m, -5.0 <= x <= 5.0);
