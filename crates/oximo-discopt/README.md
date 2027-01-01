@@ -55,7 +55,7 @@ What is to be proven follows from the bounds of the variables and the rows.
 - **The value of a function** is that of its exact argument. `log 0` and `1 / 0` have none, so
   a point with one is not feasible.
 
-`examples/` has six models that say more, from a pooling problem to the prices of a plan:
+`examples/` has seven models that say more, from a pooling problem to the prices of a plan:
 `cargo run -p oximo-discopt --example pooling`. The page
 [Rust models with oximo](../../docs/oximo.md) goes through them.
 

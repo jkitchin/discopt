@@ -12,7 +12,7 @@ The repository root has `commands/`, `agents/` and `skills/` symlinks into
 [knowhow](https://github.com/jkitchin/knowhow) (v0.3+) discovers:
 
 ```bash
-uvx knowhow add jkitchin/discopt --list          # 8 commands, 18 agents, 1 skill
+uvx knowhow add jkitchin/discopt --list          # 8 commands, 19 agents, 1 skill
 uvx knowhow add jkitchin/discopt --all           # install everything
 uvx knowhow add jkitchin/discopt --skill discopt # just the overview skill (any agent)
 uvx knowhow check / update / remove ...          # lock-file managed
@@ -75,14 +75,14 @@ plugin: `discopt-doe-install-skill`.)
 
 ### Agents (`~/.claude/agents/`)
 
-18 subagents: 17 domain experts covering modeling and the solver stack,
+19 subagents: 17 domain experts covering modeling and the solver stack,
 `amp-expert`, `benchmarking-expert`, `convex-relaxation-expert`,
 `convexity-detection-expert`, `differentiability-expert`, `estimation-expert`, `heuristics-expert`,
 `highs-expert`, `ipopt-expert`,
 `llm-feature-expert`, `minlp-solver-expert`,
 `modeling-expert`, `multiobjective-expert`, `ml-embedding-expert`,
-`presolve-expert`, `robust-opt-expert`, `scip-expert`, and the generalist
-`discopt-expert`.
+`presolve-expert`, `robust-opt-expert`, `scip-expert`, the generalist
+`discopt-expert`, and `minlp-strategy-expert`, which works on one hard problem.
 
 `discopt-expert` knows the codebase as a whole: where things live, which engine
 `Model.solve()` gives a model to, how a result traces back to code, and the rules in
@@ -90,6 +90,13 @@ plugin: `discopt-doe-install-skill`.)
 internals it points to the `pounce-expert` agent, which ships from
 [pounce](https://github.com/jkitchin/pounce) (`uvx knowhow add jkitchin/pounce --subagent
 pounce-expert`).
+
+`minlp-strategy-expert` takes a model that a default solve leaves open, or a problem that has
+only a statement and data. It finds the structure, asks the debugger where the gap comes from,
+tries a reformulation, a start from simpler problems or an algorithm of its own, and writes a
+report. Ask it to *explain*, and the report becomes a tutorial on the choices that it made. What it
+learns goes into a [Crucible](https://github.com/jkitchin/crucible) knowledge base as general
+methods: see [`docs/strategy.md`](../docs/strategy.md).
 
 The source of truth for these files is `python/discopt/skills/commands/`,
 `python/discopt/skills/agents/` and `python/discopt/skills/skills/`. Edit them there; downstream users

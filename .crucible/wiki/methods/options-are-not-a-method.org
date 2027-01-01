@@ -1,0 +1,45 @@
+#+TITLE: Solver Options Are Not a Method
+#+FILETAGS: :method:lesson:any:caution:
+
+* Solver Options Are Not a Method
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Trying solver options one after the other solves little that a longer default run does not.
+
+** When it applies
+
+A default solve ends at the time limit, and the next idea is another option or another solver family.
+
+** What to do
+
+1. Run the default once with four times the time. That is the control for everything that follows.
+2. Try one other family if the structure asks for it: the decomposition =solver="mip-nlp"= for a model that is convex but for its integers, =solver="amp"= for few products of wide variables.
+3. Look at =algorithm_route= after every change. Most options of =Model.solve= are not options of the Rust solver, so setting one moves the whole solve to the older search in Python. What is measured then is another program, and not the option.
+4. Then stop, and look for what the relaxation lacks.
+
+** Why it holds
+
+Options choose among relaxations and orders of search that exist. A bound that stands still needs a relaxation that is not there.
+
+Choosing among given algorithms by the features of a problem is the algorithm selection problem of citet:rice1976.
+
+** When it stops working
+
+The structure is one that an option was made for, such as =lp_dive= or =relaxation= of the Rust solver. Options were measured at 30 s and on one version.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 60 models that the default leaves open at 30 s: the best of 12 configurations each solved 5, the default at 120 s solved 8, and 1 was solved by a configuration only.
+- Held :: pooling and layout models that the default solves in 0.3 s: with rlt, psd_cuts, strategy or presolve=False the route was the search in Python, and 5 to 8 s.
+
+See also [[file:more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]].
+
+bibliography:../../references.bib

@@ -1,0 +1,46 @@
+#+TITLE: Fixing Signs for Dense 0/1 Polynomials
+#+FILETAGS: :method:lesson:pure-binary:
+
+* Fixing Signs for Dense 0/1 Polynomials
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A dense polynomial in few 0/1 variables is better searched in signs, with the sum of the coefficients as the bound.
+
+** When it applies
+
+At most about 60 variables of 0/1, nearly all of which meet in products, so that elimination is hopeless and the linear relaxation has no value.
+
+** What to do
+
+1. Write the variables as -1 and 1, and collect equal products.
+2. The constant less the sum of the other coefficients without their signs is a bound. Fixing a variable merges products, and the bound rises by itself.
+3. Fix first what has the most weight in products that are touched already.
+4. One variable of each symmetry of signs can be fixed for free.
+5. Start from the point of a tabu search. Estimate the size of the tree by random dives before it is started.
+
+** Why it holds
+
+A product of signs is between -1 and 1.
+
+The estimate of the size of a tree from random dives is that of citet:knuth1975.
+
+** When it stops working
+
+More than about 50 variables, as the bound cuts only after about two thirds are fixed. Better bounds were tried and cost more than they saved.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: autocorrelation models with 35 to 50 variables: proved in 0.2 to 550 s, and confirmed by a second program.
+- Held :: 24 random dense polynomials with 25 to 60 variables: 17 for 6 proved within 10 s.
+
+See also [[file:eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]].
+
+bibliography:../../references.bib

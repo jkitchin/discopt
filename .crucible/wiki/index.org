@@ -1,9 +1,9 @@
 #+TITLE: Crucible Wiki Index
-#+DATE: [2026-12-05 Sat]
+#+DATE: [2027-01-01 Fri]
 #+STARTUP: overview
 
 Auto-generated index of the Crucible knowledge base.
-68 articles, 203 concepts, 98 sources, 288 links.
+89 articles, 235 concepts, 80 sources, 337 links.
 
 * Articles by Type
 
@@ -48,44 +48,65 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:comparisons/maingo-vs-discopt.org][MAiNGO vs discopt]] /active/
 
-** Methods (36)
+** Methods (57)
 
 - [[file:methods/adaptive-multivariate-partitioning.org][Adaptive Multivariate Partitioning (AMP) for Global MINLP]] /draft/
 - [[file:methods/alphabb-underestimators.org][AlphaBB Underestimators]] /revised/
 - [[file:methods/auxiliary-variable-reformulation.org][Auxiliary Variable Reformulation]] /draft/
 - [[file:methods/bayesian-multiobjective.org][Bayesian Multiobjective Optimization]] /draft/
 - [[file:methods/bound-tightening.org][Bound Tightening (FBBT and OBBT)]] /revised/
+- [[file:methods/bound-the-ratios-of-neighbours.org][Bounding the Ratios of Neighbours]] /draft/
 - [[file:methods/branch-variable-selection.org][Branch Variable Selection]] /active/
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] /draft/
 - [[file:methods/crossing-point-optimization.org][Crossing Point Optimization]] /draft/
 - [[file:methods/debugging-discopt.org][Debugging and Troubleshooting discopt]] /draft/
 - [[file:methods/disjunctive-cuts-minlp.org][Disjunctive Cuts for Nonconvex MINLP]] /draft/
+- [[file:methods/divide-out-a-common-factor.org][Dividing Out a Common Factor]] /draft/
+- [[file:methods/walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]] /draft/
 - [[file:methods/eigenvalue-degeneracy-constraints.org][Eigenvalue Degeneracy Constraints in Global Optimization]] /draft/
+- [[file:methods/write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]] /draft/
+- [[file:methods/leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]] /draft/
 - [[file:methods/evolutionary-multiobjective.org][Evolutionary Algorithms for Multiobjective Optimization]] /draft/
 - [[file:methods/exact-mo-integer-programming.org][Exact Multiobjective Integer and Mixed-Integer Programming]] /draft/
 - [[file:methods/feasibility-jump.org][Feasibility Jump]] /active/
 - [[file:methods/feasibility-pump.org][Feasibility Pump]] /reviewed/
+- [[file:methods/give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]] /draft/
+- [[file:methods/hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]] /draft/
 - [[file:methods/first-order-mip-heuristics.org][First-Order and GPU MIP Heuristics]] /active/
+- [[file:methods/fix-signs-where-all-variables-meet.org][Fixing Signs for Dense 0/1 Polynomials]] /draft/
+- [[file:methods/search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]] /draft/
 - [[file:methods/identifiability-software.org][Identifiability Software Landscape]] /draft/
 - [[file:methods/algebraic-model-identifiability.org][Identifiability for Algebraic and Regression Models]] /draft/
 - [[file:methods/interactive-multiobjective.org][Interactive Multiobjective Optimization]] /draft/
 - [[file:methods/interior-point-methods.org][Interior Point Methods for NLP]] /active/
 - [[file:methods/large-neighborhood-search.org][Large Neighborhood Search for MIP]] /reviewed/
 - [[file:methods/learning-based-mip-heuristics.org][Learning-Based MIP Heuristics]] /active/
+- [[file:methods/take-logarithms-of-positive-products.org][Logarithmic Change of Variables]] /draft/
 - [[file:methods/minlp-primal-heuristics.org][MINLP Primal Heuristics]] /draft/
 - [[file:methods/mip-presolve.org][MIP Presolve]] /active/
 - [[file:methods/mip-primal-heuristics.org][MIP Primal Heuristics]] /reviewed/
 - [[file:methods/matheuristics.org][Matheuristics]] /reviewed/
 - [[file:methods/mccormick-relaxations.org][McCormick Relaxations]] /revised/
 - [[file:methods/model-discrimination.org][Model Discrimination: Rival-Model Experimental Design and Selection]] /draft/
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] /draft/
+- [[file:methods/multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]] /draft/
 - [[file:methods/nonlinear-branch-and-bound.org][Nonlinear Branch and Bound (NLP-BB)]] /reviewed/
 - [[file:methods/normal-boundary-intersection.org][Normal Boundary Intersection and Normal Constraint Methods]] /draft/
+- [[file:methods/put-equal-things-in-order.org][Ordering Interchangeable Parts]] /draft/
 - [[file:methods/outer-approximation.org][Outer Approximation Algorithm]] /active/
 - [[file:methods/parameter-estimability.org][Parameter Estimability and Subset Selection]] /draft/
+- [[file:methods/price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]] /draft/
+- [[file:methods/price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]] /draft/
 - [[file:methods/profile-likelihood-identifiability.org][Profile Likelihood Identifiability Analysis]] /draft/
 - [[file:methods/sampling-based-ilp.org][Sampling-Based ILP Heuristics (MCMC + Parallel Tempering)]] /draft/
 - [[file:methods/scalarization-methods.org][Scalarization Methods for Multiobjective Optimization]] /draft/
+- [[file:methods/semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]] /draft/
+- [[file:methods/options-are-not-a-method.org][Solver Options Are Not a Method]] /draft/
 - [[file:methods/spatial-branch-and-bound.org][Spatial Branch and Bound]] /active/
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] /draft/
+- [[file:methods/climb-from-a-simpler-model.org][Starting Points from Simpler Models]] /draft/
 - [[file:methods/structural-identifiability.org][Structural Identifiability Methods]] /draft/
+- [[file:methods/eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]] /draft/
 
 * Articles by Concept
 
@@ -108,6 +129,11 @@ Auto-generated index of the Crucible knowledge base.
 ** Amp (1)
 
 - [[file:methods/adaptive-multivariate-partitioning.org][Adaptive Multivariate Partitioning (AMP) for Global MINLP]] [method]
+
+** Any (2)
+
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] [method]
+- [[file:methods/options-are-not-a-method.org][Solver Options Are Not a Method]] [method]
 
 ** Automatic-Differentiation (1)
 
@@ -156,6 +182,10 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:concepts/convex-minlp-solvers.org][Convex MINLP Solvers]] [concept]
 
+** Bound-Stalled (1)
+
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] [method]
+
 ** Bound-Tightening (2)
 
 - [[file:methods/bound-tightening.org][Bound Tightening (FBBT and OBBT)]] [method]
@@ -170,6 +200,11 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/branch-variable-selection.org][Branch Variable Selection]] [method]
 
+** Caution (2)
+
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] [method]
+- [[file:methods/options-are-not-a-method.org][Solver Options Are Not a Method]] [method]
+
 ** Certification (1)
 
 - [[file:summaries/discopt-mecp-readiness-2026.org][Summary — discopt Readiness for Minimum-Energy Crossing Points (2026)]] [summary]
@@ -177,6 +212,12 @@ Auto-generated index of the Crucible knowledge base.
 ** Cgl (1)
 
 - [[file:methods/disjunctive-cuts-minlp.org][Disjunctive Cuts for Nonconvex MINLP]] [method]
+
+** Chain (3)
+
+- [[file:methods/bound-the-ratios-of-neighbours.org][Bounding the Ratios of Neighbours]] [method]
+- [[file:methods/divide-out-a-common-factor.org][Dividing Out a Common Factor]] [method]
+- [[file:methods/walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]] [method]
 
 ** Chemistry (2)
 
@@ -225,11 +266,12 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/debugging-discopt.org][Debugging and Troubleshooting discopt]] [method]
 
-** Convex (3)
+** Convex (4)
 
 - [[file:concepts/convex-minlp-solvers.org][Convex MINLP Solvers]] [concept]
 - [[file:methods/mccormick-relaxations.org][McCormick Relaxations]] [method]
 - [[file:methods/outer-approximation.org][Outer Approximation Algorithm]] [method]
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] [method]
 
 ** Convex-Hull (2)
 
@@ -402,6 +444,20 @@ Auto-generated index of the Crucible knowledge base.
 - [[file:methods/feasibility-pump.org][Feasibility Pump]] [method]
 - [[file:methods/minlp-primal-heuristics.org][MINLP Primal Heuristics]] [method]
 
+** Few-Cases (1)
+
+- [[file:methods/write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]] [method]
+
+** Few-Linking-Rows (3)
+
+- [[file:methods/price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]] [method]
+- [[file:methods/price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]] [method]
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] [method]
+
+** Few-Linking-Variables (1)
+
+- [[file:methods/walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]] [method]
+
 ** Filter-Line-Search (1)
 
 - [[file:concepts/ipopt-solver.org][Ipopt: Interior Point Optimizer]] [concept]
@@ -431,6 +487,10 @@ Auto-generated index of the Crucible knowledge base.
 - [[file:concepts/convex-transformable-functions.org][Convex-Transformable (G-convex) Functions]] [concept]
 - [[file:concepts/convexity-detection.org][Convexity Detection]] [concept]
 - [[file:summaries/khajavirad-2012-convex-transformable.org][Summary — Relaxations of Factorable Functions with Convex-Transformable Intermediates (Khajavirad, Michalek, Sahinidis 2012)]] [summary]
+
+** Geometric (1)
+
+- [[file:methods/take-logarithms-of-positive-products.org][Logarithmic Change of Variables]] [method]
 
 ** Geometry (1)
 
@@ -478,10 +538,18 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:concepts/highs-solver.org][HiGHS Solver]] [concept]
 
+** Homogeneous-Terms (1)
+
+- [[file:methods/search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]] [method]
+
 ** Hypervolume (2)
 
 - [[file:methods/bayesian-multiobjective.org][Bayesian Multiobjective Optimization]] [method]
 - [[file:concepts/performance-indicators-mo.org][Performance Indicators for Pareto Front Approximations]] [concept]
+
+** Identical-Blocks (1)
+
+- [[file:methods/put-equal-things-in-order.org][Ordering Interchangeable Parts]] [method]
 
 ** Identifiability (9)
 
@@ -503,6 +571,10 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/sampling-based-ilp.org][Sampling-Based ILP Heuristics (MCMC + Parallel Tempering)]] [method]
 - [[file:summaries/kyuilsim2026-ilp-parallel-tempering.org][Solving Integer Linear Programming with Parallel Tempering]] [summary]
+
+** Independent-Blocks (1)
+
+- [[file:methods/price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]] [method]
 
 ** Indicator (1)
 
@@ -558,6 +630,38 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/feasibility-jump.org][Feasibility Jump]] [method]
 
+** Lesson (21)
+
+- [[file:methods/bound-the-ratios-of-neighbours.org][Bounding the Ratios of Neighbours]] [method]
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] [method]
+- [[file:methods/divide-out-a-common-factor.org][Dividing Out a Common Factor]] [method]
+- [[file:methods/walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]] [method]
+- [[file:methods/write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]] [method]
+- [[file:methods/leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]] [method]
+- [[file:methods/give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]] [method]
+- [[file:methods/hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]] [method]
+- [[file:methods/fix-signs-where-all-variables-meet.org][Fixing Signs for Dense 0/1 Polynomials]] [method]
+- [[file:methods/search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]] [method]
+- [[file:methods/take-logarithms-of-positive-products.org][Logarithmic Change of Variables]] [method]
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] [method]
+- [[file:methods/multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]] [method]
+- [[file:methods/put-equal-things-in-order.org][Ordering Interchangeable Parts]] [method]
+- [[file:methods/price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]] [method]
+- [[file:methods/price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]] [method]
+- [[file:methods/semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]] [method]
+- [[file:methods/options-are-not-a-method.org][Solver Options Are Not a Method]] [method]
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] [method]
+- [[file:methods/climb-from-a-simpler-model.org][Starting Points from Simpler Models]] [method]
+- [[file:methods/eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]] [method]
+
+** Linear-After-Fixing (1)
+
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] [method]
+
+** Linear-After-Fixing-Integers (1)
+
+- [[file:methods/write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]] [method]
+
 ** Llm (1)
 
 - [[file:concepts/llm-optimization.org][Large Language Models for Mathematical Optimization]] [concept]
@@ -578,6 +682,10 @@ Auto-generated index of the Crucible knowledge base.
 ** Logic-Based (1)
 
 - [[file:concepts/generalized-disjunctive-programming.org][Generalized Disjunctive Programming]] [concept]
+
+** Low-Width (1)
+
+- [[file:methods/eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]] [method]
 
 ** Lp (2)
 
@@ -713,6 +821,10 @@ Auto-generated index of the Crucible knowledge base.
 - [[file:concepts/performance-indicators-mo.org][Performance Indicators for Pareto Front Approximations]] [concept]
 - [[file:methods/scalarization-methods.org][Scalarization Methods for Multiobjective Optimization]] [method]
 
+** Narrow-Nodes (1)
+
+- [[file:methods/put-equal-things-in-order.org][Ordering Interchangeable Parts]] [method]
+
 ** Natural-Language (1)
 
 - [[file:concepts/llm-optimization.org][Large Language Models for Mathematical Optimization]] [concept]
@@ -720,6 +832,10 @@ Auto-generated index of the Crucible knowledge base.
 ** Nbi (1)
 
 - [[file:methods/normal-boundary-intersection.org][Normal Boundary Intersection and Normal Constraint Methods]] [method]
+
+** Nearly-Convex (1)
+
+- [[file:methods/leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]] [method]
 
 ** Neural-Diving (1)
 
@@ -752,11 +868,25 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/nonlinear-branch-and-bound.org][Nonlinear Branch and Bound (NLP-BB)]] [method]
 
+** No-Bound (2)
+
+- [[file:methods/give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]] [method]
+- [[file:methods/more-time-does-not-move-a-standing-bound.org][More Time Does Not Move a Standing Bound]] [method]
+
+** No-Incumbent (2)
+
+- [[file:methods/hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]] [method]
+- [[file:methods/climb-from-a-simpler-model.org][Starting Points from Simpler Models]] [method]
+
 ** Nonconvex (3)
 
 - [[file:methods/disjunctive-cuts-minlp.org][Disjunctive Cuts for Nonconvex MINLP]] [method]
 - [[file:methods/minlp-primal-heuristics.org][MINLP Primal Heuristics]] [method]
 - [[file:methods/spatial-branch-and-bound.org][Spatial Branch and Bound]] [method]
+
+** Nonlinear-Equations (1)
+
+- [[file:methods/leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]] [method]
 
 ** Normal-Constraint (1)
 
@@ -777,6 +907,24 @@ Auto-generated index of the Crucible knowledge base.
 ** Omlt (1)
 
 - [[file:concepts/neural-network-embedding.org][Neural Network Embedding in Optimization]] [concept]
+
+** On-Off (3)
+
+- [[file:methods/write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]] [method]
+- [[file:methods/semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]] [method]
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] [method]
+
+** One-Sided-Equations (1)
+
+- [[file:methods/leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]] [method]
+
+** Open-Variable (1)
+
+- [[file:methods/give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]] [method]
+
+** Open-Variables (1)
+
+- [[file:methods/give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]] [method]
 
 ** Optimal-Design (1)
 
@@ -872,6 +1020,19 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/large-neighborhood-search.org][Large Neighborhood Search for MIP]] [method]
 
+** Pure-Binary (2)
+
+- [[file:methods/fix-signs-where-all-variables-meet.org][Fixing Signs for Dense 0/1 Polynomials]] [method]
+- [[file:methods/eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]] [method]
+
+** Quadratic (5)
+
+- [[file:methods/bound-the-ratios-of-neighbours.org][Bounding the Ratios of Neighbours]] [method]
+- [[file:methods/hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]] [method]
+- [[file:methods/multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]] [method]
+- [[file:methods/semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]] [method]
+- [[file:methods/split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]] [method]
+
 ** Readiness (1)
 
 - [[file:summaries/discopt-mecp-readiness-2026.org][Summary — discopt Readiness for Minimum-Energy Crossing Points (2026)]] [summary]
@@ -934,6 +1095,14 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/mip-primal-heuristics.org][MIP Primal Heuristics]] [method]
 
+** Same-Term (1)
+
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] [method]
+
+** Same-Variable (1)
+
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] [method]
+
 ** Sampling (3)
 
 - [[file:concepts/parallel-tempering.org][Parallel Tempering]] [concept]
@@ -944,6 +1113,11 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/scalarization-methods.org][Scalarization Methods for Multiobjective Optimization]] [method]
 
+** Scale-Invariant (2)
+
+- [[file:methods/divide-out-a-common-factor.org][Dividing Out a Common Factor]] [method]
+- [[file:methods/search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]] [method]
+
 ** Scip (1)
 
 - [[file:concepts/scip-solver.org][SCIP Solver]] [concept]
@@ -952,6 +1126,10 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:methods/parameter-estimability.org][Parameter Estimability and Subset Selection]] [method]
 - [[file:concepts/sloppy-models.org][Sloppy Models]] [concept]
+
+** Separable (1)
+
+- [[file:methods/price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]] [method]
 
 ** Shift-And-Propagate (1)
 
@@ -1031,6 +1209,10 @@ Auto-generated index of the Crucible knowledge base.
 
 - [[file:concepts/minlp-survey.org][MINLP Problem Class and Surveys]] [concept]
 
+** Symmetric (1)
+
+- [[file:methods/put-equal-things-in-order.org][Ordering Interchangeable Parts]] [method]
+
 ** Symmetry (1)
 
 - [[file:methods/mip-presolve.org][MIP Presolve]] [method]
@@ -1046,6 +1228,12 @@ Auto-generated index of the Crucible knowledge base.
 ** Troubleshooting (1)
 
 - [[file:methods/debugging-discopt.org][Debugging and Troubleshooting discopt]] [method]
+
+** Two-Sided-Products (3)
+
+- [[file:methods/split-what-closes-the-gap.org][Branching on What Closes the Gap]] [method]
+- [[file:methods/hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]] [method]
+- [[file:methods/multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]] [method]
 
 ** Uncertainty (2)
 
@@ -1070,91 +1258,49 @@ Auto-generated index of the Crucible knowledge base.
 
 * Sources
 
-- [pdf] Experiments with a Feasibility Pump Approach for Nonconvex {MINLPs} (external)
-- [pdf] Penalty Alternating Direction Methods for Mixed-Integer Optimization: A New View on Feasibility Pumps (external)
-- [pdf] A local branching heuristic for {MINLPs} (external)
+- [notebook] A diagonal split of a shared quadratic with switches (shareable)
 - [notebook] Discopt Mecp Readiness 2026 (shareable)
-- [pdf] Solving Integer Linear Programming with Parallel Tempering (external)
-- [web] MAiNGO — McCormick-based Algorithm for MINLP Global Optimization (research notes) (external)
-  https://avt-svt.pages.rwth-aachen.de/public/maingo/
-- [pdf] Relaxations of factorable functions with convex-transformable intermediates (external)
-- [web] Couenne (Wikipedia) (external)
-  https://en.wikipedia.org/wiki/Couenne
-- [web] Extending a CIP framework to solve MIQCPs (external)
-  https://link.springer.com/chapter/10.1007/978-1-4614-1927-3_15
-- [web] A storm of feasibility pumps for nonconvex MINLP (external)
-  https://link.springer.com/article/10.1007/s10107-012-0608-x
-- [web] On convex relaxations of quadrilinear terms (external)
-  https://link.springer.com/article/10.1007/s10898-009-9484-1
-- [web] Feasibility-based bounds tightening via fixed points (external)
-  https://link.springer.com/chapter/10.1007/978-3-642-17458-2_7
-- [web] Three ideas for a feasibility pump for nonconvex MINLP (external)
-  https://link.springer.com/article/10.1007/s11590-016-1046-0
-- [web] Mixed-integer nonlinear optimization (external)
-- [web] Disjunctive cuts for non-convex MINLP (external)
-  https://link.springer.com/chapter/10.1007/978-1-4614-1927-3_5
+- [notebook] Phase equilibrium with UNIQUAC liquids: the result from a better start needs a long enough time limit (shareable)
+- [web] Duran & Grossmann 1986 - OA Algorithm for MINLP (external)
+  https://doi.org/10.1007/BF02592064
+- [web] Fletcher & Leyffer 1994 - Solving MINLPs by OA (external)
+  https://doi.org/10.1007/BF01581153
+- [web] Geoffrion 1972 - Generalized Benders Decomposition (external)
+  https://doi.org/10.1007/BF00934810
+- [web] Viswanathan & Grossmann 1990 - Penalty OA for MINLP (external)
+  https://doi.org/10.1016/0098-1354(90)87085-4
+- [web] Quesada & Grossmann 1992 - LP/NLP Branch and Bound (external)
+  https://doi.org/10.1016/0098-1354(92)80028-8
+- [web] Kelley 1960 - Cutting Plane Method (external)
+  https://doi.org/10.1137/0108053
+- [web] Westerlund & Pettersson 1995 - Extended Cutting Plane for MINLP (external)
+  https://doi.org/10.1016/0098-1354(95)87027-X
+- [web] Bonami et al. 2008 - Algorithmic Framework for Convex MINLP (Bonmin) (external)
+  https://doi.org/10.1016/j.disopt.2006.10.011
+- [web] Kronqvist, Lundell & Westerlund 2016 - Extended Supporting Hyperplane for MINLP (external)
+  https://doi.org/10.1007/s10898-015-0322-3
+- [web] Lundell, Kronqvist & Westerlund 2022 - SHOT Solver (external)
+  https://doi.org/10.1007/s10898-022-01128-0
+- [web] Grossmann 2002 - Review of MINLP and Disjunctive Programming (external)
+  https://doi.org/10.1023/A:1021039126272
+- [web] Kronqvist, Bernal & Grossmann 2020 - Regularized OA for Convex MINLP (external)
+  https://doi.org/10.1007/s10107-018-1356-3
+- [web] Smith & Pantelides 1999 - Spatial B&B for Nonconvex MINLPs (external)
+  https://doi.org/10.1016/s0098-1354(98)00286-5
+- [web] A polyhedral branch-and-cut approach to global optimization (external)
 - [web] Belotti et al. 2009 - Branching and Bounds Tightening for MINLP (external)
   https://doi.org/10.1080/10556780903087124
-- [web] COIN-OR Couenne project page (external)
-  https://www.coin-or.org/Couenne/
-- [web] COIN-OR Couenne project page (external)
-  https://www.coin-or.org/Couenne/
-- [web] MINLP.org - Mixed Integer Nonlinear Programming (external)
-  https://www.minlp.org/
-- [web] MINLPLib - Mixed-Integer and Continuous Nonlinear Programming Library (external)
-  https://www.minlplib.org/
-- [web] Balas 1998 - Disjunctive Programming (external)
-  https://doi.org/10.1016/s0166-218x(98)00136-x
-- [web] Fischetti & Jo 2018 - Deep Neural Networks and MILP (external)
-  https://doi.org/10.1007/s10601-018-9285-6
-- [web] Global optimization advances in Mixed-Integer Nonlinear Programming, {MINLP}, and Constrained Derivative-Free Optimization, {CDFO} (external)
-- [web] Burer & Letchford 2012 - Nonconvex MINLP Survey (external)
-  https://doi.org/10.1016/j.sorms.2012.08.001
-- [web] Grant, Boyd & Ye 2006 - Disciplined Convex Programming (external)
-  https://doi.org/10.1007/0-387-30528-9_7
-- [web] Enabling research through the {SCIP} Optimization Suite 8.0 (external)
-- [web] Exploiting integrality in the global optimization of mixed-integer nonlinear programming problems with {BARON} (external)
-- [web] Belotti et al. 2013 - Mixed-Integer Nonlinear Optimization (Acta Numerica) (external)
-  https://doi.org/10.1017/S0962492913000032
-- [web] {SCIP}: solving constraint integer programs (external)
-- [web] {SCIP}: global optimization of mixed-integer nonlinear programs in a branch-and-cut framework (external)
-- [web] {BARON}: A general purpose global optimization software package (external)
-- [web] Grimstad & Andersson 2019 - ReLU Networks as Surrogates in MILP (external)
-  https://doi.org/10.1016/j.compchemeng.2019.106580
-- [web] Anderson et al. 2020 - Strong MIP Formulations for Neural Networks (external)
-  https://doi.org/10.1007/s10107-020-01474-5
-- [web] Vielma 2015 - MIP Formulation Techniques (external)
-  https://doi.org/10.1137/130915303
-- [web] Baydin et al. 2018 - Automatic Differentiation in ML Survey (external)
-  https://jmlr.org/papers/v18/17-468.html
-- [web] A computational study of search strategies for mixed integer programming (external)
-- [web] Learning to branch in mixed integer programming (external)
-- [web] Exact combinatorial optimization with graph convolutional neural networks (external)
-  https://arxiv.org/abs/1906.01629
-- [web] Branching rules revisited (external)
-- [web] Liberti & Pantelides 2003 - Convex Envelopes of Odd-Degree Monomials (external)
-  https://doi.org/10.1023/a:1021924706467
-- [web] Sherali & Adams 1990 - RLT Hierarchy (external)
-  https://doi.org/10.1137/0403036
-- [web] Tawarmalani & Sahinidis 2002 - Convex Extensions and Envelopes (external)
-  https://doi.org/10.1007/s10107-002-0308-z
-- [web] Grossmann & Trespalacios 2013 - GDP Framework (external)
-  https://doi.org/10.1002/aic.14088
-- [web] Turkay & Grossmann 1996 - Logic-Based MINLP for Process Networks (external)
-  https://doi.org/10.1016/0098-1354(95)00219-7
-- [web] Raman & Grossmann 1994 - Logic-Based Integer Programming (external)
-  https://doi.org/10.1016/0098-1354(93)e0010-7
-- [web] D'Ambrosio et al. 2012 - Storm of Feasibility Pumps (external)
-  https://doi.org/10.1007/s10107-012-0608-x
-- [web] A feasibility pump for mixed integer nonlinear programs (external)
-- [web] The feasibility pump (external)
-- [web] Global optimization problems and domain reduction strategies (external)
-- [web] Interval analysis on directed acyclic graphs for global optimization (external)
-- [web] A branch-and-reduce approach to global optimization (external)
-- [web] Three enhancements for optimization-based bound tightening (external)
-- [web] Global minimum potential energy conformations of small molecules (external)
-- [web] \(\alpha\){BB}: A global optimization method for general constrained nonconvex problems (external)
-- [web] A global optimization method, \(\alpha\){BB}, for general twice-differentiable constrained {NLPs} -- {I}. {Theoretical} advances (external)
+- [web] Horst & Tuy 1996 - Global Optimization: Deterministic Approaches (external)
+  https://doi.org/10.1007/978-3-662-03199-5
+- [web] Waechter & Biegler 2006 - Ipopt Implementation (external)
+  https://doi.org/10.1007/s10107-004-0559-y
+- [web] Forsgren, Gill & Wright 2002 - Interior Methods for NLP (external)
+  https://doi.org/10.1137/S0036144502414942
+- [web] On the implementation of a primal-dual interior point method (external)
+- [web] Fiacco & McCormick 1990 - SUMT (external)
+  https://doi.org/10.1137/1.9781611971316
+- [web] Nocedal & Wright 2006 - Numerical Optimization (external)
+  https://doi.org/10.1007/978-0-387-40065-5
 - [web] Computability of global solutions to factorable nonconvex programs: {Part I} -- Convex underestimating problems (external)
 - [web] Al-Khayyal & Falk 1983 - Biconvex Programming (external)
   https://doi.org/10.1287/moor.8.2.273
@@ -1164,60 +1310,79 @@ Auto-generated index of the Crucible knowledge base.
   https://doi.org/10.1007/s10898-014-0176-0
 - [web] Mitsos, Chachuat & Barton 2009 - McCormick Relaxations of Algorithms (external)
   https://doi.org/10.1137/080717341
-- [web] Fiacco & McCormick 1990 - SUMT (external)
-  https://doi.org/10.1137/1.9781611971316
-- [web] Nocedal & Wright 2006 - Numerical Optimization (external)
-  https://doi.org/10.1007/978-0-387-40065-5
-- [web] On the implementation of a primal-dual interior point method (external)
-- [web] McCormick-Based Relaxations of Algorithms (external)
-- [web] Generalized McCormick relaxations (external)
-- [web] Mixed-integer nonlinear optimization (external)
-- [web] ANTIGONE: Algorithms for coNTinuous / Integer Global Optimization of Nonlinear Equations (external)
-- [web] Global optimization advances in Mixed-Integer Nonlinear Programming, MINLP, and Constrained Derivative-Free Optimization, CDFO (external)
-- [web] Global optimization of nonconvex problems with multilinear intermediates (external)
-- [web] Domain reduction techniques for global NLP and MINLP optimization (external)
-- [web] A review and comparison of solvers for convex MINLP (external)
-- [web] Global optimization of mixed-integer nonlinear programs with SCIP 8 (external)
-- [web] Solving continuous and discrete nonlinear programs with BARON (external)
-- [web] Computability of global solutions to factorable nonconvex programs: Part I - Convex underestimating problems (external)
-- [web] BARON: A general purpose global optimization software package (external)
+- [web] \(\alpha\){BB}: A global optimization method for general constrained nonconvex problems (external)
+- [web] A global optimization method, \(\alpha\){BB}, for general twice-differentiable constrained {NLPs} -- {I}. {Theoretical} advances (external)
+- [web] Global minimum potential energy conformations of small molecules (external)
+- [web] Three enhancements for optimization-based bound tightening (external)
+- [web] {BARON}: A general purpose global optimization software package (external)
 - [web] A branch-and-reduce approach to global optimization (external)
-- [web] Convex extensions and envelopes of lower semi-continuous functions (external)
-- [web] Convexification and Global Optimization in Continuous and Mixed-Integer Nonlinear Programming: Theory, Algorithms, Software, and Applications (external)
-- [web] Global optimization of mixed-integer nonlinear programs: A theoretical and computational study (external)
-- [web] Exploiting integrality in the global optimization of mixed-integer nonlinear programming problems with BARON (external)
-- [web] Waechter & Biegler 2006 - Ipopt Implementation (external)
-  https://doi.org/10.1007/s10107-004-0559-y
-- [web] Forsgren, Gill & Wright 2002 - Interior Methods for NLP (external)
-  https://doi.org/10.1137/S0036144502414942
-- [web] Horst & Tuy 1996 - Global Optimization: Deterministic Approaches (external)
-  https://doi.org/10.1007/978-3-662-03199-5
-- [web] Belotti et al. 2009 - Branching and Bounds Tightening for MINLP (external)
-  https://doi.org/10.1080/10556780903087124
-- [web] A polyhedral branch-and-cut approach to global optimization (external)
-- [web] Smith & Pantelides 1999 - Spatial B&B for Nonconvex MINLPs (external)
-  https://doi.org/10.1016/s0098-1354(98)00286-5
-- [web] Kronqvist, Bernal & Grossmann 2020 - Regularized OA for Convex MINLP (external)
-  https://doi.org/10.1007/s10107-018-1356-3
-- [web] Grossmann 2002 - Review of MINLP and Disjunctive Programming (external)
-  https://doi.org/10.1023/A:1021039126272
-- [web] Lundell, Kronqvist & Westerlund 2022 - SHOT Solver (external)
-  https://doi.org/10.1007/s10898-022-01128-0
-- [web] Kronqvist, Lundell & Westerlund 2016 - Extended Supporting Hyperplane for MINLP (external)
-  https://doi.org/10.1007/s10898-015-0322-3
-- [web] Bonami et al. 2008 - Algorithmic Framework for Convex MINLP (Bonmin) (external)
-  https://doi.org/10.1016/j.disopt.2006.10.011
-- [web] Westerlund & Pettersson 1995 - Extended Cutting Plane for MINLP (external)
-  https://doi.org/10.1016/0098-1354(95)87027-X
-- [web] Kelley 1960 - Cutting Plane Method (external)
-  https://doi.org/10.1137/0108053
-- [web] Quesada & Grossmann 1992 - LP/NLP Branch and Bound (external)
-  https://doi.org/10.1016/0098-1354(92)80028-8
-- [web] Viswanathan & Grossmann 1990 - Penalty OA for MINLP (external)
-  https://doi.org/10.1016/0098-1354(90)87085-4
-- [web] Geoffrion 1972 - Generalized Benders Decomposition (external)
-  https://doi.org/10.1007/BF00934810
-- [web] Fletcher & Leyffer 1994 - Solving MINLPs by OA (external)
-  https://doi.org/10.1007/BF01581153
-- [web] Duran & Grossmann 1986 - OA Algorithm for MINLP (external)
-  https://doi.org/10.1007/BF02592064
+- [web] Exploiting integrality in the global optimization of mixed-integer nonlinear programming problems with {BARON} (external)
+- [web] Mixed-integer nonlinear optimization (external)
+- [web] Global optimization advances in Mixed-Integer Nonlinear Programming, {MINLP}, and Constrained Derivative-Free Optimization, {CDFO} (external)
+- [web] Interval analysis on directed acyclic graphs for global optimization (external)
+- [web] Global optimization problems and domain reduction strategies (external)
+- [web] The feasibility pump (external)
+- [web] A feasibility pump for mixed integer nonlinear programs (external)
+- [web] Raman & Grossmann 1994 - Logic-Based Integer Programming (external)
+  https://doi.org/10.1016/0098-1354(93)e0010-7
+- [web] Grossmann & Trespalacios 2013 - GDP Framework (external)
+  https://doi.org/10.1002/aic.14088
+- [web] Turkay & Grossmann 1996 - Logic-Based MINLP for Process Networks (external)
+  https://doi.org/10.1016/0098-1354(95)00219-7
+- [web] Tawarmalani & Sahinidis 2002 - Convex Extensions and Envelopes (external)
+  https://doi.org/10.1007/s10107-002-0308-z
+- [web] Sherali & Adams 1990 - RLT Hierarchy (external)
+  https://doi.org/10.1137/0403036
+- [web] Liberti & Pantelides 2003 - Convex Envelopes of Odd-Degree Monomials (external)
+  https://doi.org/10.1023/a:1021924706467
+- [web] Branching rules revisited (external)
+- [web] Learning to branch in mixed integer programming (external)
+- [web] Exact combinatorial optimization with graph convolutional neural networks (external)
+  https://arxiv.org/abs/1906.01629
+- [web] A computational study of search strategies for mixed integer programming (external)
+- [web] Baydin et al. 2018 - Automatic Differentiation in ML Survey (external)
+  https://jmlr.org/papers/v18/17-468.html
+- [web] Vielma 2015 - MIP Formulation Techniques (external)
+  https://doi.org/10.1137/130915303
+- [web] Anderson et al. 2020 - Strong MIP Formulations for Neural Networks (external)
+  https://doi.org/10.1007/s10107-020-01474-5
+- [web] Grimstad & Andersson 2019 - ReLU Networks as Surrogates in MILP (external)
+  https://doi.org/10.1016/j.compchemeng.2019.106580
+- [web] {SCIP}: solving constraint integer programs (external)
+- [web] {SCIP}: global optimization of mixed-integer nonlinear programs in a branch-and-cut framework (external)
+- [web] Enabling research through the {SCIP} Optimization Suite 8.0 (external)
+- [web] Grant, Boyd & Ye 2006 - Disciplined Convex Programming (external)
+  https://doi.org/10.1007/0-387-30528-9_7
+- [web] Burer & Letchford 2012 - Nonconvex MINLP Survey (external)
+  https://doi.org/10.1016/j.sorms.2012.08.001
+- [web] Fischetti & Jo 2018 - Deep Neural Networks and MILP (external)
+  https://doi.org/10.1007/s10601-018-9285-6
+- [web] Balas 1998 - Disjunctive Programming (external)
+  https://doi.org/10.1016/s0166-218x(98)00136-x
+- [web] MINLPLib - Mixed-Integer and Continuous Nonlinear Programming Library (external)
+  https://www.minlplib.org/
+- [web] MINLP.org - Mixed Integer Nonlinear Programming (external)
+  https://www.minlp.org/
+- [web] COIN-OR Couenne project page (external)
+  https://www.coin-or.org/Couenne/
+- [web] Disjunctive cuts for non-convex MINLP (external)
+  https://link.springer.com/chapter/10.1007/978-1-4614-1927-3_5
+- [web] Three ideas for a feasibility pump for nonconvex MINLP (external)
+  https://link.springer.com/article/10.1007/s11590-016-1046-0
+- [web] Feasibility-based bounds tightening via fixed points (external)
+  https://link.springer.com/chapter/10.1007/978-3-642-17458-2_7
+- [web] On convex relaxations of quadrilinear terms (external)
+  https://link.springer.com/article/10.1007/s10898-009-9484-1
+- [web] Extending a CIP framework to solve MIQCPs (external)
+  https://link.springer.com/chapter/10.1007/978-1-4614-1927-3_15
+- [web] Couenne (Wikipedia) (external)
+  https://en.wikipedia.org/wiki/Couenne
+- [pdf] Relaxations of factorable functions with convex-transformable intermediates (external)
+- [web] MAiNGO — McCormick-based Algorithm for MINLP Global Optimization (research notes) (external)
+  https://avt-svt.pages.rwth-aachen.de/public/maingo/
+- [pdf] Solving Integer Linear Programming with Parallel Tempering (external)
+- [pdf] Penalty Alternating Direction Methods for Mixed-Integer Optimization: A New View on Feasibility Pumps (external)
+- [pdf] A local branching heuristic for {MINLPs} (external)
+- [pdf] Experiments with a Feasibility Pump Approach for Nonconvex {MINLPs} (external)
+- [notebook] Structure-specific methods on hard MINLP models: what was measured (shareable)
+- [notebook] Phase equilibrium with UNIQUAC liquids: prices go stale when the best point improves (shareable)

@@ -1,0 +1,44 @@
+#+TITLE: Logarithmic Change of Variables
+#+FILETAGS: :method:lesson:geometric:
+
+* Logarithmic Change of Variables
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Products and powers of positive variables are convex in the logarithms of the variables.
+
+** When it applies
+
+Sizing and design laws such as areas, volumes and costs with exponents. =geometric= in the review, or nearly so.
+
+** What to do
+
+1. Put =x = exp(u)= for each positive variable. A term =c x^a y^b= becomes the exponential of a linear function.
+2. Sums of such terms with positive factors may be at most a single term. An equation between two single terms is linear.
+3. If a few rows do not fit, such as a difference of terms, keep those as the only nonconvex ones.
+4. The Rust solver does this by itself for a model that fits entirely; =log_space= is its option for one that does not.
+
+** Why it holds
+
+A sum of exponentials of linear functions is convex, and so is its logarithm.
+
+citet:boyd2007gp is a tutorial with many modeling tricks.
+
+** When it stops working
+
+Variables that can be zero or negative, and sums on the wrong side. Dividing by the largest term can repair the second.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 75 random geometric programs, a fifth of them without a solution: 69 for 62 proved in 10 s, in 4 to 15 % of the time of the earlier route.
+
+See also [[file:leave-out-the-side-that-does-not-matter.org][Equations That Matter on One Side]].
+
+bibliography:../../references.bib

@@ -1,0 +1,54 @@
+#+TITLE: Splitting a Diagonal off a Shared Quadratic
+#+FILETAGS: :method:lesson:on-off:quadratic:convex:few-linking-rows:
+
+* Splitting a Diagonal off a Shared Quadratic
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-diagonal-split-shared
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A convex quadratic over many switched variables hides a cost for each of them, and a well chosen diagonal part brings it out.
+
+** When it applies
+
+- Each continuous variable has its own switch, =0 <= x_i <= u_i y_i=, and a count or a price on the switches.
+- All of them meet in one convex quadratic =x'Qx=, in the objective or in a row.
+- The relaxation uses clearly more parts than the count allows, each with a switch far below 1.
+- The quadratic can be hidden: free variables =u = F x= and a sum of their squares. The review then says =separable= and =open-variables= about =u=, which is only another name for =F x=. Put =u= back first.
+
+** What to do
+
+1. Write =Q = R + D=, with =D= diagonal, not negative, and =R= positive semidefinite. Use =x_i^2 / y_i= in place of =x_i^2= on the part of =D=.
+2. Choose =D= with care, as it decides most of the gain. =lambda_min I= is the cheap test, and can look like a failure. The largest trace is better. Better still: weights =w_i = x_i^2 / y_i - x_i^2= from the last relaxation, a new =D= that maximizes =w'd=, and again. Keep the rows of all splits, and at the end mix them into one by their multipliers.
+3. Measure the root gap after each round. If half of it does not go, stop.
+4. For the bound of a node use the closed form. With multipliers =lam= of the quadratic row and =pi= of the budget, and any point =v=, the variables separate: what is left is one small problem per variable and the sum of the largest =K=.
+5. In a tree, stop the relaxation of a node as soon as it is sure that it cannot be closed, and split it. Fix switches by the same closed form.
+
+** Why it holds
+
+For =y_i= in 0 and 1 and =x_i <= y_i= the two forms are equal, so no solution is lost. Between 0 and 1 the new one is larger. =R= is replaced by its tangent at =v=, which lies below it because =R= is positive semidefinite. So any multipliers of the right sign give a valid bound, and a second program can check it in exact fractions.
+
+citet:frangioni2007 give the split and the largest trace, for a quadratic objective. They know no rule for weights. citet:zheng2014 find the diagonal that is best for the relaxation by a semidefinite program (read in the abstract only). The rounds above aim at the same without one, and the two have not been compared.
+
+** When it stops working
+
+- =Q= has little diagonal to give: few common factors and no part of its own for each variable. Then =D= is near 0.
+- The number of parts is hardly limited, or the relaxation uses no more than are allowed. Then there is no gap of this kind.
+- The solver cuts cones by planes. The cones =x_i^2 <= t_i y_i= make each node dear, and fewer nodes are then no gain in time. Leaving out the cones with small =d_i= loses the bound.
+- The default ends in seconds. The gain is then not worth a program.
+
+** Evidence
+
+The measurements are in citet:20270101-diagonal-split-shared.
+
+- Held :: a budget over 50 things, at most 10 of them, one dense risk row: root gap from 3.2 to 1.1 %, and 146 nodes for 2414. Time of a numpy tree 6 to 8 s, of the default 10 to 15 s.
+- Held :: 25 random models of the kind with 10 to 22 things: the values agree, 263 nodes for 3482. No time won to speak of.
+- Failed :: =D = lambda_min I=: a tenth of the root gap. The largest trace: a sixth.
+- Failed :: the split model in the tree that cuts cones by planes: a tenth of the nodes, and up to twice the time.
+
+See also [[file:write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]], [[file:price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]], [[file:semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]], [[file:outer-approximation.org][outer approximation]].
+
+bibliography:../../references.bib

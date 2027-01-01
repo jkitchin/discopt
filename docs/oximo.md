@@ -124,6 +124,23 @@ variable bounds (3)
   height (upper bound)
 ```
 
+## Why a solve does not end
+
+`translate` gives the solver's own model, and `native::debug::solve` solves that one with the
+{doc}`debugger <debugger>`. Here it only writes a trace, and `diagnose` says afterwards what held
+the search back: a cube of a difference whose variables have no bounds.
+
+```{literalinclude} ../crates/oximo-discopt/examples/stuck.rs
+:language: rust
+:start-at: "// The debugger takes"
+:end-before: "std::fs::remove_file"
+:dedent: 4
+```
+
+With the Python package, `discopt report run.jsonl --explain` makes a readable page of the same
+trace ({doc}`strategy`). Two bounds that follow from the model itself end this search at once; the
+example derives them.
+
 ## Options
 
 ```rust
@@ -154,6 +171,7 @@ cargo run --release -p oximo-discopt --example pooling
 | `what_if` | one model solved again with other data |
 | `prices_and_pool` | duals, and the five best solutions |
 | `infeasible` | which constraints contradict each other |
+| `stuck` | a search that does not end, and what it lacks |
 
 The crate's
 [README](https://github.com/jkitchin/discopt/blob/main/crates/oximo-discopt/README.md) has the

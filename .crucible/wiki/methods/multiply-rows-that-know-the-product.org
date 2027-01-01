@@ -1,0 +1,45 @@
+#+TITLE: Multiplying Rows That Know the Product
+#+FILETAGS: :method:lesson:two-sided-products:quadratic:
+
+* Multiplying Rows That Know the Product
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A row over one factor, multiplied by the other factor, tells the relaxation what each product alone does not say.
+
+** When it applies
+
+Flows through a pool or a splitter: proportions sum to one, or a balance holds for every share of a stream. The root bound is weak and the gap is spread over products of one variable.
+
+** What to do
+
+1. Look for linear rows over variables that stand in products with a common factor.
+2. Multiply the row by that factor. Where all of its products exist already, the new row is linear in them and costs nothing.
+3. Where they do not, add a variable for each path, from source to product, with linear rows only. The products that would define it are often not worth their cost.
+4. Check that a new row cuts off the point of the relaxation. Many hold already.
+
+** Why it holds
+
+A product of an equation with a variable holds for every solution. An inequality needs a factor that is not negative.
+
+Strong formulations of the pooling problem are compared by citet:alfaki2012.
+
+** When it stops working
+
+It is done for all rows and factors at once. That makes a model that is far too large. Only rows that read an existing product can cut.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 300 random pooling models with the quality as a variable: 295 for 258 proved, 7 for 53 with more than the root.
+- Failed :: every set of variables with a common factor: 98 million new columns on one model, none of which cut.
+
+See also [[file:hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]], [[file:split-what-closes-the-gap.org][Branching on What Closes the Gap]], [[file:mccormick-relaxations.org][mccormick relaxations]].
+
+bibliography:../../references.bib

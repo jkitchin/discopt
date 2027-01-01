@@ -1,0 +1,47 @@
+#+TITLE: First Points by Holding One Side of the Products
+#+FILETAGS: :method:lesson:two-sided-products:quadratic:no-incumbent:
+
+* First Points by Holding One Side of the Products
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+If the multiplied variables have two sides, holding one leaves a linear program that gives a point in milliseconds.
+
+** When it applies
+
+Products of proportions with flows, or of any two groups, and no point or a poor one. =two-sided-products= in the review, or the debugger has =no_incumbent=.
+
+** What to do
+
+1. Colour the multiplied variables so that the two in each product differ.
+2. Hold the side that has rows over its own variables alone, such as proportions that sum to one. The other side rarely gives a feasible program.
+3. Take the values to hold from the relaxation, and not from an even split.
+4. From there, steps with the products at their tangents in a trust region, a penalty on what the rows miss, and the side held again after each step. Keep the best point.
+5. Start again from the middle and from the ends of the held variables within what is still better than the best point.
+
+** Why it holds
+
+It gives points and no bound. Each of them is checked on the model.
+
+Turning between the two sides is a heuristic in citet:audet2004. Fixing variables so that the rest is linear is the idea of citet:berthold2014undercover.
+
+** When it stops working
+
+Three variables multiply each other in a ring, so there are no two sides. Simple turns between the sides stop early, often far from the optimum.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 27 large pooling models: a point on 27 for 2 after 30 s, 9 of them within 10 % of the best known.
+- Held :: 450 random pooling models: nodes fell from 49 to 11 where the root was not enough, as the better point makes the boxes smaller.
+- Failed :: turns between the two sides alone: stopped 5 to 37 % away, or did not move.
+
+See also [[file:climb-from-a-simpler-model.org][Starting Points from Simpler Models]], [[file:multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]], [[file:minlp-primal-heuristics.org][minlp primal heuristics]].
+
+bibliography:../../references.bib

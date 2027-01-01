@@ -1,0 +1,48 @@
+#+TITLE: More Time Does Not Move a Standing Bound
+#+FILETAGS: :method:lesson:any:bound-stalled:no-bound:caution:
+
+* More Time Does Not Move a Standing Bound
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods 20270101-phase-equilibrium-uniquac 20270101-phase-equilibrium-uniquaca
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Where the bound has not moved in thousands of nodes, the relaxation lacks something, and time does not bring it.
+
+** When it applies
+
+The report says that the bound did not move in the second half, or the debugger has =bound_stalled=. The best point is often the optimum already.
+
+** What to do
+
+1. Sort the case by what the numbers say:
+   - no bound at all: a variable without a range, or a linear program that does not finish;
+   - a bound that stands from the root on: a relaxation without some constraint that holds;
+   - a bound that stands while that of the tree, in the trace, is far below it and moves: it is from an earlier step that used the best point of that time. Solve again with the better point as the start, and with the same time limit;
+   - a bound that creeps: a good relaxation and too many parts, often from symmetry or from splits of the wrong variable;
+   - a good bound and no point: a matter of finding points.
+2. Take the loosest terms of the report. If each has a small gap and there are hundreds, treat them together (prices on the rows). If a few have it all, write these in another way.
+3. Write the smallest model of the same kind that shows the same. Work on that one.
+
+** Why it holds
+
+Splitting a range in two takes a term's gap down by a factor, but only for the variables that are split. A gap that sits in many variables at once needs a number of nodes that is exponential in them.
+
+** When it stops working
+
+The pace in the report says that the rest takes a few times as long. Then time is the cheapest way.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 192 open models of MINLPLib, 15 s each: four groups as above; for the first two no amount of nodes moved the bound.
+- Held :: phases linked by balances: the same bound to all digits at 30 s and 120 s, as it came from prices at the first local optimum; with the better point as the start the same solver proved it in 2 s, as long as the limit was 16 s or more. With 7 or 9 s it did not, as the step that does it has a third of the limit. citet:20270101-phase-equilibrium-uniquaca
+- Failed :: 17 open mixtures of the same form: a good start closed 7 of them, so look in the trace before. citet:20270101-phase-equilibrium-uniquac
+
+See also [[file:options-are-not-a-method.org][Solver Options Are Not a Method]], [[file:spatial-branch-and-bound.org][spatial branch and bound]], [[file:price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]], [[file:put-equal-things-in-order.org][Ordering Interchangeable Parts]], [[file:give-every-nonlinear-variable-a-range.org][Finding the Missing Ranges]].
+
+bibliography:../../references.bib
