@@ -2,6 +2,7 @@
 //! as they are needed, the best few solutions, a local solve, and why it is infeasible.
 
 use crate::cases::{with_names, Refusal, Search};
+use crate::conditions::Conditions;
 use crate::direct::{over, Direct, DirectOptions};
 use crate::kept::{Kept, Part, Places};
 use crate::linear;
@@ -227,18 +228,23 @@ impl Model {
         if at.model != self.id || at.edits != self.edits {
             return Err(ModelError::Outdated);
         }
-        let (Some(values), Some(full)) = (&at.values, &at.full) else {
-            return Err(ModelError::NoPoint);
-        };
+        let values = at.values.as_ref().ok_or(ModelError::NoPoint)?;
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let lowered = Lowered::new(base, logic, None).map_err(ModelError::NoFiniteBound)?;
-        // The point itself, with the choices the search made.
         let mut x: Vec<f64> = (places.columns.iter())
             .map(|&slot| values[slot].unwrap_or(0.0))
             .collect();
-        x.extend(full.get(x.len()..).unwrap_or_default());
-        let mut model = lowered.chosen(&x).ok_or(ModelError::NoPoint)?;
+        let chosen = if let Some(full) = &at.full {
+            // The point itself, with the choices the search made.
+            let lowered = Lowered::new(base, logic, None).map_err(ModelError::NoFiniteBound)?;
+            x.extend(full.get(x.len()..).unwrap_or_default());
+            lowered.chosen(&x)
+        } else {
+            // A best point is one of each choice that has it.
+            let rows = Vec::new();
+            Conditions { rows, logic }.applied(&base, &x)
+        };
+        let mut model = chosen.ok_or(ModelError::NoPoint)?;
         for (v, &x) in model.variables.iter_mut().zip(&x) {
             if v.var_type != VarType::Continuous {
                 v.var_type = VarType::Continuous;
