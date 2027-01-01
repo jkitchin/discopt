@@ -277,7 +277,7 @@ impl Lowered {
         let bounds = implied_bounds(base, deadline);
         let mut fits = vec![true; logic.len()];
         // Halved until the ones that do not are found.
-        let mut open = Vec::from([0..logic.len()]);
+        let mut open: Vec<_> = std::iter::once(0..logic.len()).collect();
         while let Some(part) = open.pop() {
             let items = &logic[part.clone()];
             if items.is_empty() || Self::written(base, items, &bounds, false, deadline).is_ok() {
