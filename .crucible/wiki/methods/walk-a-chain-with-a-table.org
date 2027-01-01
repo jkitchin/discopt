@@ -1,0 +1,48 @@
+#+TITLE: Dynamic Programming with Bounds Along a Chain
+#+FILETAGS: :method:lesson:chain:few-linking-variables:
+
+* Dynamic Programming with Bounds Along a Chain
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Along a chain whose stages hand on one or two numbers, dynamic programming with bounds gives a proof at a cost that is linear in the length.
+
+** When it applies
+
+A discretized process, a schedule or a multi-period plan in which each stage sees only the last one. =chain= in the review. The gap grows with the number of stages.
+
+** What to do
+
+1. Count what a stage hands on. One or two numbers are fine, three are a limit.
+2. Go backward. Keep a lower bound of the least cost to come as a function of that state, on a grid, with a rule for what lies between: the function may be concave, convex, monotone or homogeneous.
+3. If the states are linear for given controls, the cost to come is the least of linear functions. So it is concave, and chords lie below it. If there is no constant, it depends on the direction of the state alone.
+4. Put intervals of the control in place of values, and bound the curvature in between.
+5. Rows over all stages get the price they have at the best point.
+6. The best controls by the table are a start for a local solve.
+
+** Why it holds
+
+Each step is a valid lower bound of a minimum over all controls, so the value at the first stage is a bound for the model. Errors are of second order in the grid.
+
+That the cost to come is the least of finitely many linear functions, and how to use it, is known from partially observable Markov processes citep:smallwood1973.
+
+** When it stops working
+
+A row over all stages has a duality gap: it has to be a state. States that are not linear in the last ones need their own rule between the points of the grid.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: catalyst mixing, 100 to 800 stages with two states: proved in 0.5 to 6 s; listed bounds were 38 to 3,000 % off.
+- Held :: 80 random chains of nine kinds: 73 for 59 proved within 6 s, no bound past a point.
+- Failed :: hanging chain with one length over all stages: a price on the length leaves 8 % open.
+
+See also [[file:eliminate-where-few-variables-meet.org][Variable Elimination for 0/1 Polynomials]], [[file:bound-the-ratios-of-neighbours.org][Bounding the Ratios of Neighbours]].
+
+bibliography:../../references.bib

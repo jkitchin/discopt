@@ -1,0 +1,46 @@
+#+TITLE: Variable Elimination for 0/1 Polynomials
+#+FILETAGS: :method:lesson:pure-binary:low-width:
+
+* Variable Elimination for 0/1 Polynomials
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A polynomial in 0/1 variables is solved by removing one variable after the other, if each meets few when it goes.
+
+** When it applies
+
+All variables are 0/1, there are no rows or they can be put into the objective, and the graph of the products is long or sparse. =low-width= in the review gives the width.
+
+** What to do
+
+1. Find an order by least degree or least fill, or along the layers of the problem. Take the best of several.
+2. For each variable, make a table over the neighbours that are left: the better of its two values for each of their choices.
+3. The cost is two to the width, in time and memory. Up to about 30 is possible in compiled code.
+4. Keep only the tables at the starts of parts, and do each part again for the choices. Memory falls a lot.
+5. With integer coefficients, count in integers. The answer is then exact.
+
+** Why it holds
+
+Each step is an exact minimum over one variable.
+
+The algorithm is described for polynomials by citet:crama1990 and in general as bucket elimination by citet:dechter1999.
+
+** When it stops working
+
+The width is above 30, or a row goes over all variables. Such a row can be a counter that is carried as one more state.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: tournament scheduling as a quadratic polynomial, 40 to 50 teams: exact in 2 to 107 s; no bound had closed them before.
+- Held :: 112 unconstrained 0/1 models: 71 for 65 proved at 10 s, none lost.
+
+See also [[file:fix-signs-where-all-variables-meet.org][Fixing Signs for Dense 0/1 Polynomials]], [[file:walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]].
+
+bibliography:../../references.bib

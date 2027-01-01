@@ -999,3 +999,37 @@ fn the_best_point_fills_in_what_the_relaxation_leaves_open() {
     assert!((found.objective.unwrap() - best).abs() < 1e-7, "{found:?}");
     assert!(found.nodes <= 5, "{} nodes", found.nodes); // 23 without this
 }
+
+/// `max x - 0.01 b` with `x + f y^2 / (z + e) <= 1` and `z <= b`. At `b = 0` the second term is
+/// `f / e`, 1e-3 here, however small `f` is. The LP does not see a factor below 1e-10 beside 1, and
+/// without a column for the whole term the search took back its bound.
+#[test]
+fn a_term_with_a_factor_too_small_for_the_lp_counts() {
+    let mut checks = 0;
+    for f in [1e-9, 1e-10, 1e-11, 1e-12] {
+        for shared in [false, true] {
+            let e = 1e3 * f;
+            let mut m = Model::new();
+            let x = m.add_var(Continuous, 0.0, 2.0).unwrap();
+            let y = m.add_var(Continuous, 1.0, 2.0).unwrap();
+            let z = m.add_var(Continuous, 0.0, 1.0).unwrap();
+            let b = m.add_var(VarType::Binary, 0.0, 1.0).unwrap();
+            let term = || y.pow(2.0) / (z + e);
+            m.add_constraint(-INF, x + f * term(), 1.0).unwrap();
+            m.add_constraint(-INF, z - b, 0.0).unwrap();
+            if shared {
+                // It holds everywhere, and the same term has the factor 1 in it.
+                m.add_constraint(-INF, term() + x, 5.0 / e).unwrap();
+            }
+            m.set_objective(ObjectiveSense::Maximize, x - 0.01 * b)
+                .unwrap();
+            let found = m.solve().unwrap();
+            assert_eq!(found.status, SolveStatus::Optimal, "{f} {shared} {found:?}");
+            let (value, bound) = (found.objective.unwrap(), found.bound.unwrap());
+            assert!((value - 0.999).abs() < 2e-6, "{f} {shared} {value}");
+            assert!(bound >= 0.999 - 1e-9 && bound < 0.9992, "{f} {bound}");
+            checks += 1;
+        }
+    }
+    assert_eq!(checks, 8);
+}

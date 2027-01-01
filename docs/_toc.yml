@@ -88,6 +88,7 @@ parts:
       - file: debugger
       - file: notebooks/debug_stuck_solve
       - file: notebooks/interactive_debugger
+      - file: strategy
   - caption: Solver Backends
     chapters:
       - file: notebooks/qp_solver

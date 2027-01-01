@@ -1,0 +1,50 @@
+#+TITLE: Starting Points from Simpler Models
+#+FILETAGS: :method:lesson:no-incumbent:
+
+* Starting Points from Simpler Models
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods 20270101-phase-equilibrium-uniquac
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A hard model is best started from the solution of a simpler one next to it.
+
+** When it applies
+
+There is no feasible point, or local solves end at poor ones or do not converge.
+
+** What to do
+
+Go up one step at a time, and give each solution to the next as =initial_solution=:
+1. The relaxation: without integers, with a term at its tangent, with equations as inequalities and a penalty.
+2. Part of it fixed: the integers rounded and the rest solved, one side of the products held, one scenario or one period.
+3. Smaller: fewer stages, a coarser grid, half of the customers. Interpolate or repeat to get a start for the full one.
+4. Continuation: a parameter that goes from an easy value to the real one, each solve from the last point.
+5. Scale: variables near 1, as a local solver sees only numbers.
+Check every point on the real model with =verify_point=. Keep the best, and the steps that gave it.
+
+** Why it holds
+
+It gives points and no bound. A relaxation gives both: its optimum is a bound as well.
+
+Continuation is the subject of citet:allgower2003. The feasibility pump citep:bonami2009 climbs between the relaxation and the integers.
+
+** When it stops working
+
+The simpler model has its solution somewhere else, as when the switched-off parts decide. More random starts are the cheap control: run as many as take the same time.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 27 large pooling models: from the relaxation by steps on its tangents, with one side held after each: a point on 27, where local solves from the middle of the box had 2.
+- Held :: gas networks with many integers: a dive that fixes the integers of the relaxation one by one: 13 of 20 proved in 30 s, for none before.
+- Held :: phase equilibrium: the block that goes below 0 at the prices of a poor point was the missing part of the best one. citet:20270101-phase-equilibrium-uniquac
+- Failed :: the same gas networks: all integers of the relaxed model fixed at once: none of 10 such choices left a rest with a point.
+
+See also [[file:feasibility-pump.org][feasibility pump]], [[file:hold-one-side-of-the-products.org][First Points by Holding One Side of the Products]], [[file:minlp-primal-heuristics.org][minlp primal heuristics]].
+
+bibliography:../../references.bib

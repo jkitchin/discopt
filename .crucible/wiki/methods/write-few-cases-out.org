@@ -1,0 +1,45 @@
+#+TITLE: Enumerating Cases and Convex Hulls of Switches
+#+FILETAGS: :method:lesson:few-cases:on-off:linear-after-fixing-integers:
+
+* Enumerating Cases and Convex Hulls of Switches
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods 20270101-diagonal-split-shared
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+If the integers have few combinations, or each switch has two clean sides, treat the cases and not the relaxation between them.
+
+** When it applies
+
+Up to some thousands of combinations remain after the rows are used, or 0/1 variables multiply continuous functions with large constants.
+
+** What to do
+
+1. Count what is left when the rows are used. If each case takes milliseconds, solve all of them, and skip those whose relaxation is worse than the best.
+2. For switches, give each side its own copy of the variables, and multiply every bound and every row by the switch. That is the convex hull of both sides for convex constraints.
+3. Where a convex cost is switched on, use its perspective: =y f(x / y)=. It is much tighter than a large constant. If the switched variables share one quadratic, no one has a cost of its own: split a diagonal off first.
+4. Compute each large constant from the ranges, and never guess it.
+
+** Why it holds
+
+Enumeration is complete. The copies give the hull of two convex sets.
+
+The hull of a union of convex sets by copies of the variables is due to citet:ceria1999.
+
+** When it stops working
+
+The switched cost is not a sum over the switches: step 3 then has nothing to work on until it is split. Many switches share variables: the copies then make the model several times as large. Compare both forms on a small case.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: power lines that can be switched: the hull of both sides closed the root gap to 0.1 % and less, where a product with the switch gave no bound.
+- Held :: one dense quadratic over 50 switched variables, perspective on a diagonal part: root gap from 3.2 to 1.1 % citep:20270101-diagonal-split-shared.
+
+See also [[file:split-a-diagonal-off-a-shared-quadratic.org][Splitting a Diagonal off a Shared Quadratic]], [[file:semidefinite-relaxation-of-a-network-of-quadratics.org][Semidefinite Bounds for Quadratic Networks]], [[file:../concepts/big-m-formulations.org][big m formulations]], [[file:../concepts/generalized-disjunctive-programming.org][generalized disjunctive programming]].
+
+bibliography:../../references.bib

@@ -1,0 +1,30 @@
+#+TITLE: A diagonal split of a shared quadratic with switches
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T14:16:18+00:00
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+* Structure, method, and what I expected
+
+A model of the kind: put a budget into at most K of n things, most return, with one convex limit on the risk. 50 things, K = 10, one dense quadratic, 50 switches. The file hides the quadratic: it has free variables u = F x and the row sum u^2 <= s2, so no single x_i has a cost of its own.
+
+Method: write Q = F'F as R + D, with D diagonal and not negative and R positive semidefinite. Use x_i^2 / y_i in place of x_i^2 on the part of D. The textbook choice is D = lambda_min I; citet:frangioni2007 take the D of largest trace. I expected the largest trace to be enough. It was not.
+
+A second step: with multipliers lam for the risk row, pi for the budget and any point v, the dual is closed: pi + lam (s2 + v'Rv) + the K largest g_i, where g_i is the maximum of c_i x - lam d_i x^2 over 0 <= x <= 1. Every node of a tree is closed by this formula, and it can be checked in exact fractions.
+
+* What was measured
+
+discopt 0.19.1.dev0, 4 shared processors, load 2 to 5. The control was the default solve.
+
+- The report said at the start that the default does not finish in 30 s. Here it did, each time: 10 to 15 s, 2414 nodes, relative gap 4.4e-5. With gap_tolerance=1e-6: 10.2 s, 2387 nodes. With 120 s: the same run.
+- Root gap, relative to the best value: no split 3.18 %. D = lambda_min I 2.9 %. Largest trace 2.65 %. Weights w_i = x_i^2 / y_i - x_i^2 from the last relaxation, one more split per round, all rows kept: 2 splits 1.87 %, 5 splits 1.29 %, 13 splits 1.13 %. The splits mixed by the multipliers of their rows into ONE split: the same bound to 1e-6.
+- Tree in numpy with one mixed split (8 rounds): 146 nodes, 6 to 8.5 s, relative gap 3.9e-6. The first version took 177 nodes and 12.6 s, no better than the default. What helped was to stop a node early that cannot be closed.
+- Second program, exact fractions, its own reader of the file: 551 leaves, all choices covered, same bound. 14 s.
+- 25 random models with 10, 15 and 22 things: no value differs, 3 infeasible in both, nodes 3482 for the default and 263, seconds 19 and 15.
+- Failed: the split model given to discopt with cones x_i^2 <= t_i y_i. 245 nodes, 20.5 s, so a tenth of the nodes and nearly twice the time. Only cones with d_i > 0.01: 291 nodes, 12.1 s. Only d_i > 0.03: open after 25 s.
+- Failed: written as x_i^2 / (y_i + 1e-6): no bound in 30 s, route "none".
+- Failed: a barrier on s2 - sum d x^2 / y stalls at the edge of the risk row, and its bounds were valid and useless. With tau_i >= x_i^2 / y_i and -log(tau y - x^2) it converged.
+- SCIP 10.01 on the model as given: 12.5 s, 1064 nodes, the same value.
+
+* What it means, and where I would not use it
+
+The bound of a shared quadratic with switches gets much better by a split, and the choice of D is most of it. It pays in nodes at once, and in time only if the relaxation of a node is cheap. Where the default already takes seconds I would not build it. I do not know how it does for more things, as only one large size was tried. With K near n there is nothing to win. If Q has a small smallest eigenvalue and no large diagonal part (few factors and no noise of its own per thing), D is near 0, and so is the gain.

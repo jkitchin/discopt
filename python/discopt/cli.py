@@ -4,6 +4,8 @@ Usage:
     discopt about
     discopt test
     discopt solve model.nl [--profile NAME] [--time-limit S] [--json] [--sol] ...
+    discopt review model.nl               # the structure a special method could use
+    discopt report model.nl [--explain]   # the solution, or where the solve is stuck
     discopt daemon {serve|stop|status}    # warm solve daemon (auto-spawned by solve)
     discopt convert input.gms output.nl
     discopt install-skills [--project-scope] [--dev] [--force]
@@ -35,6 +37,8 @@ import platform
 import shutil
 import sys
 from pathlib import Path
+
+from discopt._strategy_cli import add_parsers
 
 
 def _version() -> str:
@@ -90,6 +94,8 @@ def _cmd_about(_args):
         "jax",
         "jaxlib",
         "highspy",
+        "pyscipopt",
+        "gurobipy",
         "cyipopt",
         "litellm",
         "mcp",
@@ -111,6 +117,10 @@ def _cmd_about(_args):
         except importlib.metadata.PackageNotFoundError:
             ver = "not installed"
         print(f"    {name}: {ver}")
+
+    print("  Programs on the path:")
+    for name in ("discopt-solver", "scip", "gurobi_cl", "baron", "gams"):
+        print(f"    {name}: {shutil.which(name) or 'not found'}")
 
 
 def _cmd_test(_args):
@@ -704,6 +714,8 @@ _BUILTIN_COMMANDS = frozenset(
         "upgrade-model",
         "install-skills",
         "mcp",
+        "review",
+        "report",
         "help",
     }
 )
@@ -882,6 +894,8 @@ def main():
         "take longer, or end without a proof of optimality.",
     )
     p_mcp.set_defaults(func=_cmd_mcp)
+
+    add_parsers(subparsers)
 
     # Plugin subcommands can pull heavy optional deps
     # (e.g. ``discopt.doe.cli`` ~0.4 s: streamlit/pandas), so register them

@@ -44,6 +44,7 @@ You are the generalist. Hand a question to the specialist that owns it (all in t
 |---|---|
 | Modeling API, GDP, indicator/big-M constraints | `modeling-expert` |
 | Spatial B&B, NLP-BB, statuses, gap semantics | `minlp-solver-expert` |
+| One hard problem that a default solve leaves open: find a way, or a new algorithm | `minlp-strategy-expert` |
 | A relaxation, envelope or cut for a term | `convex-relaxation-expert` |
 | "Is this convex?" | `convexity-detection-expert` |
 | FBBT, OBBT, probing (`crates/discopt-core/src/presolve/`) | `presolve-expert` |

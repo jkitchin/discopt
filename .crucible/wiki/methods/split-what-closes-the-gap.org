@@ -1,0 +1,46 @@
+#+TITLE: Branching on What Closes the Gap
+#+FILETAGS: :method:lesson:two-sided-products:linear-after-fixing:same-variable:same-term:
+
+* Branching on What Closes the Gap
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Split the few variables after which the rest is linear, and let trial splits say which these are.
+
+** When it applies
+
+The tree takes many nodes at a small gap, and nearly all splits are of variables of one kind. The debugger has =same_variable= or =bound_stalled=, and the review has =linear-after-fixing=.
+
+** What to do
+
+1. See in the trace what is split, and what the bound gained from it.
+2. Name the smallest set of variables whose values leave a linear program. These are the candidates.
+3. Solve both children of a few candidates before the first split, and compare the gains in the bound and not per unit of the variable.
+4. Write the model so that the others need no split: put the definition of a helper variable into the terms.
+
+** Why it holds
+
+Only the order of the splits changes, so every bound stays valid.
+
+Trial splits for nonconvex models are part of reliability branching in citet:belotti2009branching.
+
+** When it stops working
+
+Both factors have to be split, as when the best point is in the middle of all ranges. Trials cost linear programs: limit them to a share of the work.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 36 pooling models that branch: 294 for 2,133 nodes.
+- Held :: 249 models of MINLPLib that take more than one node: 69,401 for 80,692 nodes where both have a proof, 85 proved either way.
+- Failed :: always the side of the proportions: 635 nodes for 175 on a model with its best point in the middle.
+
+See also [[file:branch-variable-selection.org][branch variable selection]], [[file:multiply-rows-that-know-the-product.org][Multiplying Rows That Know the Product]].
+
+bibliography:../../references.bib

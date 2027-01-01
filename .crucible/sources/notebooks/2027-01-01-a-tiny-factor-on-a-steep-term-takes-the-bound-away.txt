@@ -1,0 +1,13 @@
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T15:59:43+00:00
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+#+TITLE: A Tiny Factor on a Steep Term Takes the Bound Away
+
+Question: why does a convex model with terms x^2/(y + 1e-6) and a linear objective have no bound after 451 nodes?
+
+- Held :: a linear program does not see an entry of 1e-11 beside 1, and the term it stands at can be 1e6 or more, so a solver that checks its proofs has to drop every bound. With the factor inside the term (a power of 2, so nothing is rounded) the same model has a bound from its first node.
+- Held :: models with factors of 1e-9 to 1e-12: 8 of 8 proved in 3 nodes. Before, the four smallest were open after 12,000 to 41,000 nodes.
+- Failed :: the first guess, slopes of 1e7 beside 1e-4 in one column. A print of the entry that failed the check showed the factor.
+
+To see it from outside: no bound though the queue of nodes gets empty, and a warning in the log of discopt. By hand: scale the unit of the small variable, or write the constraint with a variable of its own for the whole term with its factor.

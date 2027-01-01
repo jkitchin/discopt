@@ -1,0 +1,45 @@
+#+TITLE: Ordering Interchangeable Parts
+#+FILETAGS: :method:lesson:symmetric:identical-blocks:narrow-nodes:
+
+* Ordering Interchangeable Parts
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Equal machines, trucks or clusters make each solution appear many times, and an order among them leaves one.
+
+** When it applies
+
+Parts that can be exchanged without a change of the objective. The bound creeps although it is good, and the open nodes look alike. =symmetric= or =identical-blocks= in the review.
+
+** What to do
+
+1. Say what may be exchanged, and prove it on the data: equal costs, limits and bounds, also the bounds of helper variables.
+2. Order the copies by one number, such as the load or the smallest index that is assigned.
+3. Or fix: the first item goes to the first copy, the second to one of the first two.
+4. Or change the variables: count how many copies have each pattern, and leave out which. That is branch and price.
+5. Use one of these at a time. Two orders together can cut off all solutions.
+
+** Why it holds
+
+Every solution can be relabelled to one that keeps the order, with the same value.
+
+citet:margot2010 surveys symmetry in integer programming, and citet:ostrowski2011 branch on orbits.
+
+** When it stops working
+
+The copies differ in some small number. A wrong order cuts off the optimum and nothing shows it: compare with a full enumeration on small random models.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: assignment to 4 equal clusters with a convex objective: 652 for 5,476 nodes with six binaries fixed by this argument, and the bounds of the helper variables made equal first.
+
+See also [[file:branch-variable-selection.org][branch variable selection]], [[file:write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]].
+
+bibliography:../../references.bib
