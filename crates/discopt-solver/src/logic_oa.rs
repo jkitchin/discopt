@@ -246,8 +246,8 @@ impl<'a> Master<'a> {
         let mut best: Option<(f64, Vec<f64>)> = None;
         if let Some((v, x)) = first.point {
             if search.worst(&search.nothing(), &x).is_none() {
-                let unbounded = first.status == SolveStatus::Unbounded;
-                if unbounded || search.open_groups(&search.nothing()).is_empty() {
+                // A direction without an end may leave the cases that this point is in.
+                if search.open_groups(&search.nothing()).is_empty() {
                     return done(&run, first.status, bound, Some((v, x)));
                 }
                 best = Some((v, x.clone()));
