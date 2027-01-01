@@ -137,6 +137,11 @@ print("\n".join(trace.run("viz terms").output))   # any debugger command works o
 `debug_start`, `debug_command` and `debug_viz` do the same in a live solve; in Claude Code
 `/debug` guides through it. Details: `docs/debugger.md` and `docs/mcp.md` in the repository.
 
+At a shell, `discopt report model.nl --explain` does this and writes a page: the solution, or
+where the solve is stuck, or the constraints that contradict each other. `discopt review model.nl`
+names the structure that a special method could use. For a model that stays open, the agent
+`minlp-strategy-expert` goes on from there.
+
 ## Models made of pieces
 
 When a model is several hard pieces tied by a few linear rows (bins, cutting patterns,

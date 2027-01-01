@@ -1,0 +1,44 @@
+#+TITLE: Bounding the Ratios of Neighbours
+#+FILETAGS: :method:lesson:chain:quadratic:
+
+* Bounding the Ratios of Neighbours
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Rows of products of neighbours bound their ratios, and ratios multiply along a chain.
+
+** When it applies
+
+Each row has products of two of three neighbouring variables, all of them positive. Bound tightening on the products does nothing.
+
+** What to do
+
+1. Divide each row by one of its products so that every other term is a ratio of two neighbours.
+2. Carry an interval for each ratio, and tighten from row to row. A first ratio with a bound is needed, often at an end.
+3. Multiply along the chain: that bounds the variables themselves.
+4. If the objective wants every variable at the same side, these bounds are already the proof. If not, they make the boxes smaller.
+
+** Why it holds
+
+A ratio sees that two variables move together. An interval for each of them does not.
+
+** When it stops working
+
+The objective pulls both ways, or a variable can be zero.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: largest cam outline, 100 to 800 angles: proved at the root in under 0.5 s; the tree had 12 to 22 % open.
+- Held :: 40 random chains: 36 for 31 proved within 6 s, none lost.
+- Failed :: smallest outline with one given radius, and sequences with a given sum: nothing gained.
+
+See also [[file:bound-tightening.org][bound tightening]], [[file:walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]].
+
+bibliography:../../references.bib

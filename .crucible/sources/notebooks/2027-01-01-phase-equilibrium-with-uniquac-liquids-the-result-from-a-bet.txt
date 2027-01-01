@@ -1,0 +1,21 @@
+#+TITLE: Phase equilibrium with UNIQUAC liquids: the result from a better start needs a long enough time limit
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T14:19:05+00:00
+#+AMENDS: 20270101-phase-equilibrium-uniquac
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+* What is amended
+The record says that the unchanged default proves the model in 2 to 3 s once it gets the better point as its start. It does not say that these runs had a limit of 30 s. That matters.
+
+* What was measured
+The same model, the same point as =initial_solution=, the default tolerance, on the same machine with other jobs (load about 4), 2027-01-01. The time limit is the only difference.
+
+- 7 s: open in 4 of 4 runs, with bounds from -267 to -238.
+- 9 s: open in 1 of 1.
+- 12 s: open in 2 of 3, proved in 1.8 s in the third.
+- 16, 20 and 30 s: proved in 6 of 6, in 2.0 to 2.4 s.
+
+The step that prices the phases may take a third of the time limit (=SHARE= in =crates/discopt-solver/src/linked.rs=), and its parts take shares of that. So with a short limit it stops before it has proved anything, although the whole proof takes 2 s with a long one.
+
+* What it means
+A run with a short limit is not the beginning of a run with a long one. An idea that is judged at a shorter limit than the one that counts can look useless and is not. The test of the same start on random mixtures in the amended record had 8 s for each, so its count of 7 in 17 is a count for that limit.

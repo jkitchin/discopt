@@ -1,0 +1,54 @@
+#+TITLE: Pricing the Rows Between Blocks
+#+FILETAGS: :method:lesson:few-linking-rows:independent-blocks:
+
+* Pricing the Rows Between Blocks
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods 20270101-phase-equilibrium-uniquac 20270101-solver-prices-again
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+Prices on the few rows between blocks leave small problems, if each of these can be closed.
+
+** When it applies
+
+Without a few linear rows the model falls into parts of few variables each. =few-linking-rows= in the review.
+
+** What to do
+
+1. Take the multipliers of the linking rows at the best point, by weighted least squares if the local solver gives none. Column generation from zero takes many rounds to get there.
+2. Solve each block with the priced objective to a proof. Ask first whether one of them closes at all: this is the entry experiment, and it takes one solve.
+3. If a block goes below its value at the best point, the prices are those of a point that is not the best. Put a little of the minimizer of that block into the point and let the others make room in the linking rows, by their sizes first where a block has no scale. For a small enough amount the model costs less. Start a local solve there, with the multipliers as they are and a small barrier, as it goes back to the old point otherwise. Then take the prices again.
+4. Add up. If the gap is open with the best point, improve the prices for a fixed share of the time, and then give the bound to the tree.
+5. Equal blocks are solved once. For packing problems of this kind use branch and price.
+
+** Why it holds
+
+Weak duality: any prices with the right signs give a bound. With the best prices it is at least as good as that of the linear relaxation, and often no better. The prices of a worse local optimum can give much less, and a solver that prices once keeps that bound. discopt did so until January 2027; it prices again from every better point now.
+
+For phases in equilibrium this is the tangent plane criterion of citet:michelsen1982, and its Lagrangian dual (citet:mitsos2007, read in the abstract only). Lagrangian relaxation in general is described by citet:geoffrion1974, and column generation inside a tree by citet:barnhart1998.
+
+** When it stops working
+
+The blocks need more copies than the model has: the best mixture of the block solutions uses one kind of block three times and the model has two. The gap is then real at all prices, and the prices of the best point can be far from the best prices. To tell, solve the linear program over the prices on a grid of block solutions, and count what it mixes.
+
+The blocks are themselves hard, or their gap is on a whole ray (as with functions without a scale). For blocks of any kind this is not a general method.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: phase equilibrium, 3 phases linked by balances: proved in under a second at the multipliers of the best point, where the tree had more than half of the value open.
+- Held :: one gas and two equal liquids, three balances: closed in 0.4 s by prices, repair from the block below 0, and prices again; the solver had priced at its first point only and stood at 3 % from 30 s to 120 s. citet:20270101-phase-equilibrium-uniquac
+- Held :: 30 random mixtures of that form: closed 28 for 13 within 8 s, no value differs. citet:20270101-phase-equilibrium-uniquac
+- Held :: 130 mixtures of 2 or 3 components, 6 s each: 128 proved when prices are taken again from a better point, 77 when they are taken once. citet:20270101-solver-prices-again
+- Failed :: starts of a local solve that break the linking rows, 27 of 27: the block went back to where it was. citet:20270101-solver-prices-again
+- Failed :: one of these 30 needs three liquids where the model has two: 3e-4 open at the best prices. citet:20270101-phase-equilibrium-uniquac
+- Failed :: 72 open models with blocks of 2 to 30 variables: better than the tree on 1 of 72 by column generation for 20 s.
+- Failed :: 91 models of MINLPLib and 21 of MIPLIB with blocks: Dantzig-Wolfe closed nothing of the root gap on the median one, and most of it on a few.
+
+See also [[file:price-every-row-of-a-separable-model.org][Pricing Every Row of a Separable Model]], [[file:search-only-the-far-ends-of-a-function-without-a-scale.org][Homogeneous Functions: Search Only the Far Faces]].
+
+bibliography:../../references.bib

@@ -24,7 +24,7 @@ Model.solve()  -->  Python orchestrator  -->  Rust solver (crates/discopt-solver
                       spatial B&B in Python, AMP, ...
 ```
 
-**Rust solver** (`crates/discopt-solver`): the whole solve of an LP, MILP, NLP or MINLP without Python. `Model.solve()` asks it first ({ref}`choosing-the-engine`), and it is a command of its own for model files, {doc}`discopt-solver <discopt_solver>`. {doc}`Its debugger <debugger>` shows what holds a slow solve back.
+**Rust solver** (`crates/discopt-solver`): the whole solve of an LP, MILP, NLP or MINLP without Python. `Model.solve()` asks it first ({ref}`choosing-the-engine`), and it is a command of its own for model files, {doc}`discopt-solver <discopt_solver>`. {doc}`Its debugger <debugger>` shows what holds a slow solve back. For a model that stays open or has no solution there are reports and an agent: {doc}`strategy`.
 
 **Rust core** (`crates/discopt-core`): Expression IR, Branch & Bound tree (node pool, branching, pruning), the spatial and convex searches, the MILP engine, in-house primal/dual simplex with a sparse LU basis (a Rust port of HiGHS's `HFactor`), .nl file parser, FBBT/presolve (interval arithmetic, probing, Big-M simplification).
 

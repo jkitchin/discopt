@@ -1,0 +1,18 @@
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T15:59:43+00:00
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+#+TITLE: The Solver Prices Again From a Better Point
+
+Question: how is a better point found when a block costs less elsewhere at the prices of the best one, and does pricing again then close phase equilibrium models without help?
+
+Measured with the Rust solver of discopt on 120 random mixtures (NRTL, UNIQUAC, Redlich-Kister; 2 or 3 components, 2 or 3 phases) and ex6_2_5 to ex6_2_14 of MINLPLib, 6 s each.
+
+- Held :: look at each block for a few nodes, put a little of the cheaper one into the point, let the others make room, start a local solve there with the multipliers and a small barrier, price again: 127 or 128 of 130 proved (four runs), for 77 when it priced once. No bound beyond a point in 780 comparisons.
+- Held :: in four of them the earlier best point was a local optimum; one had it for 27 s.
+- Failed :: a start that breaks the balances: 27 of 27 local solves took the block back to where it was.
+- Failed :: a start that keeps the balances, with the usual barrier of an interior point solver: it left a better point for the old one.
+- Failed :: room from all other blocks in proportion: no better point where two phases are the same and one of them is replaced. Change the sizes of whole blocks first; for a function without a scale that costs nothing.
+- Left :: one model stays 0.06 % open: an amount next to its upper end, which its balance gives anyway, makes the multiplier of that balance a little wrong.
+
+The record with the numbers is docs/dev/performance/3046-prices-again.md in the repository of discopt.

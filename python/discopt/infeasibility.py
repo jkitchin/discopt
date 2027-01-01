@@ -26,7 +26,7 @@ from __future__ import annotations
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -243,6 +243,92 @@ def _guards_for_probe(model: "Model", rows: list[Constraint]) -> Iterator[None]:
             setattr(model, attr, records)
 
 
+#: What a row may be missed by, beside its right side, where a point shows that a system has a
+#: solution: the relative tolerance of the repository.
+_MISS = 1e-4
+
+#: How far beyond the largest finite bound :func:`_has_a_small_solution` looks.
+_NEAR = 1e3
+
+
+def _verdict(model: "Model", time_limit: float) -> tuple[bool, bool]:
+    """Whether ``model`` has no solution, and whether that is known, by up to three solves.
+
+    The default solve leaves a nonlinear model with a constant objective to routes that end at
+    the first point (#2925). They are quick where there is one. Where there is none, and a bound
+    was dropped, they took seconds or the whole limit for what the Rust solver proves in 0.1 s
+    (#3046). So that one is asked first, with half of the time.
+    """
+    from discopt import _rust
+    from discopt._relax.problem_classifier import ProblemClass, classify_problem
+
+    end = time.perf_counter() + time_limit
+
+    def left() -> float:
+        return max(0.0, end - time.perf_counter())
+
+    linear = classify_problem(model) in (ProblemClass.LP, ProblemClass.MILP)
+    if not linear and hasattr(_rust, "solve_model_py"):
+        try:
+            first = model.solve(time_limit=0.5 * left(), solver="rust")
+        except ValueError:
+            pass  # It does not take the model. What is wrong with one the next solve says too.
+        else:
+            if first.status == "infeasible":
+                return True, True
+            if first.x and (_is_a_solution(model, first.x) or _has_a_small_solution(model, left())):
+                return False, True
+    result = model.solve(time_limit=left())
+    status = getattr(result, "status", "error")
+    if status == "infeasible":
+        return True, True
+    # Any other status, or a point that only its size makes acceptable, decides nothing.
+    return False, status in ("optimal", "feasible") and _is_a_solution(model, result.x)
+
+
+def _has_a_small_solution(model: "Model", time_limit: float) -> bool:
+    """Whether the Rust solver finds a solution with values near those of the finite bounds.
+
+    For a system whose first point was too large to be judged. A solution in a smaller box is one
+    of the system as well, and that there is none in it says nothing.
+    """
+    declared = [(v, v.lb, v.ub) for v in model._variables]
+    ends = np.abs(np.concatenate([np.ravel(e) for _, lb, ub in declared for e in (lb, ub)]))
+    most = _NEAR * float(np.max(ends[ends < _FINITE], initial=1.0))
+    try:
+        for v, lb, ub in declared:
+            v.lb = np.where(np.asarray(lb) <= -_FINITE, -most, lb)
+            v.ub = np.where(np.asarray(ub) >= _FINITE, most, ub)
+        found = model.solve(time_limit=0.5 * time_limit, solver="rust")
+        return bool(found.x) and _is_a_solution(model, found.x)
+    finally:
+        for v, lb, ub in declared:
+            v.lb, v.ub = lb, ub
+
+
+def _is_a_solution(model: "Model", x: Optional[Mapping[str, Any]]) -> bool:
+    """Whether ``x`` meets the algebraic rows of ``model`` by what these ask for.
+
+    A solve accepts a row that is missed by little beside its terms. With a bound dropped the
+    terms can be of any size: ``a + b >= 50`` passed at ``a = -b = 3.5e17``, and a member of the
+    set that was not needed was called essential (#3046). Here the miss counts beside the right
+    side, and so does the rounding of the terms, as a sum of such terms shows nothing. Rows of
+    declared logic are left to the solve.
+    """
+    from discopt._affine_evaluator import post_solve_evaluator
+    from discopt.validation.feasibility import row_misses
+
+    if x is None or not all(v.name in x for v in model._variables):
+        return False
+    parts = [np.asarray(x[v.name], dtype=np.float64).ravel() for v in model._variables]
+    evaluator = post_solve_evaluator(model)
+    if getattr(evaluator, "n_constraints", 0) == 0:
+        return True
+    miss, rounding, rhs = row_misses(evaluator, np.concatenate(parts))
+    allowed = _MISS * np.maximum(1.0, np.abs(rhs))
+    return bool(np.all(miss <= allowed) and np.all(rounding <= allowed))
+
+
 def _solve_is_infeasible(
     model: "Model",
     active_constraints: list[Constraint],
@@ -255,7 +341,7 @@ def _solve_is_infeasible(
 
     Returns ``(is_infeasible, conclusive)``: ``is_infeasible`` is True only on a
     proven ``"infeasible"`` status; ``conclusive`` is False when the solver could
-    neither prove infeasibility nor find a feasible point.
+    neither prove infeasibility nor find a feasible point (:func:`_is_a_solution`).
     """
     # Deferred: ``import discopt`` loads this module eagerly and must not pull in
     # the solver with it.
@@ -296,7 +382,7 @@ def _solve_is_infeasible(
                     # Without this bound an ``atan2`` row is not the row written:
                     # undecidable, so the bound is kept and minimality not claimed.
                     return False, False
-            status = getattr(model.solve(time_limit=time_limit), "status", "error")
+            return _verdict(model, time_limit)
     # No ``except``: a probe that RAISES is a defect, not an inconclusive solve.
     # Swallowing it turned a tape-lowering bug (MissingJaxError) into "could not
     # prove the model infeasible" and would silently keep every element a broken
@@ -307,12 +393,6 @@ def _solve_is_infeasible(
         for vi, (lb, ub) in zip(range(len(model._variables)), saved_bounds):
             model._variables[vi].lb = lb
             model._variables[vi].ub = ub
-
-    if status == "infeasible":
-        return True, True
-    if status in ("optimal", "feasible"):
-        return False, True
-    return False, False  # inconclusive (time_limit / error / unbounded)
 
 
 def compute_iis(

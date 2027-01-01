@@ -1,18 +1,18 @@
 # Crucible Knowledge Base
 
 Location: /Users/jkitchin/projects/discopt
-Updated: 2026-12-05
+Updated: 2027-01-01
 
 ## Contents
 
-- 68 articles (1 comparison, 28 concept, 36 method, 3 summary)
-- 203 concepts
-- 98 sources (1 notebook, 5 pdf, 92 web)
-- 288 cross-links
+- 89 articles (1 comparison, 28 concept, 57 method, 3 summary)
+- 235 concepts
+- 82 sources (7 notebook, 5 pdf, 70 web)
+- 337 cross-links
 
 ## Topics
 
-minlp, global-optimization, identifiability, solver, primal-heuristic, multiobjective, optimization, mip, factorable, big-m, convex-relaxation, jax, nlp, mccormick, gpu, doe, mecp, meci, baron, benchmark, milp, formulation, envelopes, convexity, couenne, nonconvex, convex, discopt, pdlp, lp-free, ... (173 more)
+lesson, minlp, global-optimization, identifiability, solver, multiobjective, primal-heuristic, optimization, mip, factorable, quadratic, mccormick, big-m, convex, convex-relaxation, jax, doe, nlp, gpu, mecp, meci, discopt, baron, benchmark, milp, formulation, envelopes, convexity, generalized-convexity, couenne, ... (205 more)
 
 ## How to Query
 

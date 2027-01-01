@@ -22,6 +22,7 @@ Jacobian, and Hessian evaluation.
 - **A solver written in Rust** -- `Model.solve()` hands most models, from an LP to a nonconvex MINLP, to the crate `crates/discopt-solver` as a whole: relaxations, search, cuts and local solves run without Python. `algorithm_route` in the result names what answered; the older engines take a model when an option asks for one of them, when the crate cannot represent it, or when it leaves the model open ([how the default engine is chosen](docs/global_optimization.md#how-the-default-engine-is-chosen))
 - **A command of its own** -- `discopt-solver model.nl` solves a file with no Python, with flags as those of `scip` ([docs/discopt_solver.md](docs/discopt_solver.md))
 - **A debugger for solves** -- step through the search, see the tree and the bounds, and ask `diagnose` what holds a slow solve back ([docs/debugger.md](docs/debugger.md))
+- **Help with a model that is hard** -- `discopt report` says what came of a solve: the solution and what limits it, where the search is stuck, or which constraints contradict each other. `discopt review` names the structure of a model, and the Claude Code agent `minlp-strategy-expert` works on one hard problem with both ([docs/strategy.md](docs/strategy.md))
 - **Rust AD tape for NLP evaluation** -- objective, gradient, constraint Jacobian, and Lagrangian Hessian (dense and sparse) come from a POUNCE-backed tape with no JAX on the path; `DISCOPT_NLP_EVAL=jax` restores the legacy JAX evaluator
 - **In-house LP/MILP engine** -- pure-Rust primal/dual simplex with warm starts and a sparse LU basis (a Rust port of HiGHS's `HFactor` by default, `feral` as the opt-out); it solves pure LPs and MILPs and the LP of every MINLP node. A HiGHS route (discopt-verified certificates) is the automatic fallback for a pure LP or MILP that the Rust engine gives no answer to (`DISCOPT_LP_ENGINE=highs` selects HiGHS, `=rust` pins the Rust engine)
 - **NLP backends** -- POUNCE (pure-Rust Ipopt port, the default) finds the local solutions; cyipopt (Ipopt) is the optional alternative. `"ipm"`/`"sparse_ipm"` are deprecated aliases of POUNCE (they warn)
@@ -417,6 +418,8 @@ After installation, the `discopt` command is available on your PATH:
 discopt about            # Version and installation info
 discopt test             # Smoke-test the install
 discopt solve model.nl   # Solve a .nl model (warm-routed through the solve daemon)
+discopt report model.nl  # Solve and say what came of it (--explain: and why)
+discopt review model.nl  # Name the structure of a model, without a solve
 discopt convert in.gms out.nl
 discopt upgrade-model m.dopt   # Rewrite a saved model at the current format (--check: dry run)
 discopt daemon status    # Control the warm solve daemon (serve/stop/kill/status)

@@ -1,0 +1,45 @@
+#+TITLE: Finding the Missing Ranges
+#+FILETAGS: :method:lesson:open-variables:open-variable:no-bound:
+
+* Finding the Missing Ranges
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+A missing range is the first thing to repair, and the value of the best point often gives it.
+
+** When it applies
+
+The debugger has =no_bound= or =open_variable=, or the review has =open-variables=.
+
+** What to do
+
+1. Name the term without a lower end, and the variables in it.
+2. Use the equations: write the term in the others, and look for a square or another part that grows faster.
+3. Use the best point: whatever is worse than its value needs no look. If the objective is a sum of parts that cannot be negative, each of them is at most that value.
+4. Minimize and maximize the variable over the relaxation with that value as a row.
+5. Write the argument down beside the bound. Say that it keeps every optimum, though not every feasible point.
+
+** Why it holds
+
+A range from rows keeps all solutions. One from the value of a point keeps all that are better, so the optimum stays.
+
+Minimizing and maximizing each variable over the relaxation is optimization-based bound tightening citep:gleixner2017.
+
+** When it stops working
+
+The bound is a guess. Then it can cut off the optimum, and nothing in the result says so. If none can be proved, state the result as one for the box.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: small model with a cube of a difference and no bounds: two bounds from the equations and the best value: a proof in a fraction of a second, for no bound after thousands of nodes.
+
+See also [[file:bound-tightening.org][bound tightening]], [[file:spatial-branch-and-bound.org][spatial branch and bound]].
+
+bibliography:../../references.bib
