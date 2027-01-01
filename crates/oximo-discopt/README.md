@@ -38,18 +38,20 @@ oximo-discopt = { git = "https://github.com/jkitchin/discopt" }
 | Second-order cones, standard and rotated | yes |
 | SOS1 and SOS2, indicator constraints | yes |
 | Disjunctions (`oximo-gdp`) | by oximo's own reformulations |
-| All smooth functions, `abs`, `min`, `max`, `signpow`, `atan2`, `normcdf`, `centropy` | yes |
+| All smooth functions, `abs`, `min`, `max`, `signpow`, `normcdf`, `centropy` | yes |
 | `a^b` with a variable `b` | where `a` is proven not to be negative |
+| `atan2(y, x)`, which jumps where `y = 0` and `x < 0` | where `x > 0` or a sign of `y` is proven |
 | `floor`, `ceil`, `trunc`, `round`, `fract`, `%` | refused |
 | Positive semidefinite constraints | refused |
 
 A model with something else in it is an error that names it, before any solve:
 `Discopt::new().validate_model(&m, &opts)` says the same without one. Nothing is approximated.
+What is to be proven follows from the bounds of the variables and the rows.
 
 - **Semi-variables** are 0 or in `[max(threshold, lower), upper]`. A fixed one has its value,
   0 included.
 - **Indicators and ordered sets** need no big-M from you. Where a row has no finite bound
-  the solver looks at the cases one by one, which is slower.
+  the solver branches on the switch or the set instead, which is slower.
 - **The value of a function** is that of its exact argument. `log 0` and `1 / 0` have none, so
   a point with one is not feasible.
 

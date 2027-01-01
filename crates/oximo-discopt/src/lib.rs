@@ -55,9 +55,9 @@ impl Discopt {
     /// ask for: complementarity, decompositions, the debugger, sensitivities and more.
     ///
     /// # Errors
-    /// For a model that [`validate_model`](Solver::validate_model) does not accept.
+    /// For a model with something that the solver has no words for.
     pub fn translate(&self, model: &ModelCore) -> Result<Translation, SolverError> {
-        let made = translate::Resident::new(&translate::Problem::of(model)?, false)?;
+        let made = translate::Resident::new(&translate::Problem::of(model)?)?;
         Ok(Translation {
             model: made.native,
             variables: made.vars,
@@ -106,8 +106,12 @@ impl Solver for Discopt {
     ) -> Vec<RequirementDiagnostic> {
         let read = LoweringContext::new(model)
             .map_err(|why| why.to_string())
-            .and_then(|context| translate::Problem::read(&context).map(|_| ()));
-        read.err().map(diagnostic).into_iter().collect()
+            .and_then(|context| translate::Problem::read(&context));
+        let why = match read {
+            Ok(problem) => problem.refusal(),
+            Err(why) => Some(why),
+        };
+        why.map(diagnostic).into_iter().collect()
     }
 
     fn solve_core(
@@ -130,7 +134,8 @@ impl PersistentSolver for Discopt {
 impl InfeasibilityDiagnosis for Discopt {
     /// Leaves out one part after the other, with a solve for each: active constraints of every
     /// kind, then the variables' bounds. Integrality, the bounds 0 and 1 of a binary variable
-    /// and the gap of a semi-variable always hold and are not listed.
+    /// and the gap of a semi-variable always hold and are not listed. What keeps an `atan2` or a
+    /// variable exponent in the part of its domain that can be solved counts as needed.
     ///
     /// The time limit is for all solves together. One of them gets at most 10 s, or 20 times
     /// what the first took.

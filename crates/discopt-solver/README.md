@@ -22,14 +22,17 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
   negative), `min`, `max`, `abs`, `sign`, exponentials, logarithms, roots, the
   trigonometric and hyperbolic functions and their inverses, `erf`, `sigmoid`,
   `softplus`, the signed power `sign(t) |t|^p` (`signed_pow`, `cbrt`), the normal
-  distribution function with its lower tail (`norm_cdf`, `log_norm_cdf`), and functions of
-  your own (`Function`, `Operator`).
+  distribution function with its lower tail (`norm_cdf`, `log_norm_cdf`), entropies (`xlogx`,
+  `entropy`, `centropy`), the angle `atan2` where the bounds and rows keep it off its jump, and
+  functions of your own (`Function`, `Operator`).
   A certificate is then only as good as the range and the estimators you give:
-  run `check_operator` on them in your tests.
+  run `check_operator` on them in your tests. `refusal` tells without a solve whether an
+  angle or a variable exponent can leave its part of the domain.
 - Arrays of variables, numbers and expressions (`Array`, `add_vars`, `add_constraints`) with
   entrywise operators, broadcasting, `matmul`, `dot`, `sum` and `norm`.
 - Indicator constraints and either-or constraints over any expression, nested too, SOS
-  constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones.
+  constraints of type 1 and 2, semi-continuous variables, complementarity, second-order cones
+  (`add_norm`, `add_rotated_norm`).
 - Logic over 0/1 variables (`Formula`, `add_logic`), which can be names of cases, and
   piecewise linear functions (`add_piecewise`).
 - Disjunctions as big-M rows, as a hull or in between (option `disjunctions`), merged
@@ -70,7 +73,9 @@ assert_eq!(s.value(n)?, 3.0); // with x = 5/3
 - Equations with a convex side each, as in models of growth with production functions: a proof by
   the multipliers of the best point and no search, where the objective presses on those sides.
 - MPS, CPLEX-LP and `.nl` files as a model to edit (`ModelFile`), and `.nl` files solved
-  as they are (`solve_nl`), with complementarity constraints and SOS sets.
+  as they are (`solve_nl`), with complementarity constraints, SOS sets, logical constraints
+  (and, or, not, implication, counts, all different), `if` and the remainder. Functions that a
+  `.nl` file imports are given by the caller (`ModelFile::read_with`).
 
 Models written with the modeling library [oximo](https://crates.io/crates/oximo) go through
 [`oximo-discopt`](https://github.com/jkitchin/discopt/tree/main/crates/oximo-discopt).

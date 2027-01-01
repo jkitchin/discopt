@@ -17,6 +17,7 @@
 //! POUNCE-based paths); only linear MILP reaches here.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 mod ear;
 pub use ear::NodeRelaxation;
@@ -39,7 +40,7 @@ use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
-use crate::lp::simplex::recession::Program;
+use crate::lp::simplex::recession::{NoBound, Program};
 use crate::lp::simplex::refine::{
     ns_proved_bound_csc, ns_safe_bound_csc, scaled_dual_for_open_columns_csc,
 };
@@ -8286,10 +8287,14 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
             u,
             b: ctx.b_w,
         };
-        let deadline = ctx.simplex.deadline;
-        (ctx.exact_bounds)
-            .then(|| program.exact_bound(basis, deadline))
-            .flatten()
+        if !ctx.exact_bounds {
+            return None;
+        }
+        let bound = program.exact_bound(basis, ctx.simplex.deadline);
+        if bound == Err(NoBound::TooMuchWork) {
+            ctx.exact_is_too_much.store(true, Relaxed);
+        }
+        bound.ok()
     })
 }
 
@@ -15099,6 +15104,7 @@ fn solve_milp_node_search(
     // #2903: the tree's global bound while the root is its only node, then once more
     // just after the root is branched (its children inherit the root's bound).
     let mut root = RootNote::new();
+    let exact_is_too_much = AtomicBool::new(false);
     'search: loop {
         root.note(&tm);
         if fire_dbg!(MilpCheckpoint::IterStart) {
@@ -15501,7 +15507,10 @@ fn solve_milp_node_search(
                 opts,
                 simplex: &node_simplex,
                 sb_active,
-                exact_bounds: asked_without_bound() == WithoutBound::Prove,
+                // All nodes of a batch do the same, in whatever order they end.
+                exact_bounds: asked_without_bound() == WithoutBound::Prove
+                    && !exact_is_too_much.load(Relaxed),
+                exact_is_too_much: &exact_is_too_much,
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
                 prune_above: None,
                 improve_dive: improve_batch,
@@ -15850,6 +15859,10 @@ fn solve_milp_node_search(
                     highs_env::lurk_count(0, lk.len());
                     highs_env::set_lurking(Some(lk));
                 }
+                let ctx = NodeCtx {
+                    exact_bounds: ctx.exact_bounds && !exact_is_too_much.load(Relaxed),
+                    ..ctx
+                };
                 highs_outcome = highs_env::run(
                     &ctx,
                     &lim,
@@ -17350,6 +17363,8 @@ struct NodeCtx<'a> {
     sb_active: bool,
     /// [`WithoutBound::Prove`].
     exact_bounds: bool,
+    /// That was too much work at a node. It is so at the others, which have the same rows.
+    exact_is_too_much: &'a AtomicBool,
     /// Incumbent value at batch start (for the strong-branch prunable check).
     inc_snapshot: Option<f64>,
     /// The cutoff a node LP stopped at `simplex.objective_bound` must be proved

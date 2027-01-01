@@ -22,7 +22,7 @@
 //! them are not linear: a budget spread over things that give `x e^(-a x^2)` each. The rows
 //! are then sums of functions of one variable, and so is `L`. What a search makes of such a row is a
 //! relaxation of each term, which adds up over the terms; here every variable goes to its global
-//! minimum instead, and with many terms the gap of `L` is small (Aubin and Ekeland 1976; section 315).
+//! minimum instead, and with many terms the gap of `L` is small (Aubin and Ekeland 1976; section 316).
 
 use crate::blocks::split;
 use crate::pounce_local::PounceLocal;

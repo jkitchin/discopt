@@ -529,6 +529,7 @@ pub(crate) fn func_code_in(f: MathFunc, set: FuncSet) -> Option<i32> {
             MathFunc::Min if set == FuncSet::Arena => Some(25),
             MathFunc::Max if set == FuncSet::Arena => Some(CODE_OF_MAX),
             MathFunc::Centropy if set == FuncSet::Arena => Some(27),
+            MathFunc::Atan2 if set == FuncSet::Arena => Some(31),
             _ => None,
         },
     })
@@ -579,6 +580,7 @@ pub(crate) fn func_from_code(code: i32, k: f64) -> Option<MathFunc> {
         28 => MathFunc::NormCdf,
         29 => MathFunc::LogNormCdf,
         30 => MathFunc::SignedPower(SignedPower::new(k)?),
+        31 => MathFunc::Atan2,
         _ => return None,
     })
 }
@@ -1014,7 +1016,7 @@ fn expand_node(
                     MathFunc::Min | MathFunc::Max => {
                         args.len() > 1 || (args.len() == 1 && count == 1)
                     }
-                    MathFunc::Centropy => args.len() == 2,
+                    MathFunc::Centropy | MathFunc::Atan2 => args.len() == 2,
                     _ => args.len() == 1,
                 };
                 if !fits {
@@ -1163,6 +1165,7 @@ mod tests {
             MathFunc::Softplus,
             MathFunc::Entropy,
             MathFunc::Centropy,
+            MathFunc::Atan2,
             MathFunc::Norm1,
             MathFunc::NormInf,
             MathFunc::NormP(3),
@@ -1219,7 +1222,7 @@ mod tests {
             let back = func_from_code(of_arena(f).unwrap(), func_constant(*f));
             assert_eq!(back, Some(*f));
         }
-        for c in [-1, 31, 100] {
+        for c in [-1, 32, 100] {
             assert_eq!(func_from_code(c, 1.5), None);
         }
     }

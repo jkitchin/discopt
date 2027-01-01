@@ -66,10 +66,12 @@ use crate::bnb::spatial_build::{
     atom_range, iv_add, iv_call, iv_exp, iv_log, iv_mul, iv_power, var_leaf, Func, Iv, EVERYTHING,
 };
 use crate::expr::{
-    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
+    atan2, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
 };
 use crate::lp::roundoff::{two_prod, two_sum, Sum};
-use crate::presolve::fbbt::{forward_propagate_counted, reduce_count_table, FwdScratch, Interval};
+use crate::presolve::fbbt::{
+    atan2_interval, forward_propagate_counted, reduce_count_table, FwdScratch, Interval,
+};
 use std::sync::Arc;
 
 /// The LP layer's infinity.
@@ -277,7 +279,7 @@ pub fn operands(node: &ExprNode) -> Result<Vec<ExprId>, String> {
 pub fn takes_several(func: MathFunc, n: usize) -> bool {
     match func {
         MathFunc::Min | MathFunc::Max => n > 0,
-        MathFunc::Centropy => n == 2,
+        MathFunc::Centropy | MathFunc::Atan2 => n == 2,
         _ => false,
     }
 }
@@ -735,6 +737,11 @@ impl<'m> PointCheck<'m> {
                     .reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)))
                     .unwrap_or(EVERYTHING),
                 (MathFunc::Centropy, [a, b]) => iv_mul(of(*a), iv_log(quotient(of(*a), *b))),
+                (MathFunc::Atan2, [y, x]) => {
+                    let side = |t: ExprId| Interval::new(of(t).0, of(t).1);
+                    let angles = atan2_interval(&side(*y), &side(*x));
+                    (angles.lo, angles.hi)
+                }
                 (_, [t]) => match Func::of(*func).expect("checked by `operands`").atom() {
                     atom @ Univariate::Elementary(Elementary::Tan) => {
                         // `tan` over the branch of the point has any size next to a pole.
@@ -787,6 +794,7 @@ impl<'m> PointCheck<'m> {
                 ExprNode::FunctionCall { func, args } => match (func, &args[..]) {
                     (MathFunc::Min | MathFunc::Max, _) => val[extreme(*func, args, val).0],
                     (MathFunc::Centropy, [a, b]) => crate::expr::centropy(val[a.0], val[b.0]),
+                    (MathFunc::Atan2, [y, x]) => atan2(val[y.0], val[x.0]),
                     (_, [t]) if pole(*func, val[t.0]) => f64::NAN,
                     _ => {
                         let f = Func::of(*func).expect("checked by `operands`");
@@ -898,6 +906,15 @@ impl<'m> PointCheck<'m> {
                     let (a, b) = (val[args[0].0], val[args[1].0]);
                     adj[args[0].0] += w * ((a / b).ln() + 1.0);
                     adj[args[1].0] -= w * (a / b);
+                }
+                ExprNode::FunctionCall {
+                    func: MathFunc::Atan2,
+                    args,
+                } => {
+                    let (y, x) = (val[args[0].0], val[args[1].0]);
+                    let r = y.hypot(x);
+                    adj[args[0].0] += w * (x / r / r);
+                    adj[args[1].0] -= w * (y / r / r);
                 }
                 ExprNode::FunctionCall { func, args } => {
                     let f = Func::of(*func).expect("checked by `operands`");
@@ -1221,6 +1238,14 @@ impl<'m> PointCheck<'m> {
                     match crate::expr::centropy(a, b) {
                         w if w.is_nan() => ended(args),
                         w => (w, times(da, (a / b).ln() + 1.0) - times(db, a / b)),
+                    }
+                }
+                (MathFunc::Atan2, [y, x]) => {
+                    let ((a, da), (b, db)) = (of(y), of(x));
+                    let r = a.hypot(b);
+                    match r == 0.0 {
+                        true => (f64::NAN, 0.0), // any angle
+                        false => (atan2(a, b), (b / r) * (da / r) - (a / r) * (db / r)),
                     }
                 }
                 (_, [t]) if pole(*func, of(t).0) => (f64::NAN, 0.0),
@@ -2950,6 +2975,47 @@ mod tests {
                     assert!((c.grad[j] - d).abs() <= 1e-6 * (1.0 + d.abs()), "{func:?}");
                 }
             }
+        }
+    }
+
+    /// An angle in each quarter of the plane: its value, its slope, and that a row of it is kept
+    /// by its own value and by no other.
+    #[test]
+    fn an_angle_has_its_value_and_slope() {
+        for (p, angle) in [
+            ([2.0, 3.0], 0.5880026035475675),
+            ([2.0, -3.0], 2.5535900500422257),
+            ([-2.0, -3.0], -2.5535900500422257),
+            ([-2.0, 3.0], -0.5880026035475675),
+            ([2.0, 0.0], std::f64::consts::FRAC_PI_2),
+            ([-1e-3, 5.0], -1.9999999733333336e-4),
+        ] {
+            let row = |rhs: f64| {
+                model(
+                    VarType::Continuous,
+                    [(-9.0, 9.0), (-9.0, 9.0)],
+                    ConstraintSense::Eq,
+                    rhs,
+                    |a, y, x| {
+                        let (func, args) = (MathFunc::Atan2, vec![y, x]);
+                        a.add(ExprNode::FunctionCall { func, args })
+                    },
+                )
+            };
+            let m = row(angle);
+            let body = m.constraints[0].body;
+            let mut c = PointCheck::new(&m).unwrap();
+            let v = c.value(1, &p);
+            assert!((v - angle).abs() <= 1e-15 * angle.abs(), "{v} at {p:?}");
+            assert_eq!(v, m.evaluate_expr(body, &p));
+            assert_eq!(v, m.arena.evaluate(body, &p));
+            c.gradient(1);
+            let r = p[0] * p[0] + p[1] * p[1];
+            assert!((c.grad[0] - p[1] / r).abs() <= 1e-15);
+            assert!((c.grad[1] + p[0] / r).abs() <= 1e-15);
+            assert!(c.check(&p).is_ok(), "{p:?}");
+            let other = row(angle + 1e-2);
+            assert!(PointCheck::new(&other).unwrap().check(&p).is_err());
         }
     }
 

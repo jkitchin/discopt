@@ -16,10 +16,10 @@ it is proved to that gap here. In every case the value is the one already listed
 | `transswitch0014r`, `0014p` | 8082.58 | 0, 7622.89 | tree over switches, 312 | 2.7, 4.4 s with four threads |
 | `transswitch0030r`, `0030p` | 573.918 | 0, 0 | tree over switches, 312 | 22, 43 s with four threads |
 | `transswitch0039r`, `0039p` | 41866.12 | 27081.57, 19029.24 | tree over switches, 312 | 6.5, 6.0 s with four threads |
-| `etamac` | -15.294676 | -15.405671 | convex sides at their multipliers, 314 | 0.02 s |
-| `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 314 | 4, 13 s with four threads |
-| `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 314 | 17 to 20 s with four threads |
-| `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 315 | 0.3 s |
+| `etamac` | -15.294676 | -15.405671 | convex sides at their multipliers, 315 | 0.02 s |
+| `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 315 | 4, 13 s with four threads |
+| `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 315 | 17 to 20 s with four threads |
+| `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 316 | 0.3 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:

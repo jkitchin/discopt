@@ -1089,8 +1089,20 @@ impl CutGenCore {
             }
         }
 
-        if continuoussqrnorm == 0.0 && self.deltas.len() > 1 {
-            let int_scale = integral_scale(&self.deltas, feastol, K_HIGHS_TINY);
+        // HiGHS tries the scale that makes the coefficients whole only in a row of integers.
+        // Where one of them has no bound, no branching closes the gap that a multiple of the
+        // row leaves: `x - 0.7 y + s - 7/3 t = 3.3` needs ten times it to say anything of `s`
+        // and `t` alone.
+        let endless = (self.integerinds.iter()).any(|&i| self.upper[i] == K_HIGHS_INF);
+        if (continuoussqrnorm == 0.0 || (endless && !highs_drops())) && self.deltas.len() > 1 {
+            // Any scale gives a valid cut. In an aggregated row the roundings of the
+            // coefficients, times the scale, are more than `K_HIGHS_TINY`.
+            let up = if endless && !highs_drops() {
+                self.p.epsilon
+            } else {
+                K_HIGHS_TINY
+            };
+            let int_scale = integral_scale(&self.deltas, feastol, up);
             if int_scale != 0.0 && int_scale <= 1e4 {
                 let scalrhs = self.rhs.to_f64() * int_scale;
                 let downrhs = fast_floor(scalrhs);
@@ -1499,6 +1511,40 @@ impl CutGenCore {
         })
     }
 
+    /// The coefficients times `scale`, rounded to whole numbers, and the right-hand side that
+    /// makes up for the rounding by the bounds of the columns. `None` where such a bound is
+    /// infinite.
+    ///
+    /// **Deviation from HiGHS**, which drops the cut then, and drops it as well where nothing
+    /// was rounded: it asks a column with a whole coefficient for a lower bound. An integer
+    /// column with an upper bound only, or with none, was in no cut of integers, and
+    /// `-0.2 x + 7 y - 3 z = 0.8` with `y <= 6, z <= 6, x >= -60` was branched on for ever.
+    fn in_whole_numbers(
+        &self,
+        scale: f64,
+        lb: &dyn Fn(i32) -> f64,
+        ub: &dyn Fn(i32) -> f64,
+    ) -> Option<(Vec<f64>, CDouble)> {
+        let mut rhs = self.rhs;
+        rhs.renormalize();
+        rhs *= scale;
+        let mut vals = Vec::with_capacity(self.rowlen);
+        for (&j, &v) in self.inds.iter().zip(&self.vals).take(self.rowlen) {
+            let scaled = scale * CDouble::new(v);
+            let whole = nearest_integer(scaled.to_f64()) as f64;
+            let delta = (scaled - whole).to_f64();
+            if delta != 0.0 || highs_drops() {
+                let bound = if delta < 0.0 { ub(j) } else { lb(j) };
+                if bound.abs() == K_HIGHS_INF {
+                    return None;
+                }
+                rhs -= CDouble::prod(delta, bound);
+            }
+            vals.push(whole);
+        }
+        Some((vals, rhs))
+    }
+
     /// `HighsCutGeneration::postprocessCut` on an untransformed cut. `lb`, `ub` and
     /// `is_int` read the global domain / integrality of a column. Returns the final
     /// cut and its integrality flags, or `None` where HiGHS rejects it.
@@ -1576,30 +1622,22 @@ impl CutGenCore {
         if self.integral_support {
             let intscale = integral_scale(&self.vals[..self.rowlen], feastol, epsilon);
             let mut scale_smallest_val_to_one = true;
-            if intscale != 0.0 && intscale * 1.0f64.max(max_abs_value) <= (1u64 << 52) as f64 {
-                self.rhs.renormalize();
-                self.rhs *= intscale;
-                max_abs_value = nearest_integer(max_abs_value * intscale) as f64;
-                for i in 0..self.rowlen {
-                    let scaleval = intscale * CDouble::new(self.vals[i]);
-                    let intval = nearest_integer(scaleval.to_f64()) as f64;
-                    let delta = (scaleval - intval).to_f64();
-                    self.vals[i] = intval;
-                    if delta < 0.0 {
-                        let u = ub(self.inds[i]);
-                        if u == K_HIGHS_INF {
-                            return None;
-                        }
-                        self.rhs -= CDouble::prod(delta, u);
-                    } else {
-                        let l = lb(self.inds[i]);
-                        if l == -K_HIGHS_INF {
-                            return None;
-                        }
-                        self.rhs -= CDouble::prod(delta, l);
+            // The row in whole numbers, or `None` where that moves the coefficient of a column
+            // that has no bound to make up for it.
+            let whole =
+                if intscale != 0.0 && intscale * 1.0f64.max(max_abs_value) <= (1u64 << 52) as f64 {
+                    let whole = self.in_whole_numbers(intscale, lb, ub);
+                    if whole.is_none() && highs_drops() {
+                        return None;
                     }
-                }
-                self.rhs = (self.rhs + feastol).floor();
+                    whole
+                } else {
+                    None
+                };
+            if let Some((vals, rhs)) = whole {
+                max_abs_value = nearest_integer(max_abs_value * intscale) as f64;
+                self.vals[..self.rowlen].copy_from_slice(&vals);
+                self.rhs = (rhs + feastol).floor();
                 if intscale * max_abs_value * feastol < 0.5 {
                     scale_smallest_val_to_one = false;
                     self.integral_coefficients = true;
@@ -2013,6 +2051,139 @@ mod tests {
                 return checked;
             }
         }
+    }
+
+    /// `-0.2 x + 7 y - 3 z = 0.8` as `0.2 x + 7 y - 3 z <= 0.2` over `x <= 1` and `y`, `z`
+    /// without an upper bound, and what is left of it in whole numbers: `7 y - 3 z <= 0`. As a
+    /// cut of columns without a lower bound it was dropped, though nothing had been rounded.
+    #[test]
+    fn a_cut_of_whole_numbers_asks_for_no_bound() {
+        let cut = |vals: [f64; 2], rhs: f64| CoreCut {
+            inds: vec![0, 1],
+            vals: vals.to_vec(),
+            rhs: rhs.into(),
+            integral_support: true,
+            integral_coefficients: false,
+        };
+        let p = CutGenParams {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            num_cols: 2,
+        };
+        let done = |c: CoreCut, lower: f64, upper: f64| {
+            let mut g = CutGenCore::new(p, HighsRandom::new(7));
+            let c = g.postprocess_cut(c, &|_| lower, &|_| upper, &|_| true);
+            c.expect("a cut")
+        };
+        for lower in [-K_HIGHS_INF, -60.0] {
+            let c = done(cut([0.875, -0.375], 1.375), lower, K_HIGHS_INF);
+            assert_eq!((c.vals, c.rhs.to_f64()), (vec![7.0, -3.0], 11.0));
+            assert!(c.integral_coefficients);
+        }
+        // Ten times `0.7` is a little less than 7. An upper bound makes up for that, and without
+        // one the row stays as it is: neither rounded nor lost.
+        let c = done(cut([1.0, 0.7], 0.55), 0.0, 9.0);
+        assert_eq!((c.vals, c.rhs.to_f64()), (vec![10.0, 7.0], 5.0));
+        let c = done(cut([1.0, 0.7], 0.55), 0.0, K_HIGHS_INF);
+        assert!(!c.integral_coefficients);
+        assert_eq!(
+            (c.vals[1] / c.vals[0], c.rhs.to_f64() / c.vals[0]),
+            (0.7, 0.55)
+        );
+    }
+
+    /// Rows of integers without an upper bound beside continuous columns. The multiple of a row
+    /// that makes its coefficients whole closes a gap that no branching does, and is tried here
+    /// too: the first row is one of `x1 - 0.7 x2 + s - 7/3 t = 3.3`, and had no cut at this point.
+    /// No cut takes a point of its row, by exact arithmetic.
+    #[test]
+    fn cuts_of_integers_without_bounds_keep_every_point() {
+        use num_rational::BigRational;
+        use num_traits::{FromPrimitive, Signed, ToPrimitive, Zero};
+        let exact = |v: f64| BigRational::from_f64(v).unwrap();
+        let p = CutGenParams {
+            feastol: 1e-6,
+            epsilon: 1e-9,
+            num_cols: 5,
+        };
+        let cut_of = |vals: &[f64], rhs: f64, solval: &[f64], ints: usize, seed: u32| {
+            let n = vals.len();
+            let row = BaseRow {
+                inds: (0..n as i32).collect(),
+                vals: vals.to_vec(),
+                rhs: rhs.into(),
+                upper: vec![K_HIGHS_INF; n],
+                solval: solval.to_vec(),
+                col_integral: (0..n).map(|j| j < ints).collect(),
+                ints_positive: false,
+            };
+            CutGenCore::new(p, HighsRandom::new(seed)).generate_cut_core(&row, false)
+        };
+        let vals = [1.2, -1.7142857142857144, -0.8571428571428572];
+        let solval = [7.555555555555554, 1.5555555555555534, 0.0];
+        assert!(cut_of(&vals, 6.4, &solval, 2, 7).is_some());
+
+        let mut rng = HighsRandom::new(3020);
+        let mut dice = |n: i32| rng.integer_below(n);
+        let decimals = [1.0, 0.7, 2.0, 3.0, 0.3, 0.1, 4.0, 0.2, 1.2, 0.6, 7.0];
+        let (mut cuts, mut points) = (0, 0);
+        for seed in 0..4000 {
+            let ints = 2 + dice(2) as usize;
+            let n = ints + 1 + dice(2) as usize;
+            let mut vals: Vec<f64> = (0..n).map(|_| decimals[dice(11) as usize]).collect();
+            for (j, v) in vals.iter_mut().enumerate() {
+                if j >= ints || dice(2) == 0 {
+                    *v = -*v;
+                }
+            }
+            // A vertex: one integer makes up the row, and the others are small.
+            let rhs = f64::from(dice(100)) / 10.0;
+            let mut solval: Vec<f64> = vec![0.0; n];
+            solval[1] = f64::from(dice(20)) / 4.0;
+            solval[0] = (rhs - vals[1] * solval[1]) / vals[0];
+            if solval[0] < 0.0 {
+                continue;
+            }
+            let Some(cut) = cut_of(&vals, rhs, &solval, ints, seed) else {
+                continue;
+            };
+            cuts += 1;
+            for reach in [10, 10, 10, 1000, 1000, 1_000_000] {
+                let mut x: Vec<BigRational> = (0..n).map(|_| BigRational::zero()).collect();
+                for v in x.iter_mut().take(ints) {
+                    *v = exact(f64::from(dice(reach)));
+                }
+                let over = |x: &[BigRational], vals: &[f64], inds: &[i32], rhs: BigRational| {
+                    let terms = inds
+                        .iter()
+                        .zip(vals)
+                        .map(|(&j, &v)| exact(v) * &x[j as usize]);
+                    terms.sum::<BigRational>() - rhs
+                };
+                let all: Vec<i32> = (0..n as i32).collect();
+                // The row exactly, by a continuous column where it needs one.
+                let missed = over(&x, &vals, &all, exact(rhs));
+                if missed.is_positive() {
+                    x[n - 1] = missed / exact(-vals[n - 1]);
+                }
+                let by = over(
+                    &x,
+                    &cut.vals,
+                    &cut.inds,
+                    exact(cut.rhs.hi) + exact(cut.rhs.lo),
+                );
+                let size = (cut.inds.iter().zip(&cut.vals))
+                    .map(|(&j, v)| (v * x[j as usize].to_f64().unwrap()).abs())
+                    .fold(1.0, f64::max);
+                let by = by.to_f64().unwrap();
+                assert!(
+                    by <= 1e-14 * size,
+                    "{vals:?} <= {rhs}: {cut:?} is off by {by} at {x:?}"
+                );
+                points += 1;
+            }
+        }
+        assert!(cuts > 500 && points > 3000, "{cuts} cuts, {points} points");
     }
 
     /// #2232 review: the knapsack-cover refusal must actually run. After the row is

@@ -1,15 +1,17 @@
 //! Models read from files: MPS, CPLEX-LP and AMPL's `.nl`.
 
-use crate::logic::Logic;
-use crate::model::Token;
+use crate::conditions;
+use crate::formula::Formula;
+use crate::logic::{Logic, LogicRow};
+use crate::model::{Case, Token};
 use crate::nl::{sos_sets, with_complementarity};
-use crate::{Constr, Expr, Model, ModelError, Var};
+use crate::{Constr, Expr, Function, Model, ModelError, Var};
 use discopt_core::expr::{
     ConstraintSense, ExprId, ExprNode, MathFunc, ModelRepr, ObjectiveSense, VarType,
 };
 use discopt_core::lp_file::{read_lp_bytes, LpFileModel};
 use discopt_core::mps::read_mps_str;
-use discopt_core::nl_parser::{parse_nl_bytes, parse_nl_full, ParsedNl};
+use discopt_core::nl_parser::{parse_nl_bytes_with, ParsedNl};
 use std::path::Path;
 
 /// Longest an expression of a `.nl` file may get when its shared parts are written out
@@ -47,6 +49,15 @@ pub(crate) fn bad(why: impl ToString) -> ModelError {
 impl ModelFile {
     /// Read `path`, by its ending: `.mps`, `.lp` or `.nl`, the last as text or binary.
     pub fn read(path: impl AsRef<Path>) -> Result<ModelFile, ModelError> {
+        Self::read_with(path, &[])
+    }
+
+    /// [`read`](Self::read), with the functions that a `.nl` file imports: it has only their
+    /// names. One of them that is not here, or has several arguments, is refused by name.
+    pub fn read_with(
+        path: impl AsRef<Path>,
+        functions: &[(&str, Function)],
+    ) -> Result<ModelFile, ModelError> {
         let path = path.as_ref();
         let ending = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let ending = ending.to_ascii_lowercase();
@@ -57,7 +68,7 @@ impl ModelFile {
         match ending.as_str() {
             "mps" => Self::from_mps(&String::from_utf8_lossy(&bytes)),
             "lp" => Self::from_lp(&String::from_utf8_lossy(&bytes)),
-            _ => Self::from_parsed(&parse_nl_bytes(&bytes).map_err(bad)?),
+            _ => Self::from_nl_bytes(&bytes, functions),
         }
     }
 
@@ -164,15 +175,26 @@ impl ModelFile {
         })
     }
 
-    /// Read the text of an AMPL `.nl` file, its complementarity relations, SOS sets and
-    /// start point included.
+    /// Read the text of an AMPL `.nl` file, its logical constraints, complementarity
+    /// relations, SOS sets and start point included.
+    ///
+    /// A strict inequality between numbers that need not be integers holds in the answer. The
+    /// bound of a solve is for the limit: where no point reaches the best value there is, it
+    /// ends [`Unresolved`](crate::SolveStatus::Unresolved) with a point near it. Editing such
+    /// a constraint puts its limit in. Only [`Model::solve`] takes a model with one.
     pub fn from_nl(text: &str) -> Result<ModelFile, ModelError> {
-        Self::from_parsed(&parse_nl_full(text).map_err(bad)?)
+        Self::from_nl_bytes(text.as_bytes(), &[])
     }
 
-    fn from_parsed(nl: &ParsedNl) -> Result<ModelFile, ModelError> {
-        let sets = sos_sets(&nl.suffixes, nl.model.n_vars).map_err(bad)?;
-        let source = with_complementarity(&nl.model, &nl.complementarities).map_err(bad)?;
+    fn from_nl_bytes(bytes: &[u8], with: &[(&str, Function)]) -> Result<ModelFile, ModelError> {
+        let ids: Vec<_> = with.iter().map(|(name, f)| (*name, f.id())).collect();
+        Self::from_parsed(&parse_nl_bytes_with(bytes, &ids).map_err(bad)?, with)
+    }
+
+    fn from_parsed(nl: &ParsedNl, with: &[(&str, Function)]) -> Result<ModelFile, ModelError> {
+        let sets = sos_sets(&nl.suffixes, nl.own_vars).map_err(bad)?;
+        let written = conditions::write(nl).map_err(bad)?;
+        let source = with_complementarity(written.model, &nl.complementarities).map_err(bad)?;
         let mut model = Model::new();
         let mut vars = Vec::with_capacity(source.n_vars);
         for (j, v) in source.variables.iter().enumerate() {
@@ -192,11 +214,11 @@ impl ModelFile {
         let handles: Vec<Var> = vars.iter().map(|v| v.1).collect();
         model.set_objective(
             source.objective_sense,
-            expression(&source, source.objective, &handles)?,
+            expression(&source, source.objective, &handles, with)?,
         )?;
         let mut constraints = Vec::with_capacity(source.constraints.len());
         for (k, c) in source.constraints.iter().enumerate() {
-            let body = expression(&source, c.body, &handles)?;
+            let body = expression(&source, c.body, &handles, with)?;
             let (lower, upper) = match c.sense {
                 ConstraintSense::Le => (f64::NEG_INFINITY, c.rhs),
                 ConstraintSense::Ge => (c.rhs, f64::INFINITY),
@@ -206,6 +228,26 @@ impl ModelFile {
             let name = c.name.clone().unwrap_or(format!("c{k}"));
             model.set_constraint_name(handle, &name)?;
             constraints.push((name, handle));
+        }
+        let to = Target {
+            source: &source,
+            handles: &handles,
+            with,
+        };
+        for part in written.parts {
+            let from = constraints.len();
+            to.add(&mut model, part.closed, &part.name, &mut constraints)?;
+            let Some(tight) = part.tight else { continue };
+            if constraints.len() == from {
+                // Its limits alone ask for nothing.
+                let free = model.add_constraint(f64::NEG_INFINITY, 0.0, f64::INFINITY)?;
+                constraints.push((part.name.clone(), free));
+            }
+            let slots = constraints[from..].iter().map(|c| c.1);
+            let slots = slots.map(|c| model.row(c)).collect::<Result<Vec<_>, _>>()?;
+            let (next, mut own) = (model.constraints.len(), Vec::new());
+            to.add(&mut model, tight, &part.name, &mut own)?;
+            model.hold_strictly(next, slots, handles.clone());
         }
         for set in sets {
             if let Logic::Sos {
@@ -226,6 +268,7 @@ impl ModelFile {
             .map(|&(j, v)| (handles[j], v))
             .collect();
         model.set_start(&start)?;
+        vars.truncate(nl.own_vars);
         Ok(ModelFile {
             model,
             vars,
@@ -244,8 +287,94 @@ impl ModelFile {
     }
 }
 
+/// What the conditions of a file need to become constraints.
+struct Target<'a> {
+    source: &'a ModelRepr,
+    handles: &'a [Var],
+    with: &'a [(&'a str, Function)],
+}
+
+impl Target<'_> {
+    fn row(&self, row: LogicRow) -> Result<(f64, Expr, f64), ModelError> {
+        let mut body = match row.rest {
+            Some(rest) => expression(self.source, rest, self.handles, self.with)?,
+            None => Expr::from(0.0),
+        };
+        for (j, a) in row.terms {
+            body += a * self.handles[j];
+        }
+        Ok((row.lower, body, row.upper))
+    }
+
+    fn add(
+        &self,
+        model: &mut Model,
+        what: conditions::Conditions,
+        name: &str,
+        out: &mut Vec<(String, Constr)>,
+    ) -> Result<(), ModelError> {
+        let mut add = |model: &mut Model, c: Constr| {
+            out.push((name.to_string(), c));
+            model.set_constraint_name(c, name)
+        };
+        for row in what.rows {
+            let (lower, body, upper) = self.row(row)?;
+            let c = model.add_constraint(lower, body, upper)?;
+            add(model, c)?;
+        }
+        for item in what.logic {
+            let c = match item {
+                Logic::Indicator {
+                    switch, when, row, ..
+                } => {
+                    let (lower, body, upper) = self.row(row)?;
+                    model.add_indicator(self.handles[switch], when, lower, body, upper)?
+                }
+                Logic::Formula { node, .. } => {
+                    let var = |&j: &usize| Ok::<Var, ModelError>(self.handles[j]);
+                    model.push_formula(Formula(node.map(&mut { var })?))?
+                }
+                Logic::Either {
+                    alternatives,
+                    groups,
+                    ..
+                } => {
+                    let mut cases = Vec::with_capacity(alternatives.len());
+                    for rows in alternatives {
+                        let mut case = Case::new();
+                        for row in rows {
+                            let (lower, body, upper) = self.row(row)?;
+                            case = case.row(lower, body, upper);
+                        }
+                        cases.push(case);
+                    }
+                    // Each group is after the one it is under.
+                    let mut whole = Vec::new();
+                    for group in groups.into_iter().rev() {
+                        let taken = |&k: &usize| std::mem::take(&mut cases[k]);
+                        let members: Vec<Case> = group.members.iter().map(taken).collect();
+                        match group.under {
+                            Some(k) => cases[k] = std::mem::take(&mut cases[k]).either(members),
+                            None => whole = members,
+                        }
+                    }
+                    model.add_disjunction(whole)?
+                }
+                Logic::Sos { .. } => unreachable!("a condition is no SOS set"),
+            };
+            add(model, c)?;
+        }
+        Ok(())
+    }
+}
+
 /// `root` as an [`Expr`], its shared parts written out.
-fn expression(model: &ModelRepr, root: ExprId, vars: &[Var]) -> Result<Expr, ModelError> {
+fn expression(
+    model: &ModelRepr,
+    root: ExprId,
+    vars: &[Var],
+    with: &[(&str, Function)],
+) -> Result<Expr, ModelError> {
     enum Step {
         Visit(ExprId),
         Emit(Token),
@@ -292,7 +421,13 @@ fn expression(model: &ModelRepr, root: ExprId, vars: &[Var]) -> Result<Expr, Mod
                 (MathFunc::Min | MathFunc::Max, args) if !args.is_empty() => {
                     chain(args, &Token::Pick(*func))
                 }
-                (MathFunc::Custom(_), _) => return Err(bad("a function of the caller's")),
+                (MathFunc::Custom(id), [one]) => {
+                    let Some((_, f)) = with.iter().find(|(_, f)| f.id() == *id) else {
+                        return Err(bad("a function of the caller's"));
+                    };
+                    stack.push(Step::Emit(Token::Own(f.clone())));
+                    stack.push(Step::Visit(*one));
+                }
                 (func, [one]) => {
                     stack.push(Step::Emit(Token::Call(*func)));
                     stack.push(Step::Visit(*one));

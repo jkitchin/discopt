@@ -884,6 +884,204 @@ fn a_tie_beside_rows_without_an_exact_point_has_an_answer() {
     }
 }
 
+/// The first search ends by itself without a proof here: a node had no bound that it could prove,
+/// and its points got better for ever, by rounding, up to `x0 = 6.8e17`. That was taken for the end
+/// of the search, and what came after it ran until the time was over.
+#[test]
+fn a_tie_that_the_first_search_leaves_open_has_an_answer() {
+    let models = [
+        (
+            Dense {
+                vars: vec![
+                    FREE,
+                    open(-3.0, INF),
+                    FREE,
+                    (VarType::Binary, 0.0, 1.0),
+                    whole(-INF, 2.0),
+                    open(-INF, -0.5),
+                ],
+                rows: vec![
+                    (-0.1, vec![0.1, 0.0, 0.0, 0.1, 0.0, 0.1], -0.1),
+                    (
+                        0.8999999999999999,
+                        vec![0.1, 0.0, 0.0, 0.0, 1.0, 0.1],
+                        0.8999999999999999,
+                    ),
+                    (-INF, vec![0.0, 0.7, 0.0, -1.0, 0.0, 0.0], 0.7),
+                ],
+                costs: vec![
+                    0.13999999999999999,
+                    -2.0999999999999996,
+                    0.0,
+                    -1.4300000000000002,
+                    0.7,
+                    0.13999999999999999,
+                ],
+            },
+            -1.54,
+        ),
+        (
+            Dense {
+                vars: vec![
+                    FREE,
+                    (VarType::Binary, 0.0, 1.0),
+                    open(1.0, INF),
+                    open(-5.0, INF),
+                    open(-3.5, INF),
+                    FREE,
+                ],
+                rows: vec![
+                    (-INF, vec![0.0, 0.0, 0.1, 1.0, -2.0, 0.0], 2.2),
+                    (-0.55, vec![0.0, 0.0, 0.0, 0.2, 0.0, 0.7], INF),
+                    (-INF, vec![0.1, 4.0, 0.7, 0.0, 0.0, 0.0], 1.15),
+                ],
+                costs: vec![
+                    -0.1,
+                    -3.0,
+                    -0.7699999999999999,
+                    -0.6399999999999999,
+                    1.4,
+                    0.21,
+                ],
+            },
+            -2.855,
+        ),
+    ];
+    for (model, best) in models {
+        has_the_optimum(&model, best);
+    }
+}
+
+/// The costs are multiples of the rows but for the last digit, by which there is no optimum. What
+/// was said of such a model depended on the steps of the simplex method: some were `Optimal`, all
+/// of these among them. Each has a point, which is given too, and its objective is an optimum of
+/// the model with costs that tie exactly.
+#[test]
+fn a_tie_without_an_end_is_never_optimal() {
+    let models = [
+        // `0.1 x + 0.2 y + 0.3 z` over `x + 2 y + 3 z >= 5`, and 0.1 + 0.2 for 0.3.
+        (
+            vec![FREE, FREE, FREE],
+            vec![(5.0, vec![1.0, 2.0, 3.0], INF)],
+            vec![0.1, 0.2, 0.1 + 0.2],
+            0.5,
+        ),
+        (
+            vec![FREE, open(-INF, 2.5), open(0.0, INF)],
+            vec![
+                (0.0, vec![0.1, 0.0, -0.3], 0.0),
+                (1.75, vec![4.0, 0.7, 3.0], 1.75),
+            ],
+            vec![8.1, 1.4, 5.7],
+            3.5,
+        ),
+        (
+            vec![FREE, open(-INF, -2.5), open(-INF, 0.0)],
+            vec![(-INF, vec![0.7, 0.7, -1.0], -0.75)],
+            vec![-0.48999999999999994, -0.48999999999999994, 0.7],
+            0.525,
+        ),
+        (
+            vec![
+                FREE,
+                open(-INF, 2.5),
+                open(-5.5, INF),
+                FREE,
+                open(-INF, 1.0),
+                open(-5.5, INF),
+            ],
+            vec![
+                (-INF, vec![4.0, 0.0, -0.3, 0.0, 0.0, 1.0], -2.05),
+                (-11.5, vec![0.0, 0.0, 4.0, 3.0, -1.0, 0.0], -11.5),
+                (1.5, vec![0.0, -1.0, 0.0, -1.0, 0.0, -1.0], INF),
+            ],
+            vec![-2.8, -2.0, 4.21, 1.0, -1.0, -2.7],
+            -7.065,
+        ),
+    ];
+    let solved = |model: &Dense| {
+        let mut m = model.model();
+        m.set_option("max_nodes", INF).unwrap();
+        m.set_option("time_limit", 20.0).unwrap();
+        m.solve().unwrap()
+    };
+    for (k, (vars, rows, costs, best)) in models.into_iter().enumerate() {
+        let mut model = Dense { vars, rows, costs };
+        let lp = model.model().solve_lp().unwrap();
+        let s = &lp.outcome;
+        assert_eq!(s.status, SolveStatus::Unbounded, "{k}: {s:?}");
+        assert!(near(s.objective.unwrap(), best, 1e-6), "{k}: {s:?}");
+        assert!(s.bound.is_none(), "{k}: {s:?}");
+        assert!(lp.primal_ray().is_some() && lp.basis().is_none(), "{k}");
+        // With an integer, and with an end for every direction.
+        let first = model.vars[0];
+        model.vars[0].0 = VarType::Integer;
+        let s = solved(&model);
+        assert_eq!(s.status, SolveStatus::Unbounded, "{k}: {s:?}");
+        assert!(s.objective.is_some() && s.bound.is_none(), "{k}: {s:?}");
+        model.vars[0] = first;
+        model.vars.iter_mut().for_each(|v| v.1 = v.1.max(-1e3));
+        let s = solved(&model);
+        assert_eq!(s.status, SolveStatus::Optimal, "{k}: {s:?}");
+    }
+    let mixed = Dense {
+        vars: vec![
+            open(-INF, 1.0),
+            open(-INF, 2.0),
+            whole(3.0, INF),
+            open(-INF, 2.5),
+        ],
+        rows: vec![
+            (4.95, vec![-1.0, 0.0, 1.0, 0.1], 4.95),
+            (-1.8, vec![0.2, -1.0, 0.0, 0.0], -1.8),
+        ],
+        costs: vec![-1.94, -0.3, 2.0, 0.2],
+    };
+    let s = solved(&mixed);
+    assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+    assert!(near(s.objective.unwrap(), 9.36, 1e-6), "{s:?}");
+}
+
+/// Solutions that repeat for ever along the integers, `(7, 10, -10)` further in the first model,
+/// with a gap below the best of them: every node has one again and the bound does not move. One
+/// cut closes the gap. It needs ten times the row, or it was thrown away because an integer has no
+/// lower bound.
+#[test]
+fn a_gap_that_no_branching_closes_is_cut() {
+    let periodic = Dense {
+        vars: vec![
+            whole(0.0, INF),
+            whole(-10.0, INF),
+            open(-INF, 3.0),
+            (VarType::Binary, 0.0, 1.0),
+        ],
+        rows: vec![
+            (0.8999999999999999, vec![0.0, -0.3, -0.3, 0.1], INF),
+            (-INF, vec![1.0, 0.0, 0.7, 0.7], 2.0999999999999996),
+        ],
+        costs: vec![-2.0, -0.6, -2.0, -5.7],
+    };
+    has_the_optimum(&periodic, -6.9 + 0.2 / 7.0);
+    let no_lower_bound = Dense {
+        vars: vec![open(-4.0, INF), whole(-INF, 6.0), whole(-INF, 6.0)],
+        rows: vec![(0.8, vec![-3.0, 7.0, -3.0], INF)],
+        costs: vec![-5.5, 14.0, -6.0],
+    };
+    has_the_optimum(&no_lower_bound, -11.0 / 30.0);
+}
+
+/// `best` is found and proven, in few nodes.
+fn has_the_optimum(model: &Dense, best: f64) {
+    let mut m = model.model();
+    m.set_option("max_nodes", INF).unwrap();
+    m.set_option("time_limit", 20.0).unwrap();
+    let s = m.solve().unwrap();
+    assert_eq!(s.status, SolveStatus::Optimal, "{best}: {s:?}");
+    assert!(near(s.objective.unwrap(), best, 1e-6), "{best}: {s:?}");
+    assert!(near(s.bound.unwrap(), best, 1e-4), "{best}: {s:?}");
+    assert!(s.nodes <= 1000, "{best}: {} nodes", s.nodes);
+}
+
 /// Three equations over 30 binaries that no tree this small settles. The engine stops a node or
 /// so before the limit, and that was taken for a limit of its own: a second search began, with as
 /// many nodes again.

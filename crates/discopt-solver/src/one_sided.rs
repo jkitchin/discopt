@@ -17,7 +17,7 @@
 //! for any multipliers, and only closes the gap with the right ones.
 //!
 //! The spatial search on such a model splits its variables one by one, and the gap it starts with
-//! is a part of each term (`docs/dev/performance-plan.md`, section 314).
+//! is a part of each term (`docs/dev/performance-plan.md`, section 315).
 
 use crate::pounce_local::PounceLocal;
 use discopt_core::bnb::convex_solve::ConvexPart;
