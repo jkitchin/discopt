@@ -2,7 +2,7 @@
 
 A model counts when none of the dual bounds on its page at minlplib.org is within 1e-4 (relative) of the best known value, and
 it is proved to that gap here. In every case the value is the one already listed: what is new is the proof. State of the pages:
-2027-01-01. **37 models, 34 of them by discopt itself.**
+2027-01-01. **41 models, 38 of them by discopt itself.**
 
 | models | value | best listed bound | method (`performance-plan.md`) | time |
 |---|---|---|---|---|
@@ -21,6 +21,7 @@ it is proved to that gap here. In every case the value is the one already listed
 | `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 315 | 17 to 20 s with four threads |
 | `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 316 | 0.3 s |
 | `lnts100`, `lnts200`, `lnts400` | 0.5545954, 0.5545770, 0.5545724 | 0.5529904, 0.5521987, 0.5520440 | time step divided out, 317 | 1.2, 2.2, 4.6 s |
+| `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, 318 | 0.5, 0.9, 1.6, 6.2 s |
 | `hadamard_7`, `8`, `9` | 32, 56, 144 | 582, 9373, 116413 | a separate row search with a bound on the Gram determinant, **not in discopt** | |
 
 How each was checked, besides the solver's own proof:
@@ -41,6 +42,9 @@ How each was checked, besides the solver's own proof:
 - `lnts`: a bound in closed form. With speeds over `h` and heights over `h^2` the ends of the path are three sums of cosines
   and sines of the angles, and at two multipliers each angle is chosen by itself. It is within 1e-8 of the value. That
   this formula is the model was checked with every row of the `.gms` text at random points (8,400 rows).
+- `catmix`: a second program (Python) with the same recursion from the formula of the model, on a grid that does not adapt:
+  -0.04807079, -0.04806192, -0.04805903 and -0.04805772, all within 1e-4 of the value. That the formula is the model was checked
+  with every row of the `.gms` text at random points (18,024 rows).
 - `hadamard`: one program; the values agree with the maximal determinants in OEIS A003432.
 
 Not new to mathematics: the maximal determinants are known. That a planner's problem with concave production is convex,

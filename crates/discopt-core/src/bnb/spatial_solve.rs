@@ -717,6 +717,10 @@ pub struct Extra {
     /// is tried without it, with a bound from the multipliers of its best point
     /// (`docs/dev/performance-plan.md`, section 317). Read by the solver crate.
     pub timestep: bool,
+    /// A model that is a chain of stages with linear states for given controls, one control each and
+    /// few numbers between two stages, gets its bound by dynamic programming
+    /// (`docs/dev/performance-plan.md`, section 318). Read by the solver crate.
+    pub stages: bool,
 }
 
 impl Default for Extra {
@@ -737,13 +741,14 @@ impl Default for Extra {
             semidefinite: true,
             one_sided: true,
             timestep: true,
+            stages: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 15] = [
+    pub const NAMES: [&'static str; 16] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -759,6 +764,7 @@ impl Extra {
         "semidefinite",
         "one_sided",
         "timestep",
+        "stages",
     ];
 
     /// The switch of the method called `name`.
@@ -779,6 +785,7 @@ impl Extra {
             "semidefinite" => Some(&mut self.semidefinite),
             "one_sided" => Some(&mut self.one_sided),
             "timestep" => Some(&mut self.timestep),
+            "stages" => Some(&mut self.stages),
             _ => None,
         }
     }

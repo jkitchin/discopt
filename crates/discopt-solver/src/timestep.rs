@@ -62,13 +62,13 @@ const FAIR: f64 = 0.05;
 /// `num[0] num[1] .. of[0] of[1] .. / (den[0] den[1] ..)`. Numbers are not multiplied with each
 /// other, as that may round.
 #[derive(Clone, Default)]
-struct Term {
-    num: Vec<f64>,
-    den: Vec<f64>,
-    of: Vec<ExprId>,
+pub(crate) struct Term {
+    pub(crate) num: Vec<f64>,
+    pub(crate) den: Vec<f64>,
+    pub(crate) of: Vec<ExprId>,
 }
 
-fn number(arena: &ExprArena, id: ExprId) -> Option<f64> {
+pub(crate) fn number(arena: &ExprArena, id: ExprId) -> Option<f64> {
     match arena.get(id) {
         ExprNode::Constant(v) => Some(*v),
         ExprNode::Parameter { value, .. } if value.len() == 1 => Some(value[0]),
@@ -298,10 +298,32 @@ fn degrees(ends: &[usize], h: usize, zero: &[Degree]) -> Option<Vec<f64>> {
 }
 
 /// A term, and the variables that each of its factors reads.
-type Read = (Term, Vec<BTreeSet<usize>>);
+pub(crate) type Read = (Term, Vec<BTreeSet<usize>>);
 
-fn reads(on: &[BTreeSet<usize>]) -> BTreeSet<usize> {
+pub(crate) fn reads(on: &[BTreeSet<usize>]) -> BTreeSet<usize> {
     on.iter().flatten().copied().collect()
+}
+
+/// The terms of the objective and of each row, all products of sums multiplied out; `None` if
+/// there are too many or one reads an array.
+pub(crate) fn read(model: &ModelRepr) -> Option<(Vec<Read>, Vec<Vec<Read>>)> {
+    let arena = &model.arena;
+    let mut left = GROWTH * arena.len();
+    let mut read = |id: ExprId| {
+        let terms = expand(arena, id, left)?;
+        left -= terms.len();
+        let on = |t: Term| {
+            let each = t.of.iter().map(|&f| columns(arena, f));
+            let all = each.collect::<Option<Vec<_>>>()?;
+            Some((t, all))
+        };
+        terms.into_iter().map(on).collect::<Option<Vec<_>>>()
+    };
+    let goal = read(model.objective)?;
+    let rows = (model.constraints.iter())
+        .map(|c| read(c.body))
+        .collect::<Option<Vec<_>>>()?;
+    Some((goal, rows))
 }
 
 /// How a model changes with `x_j = (h / H)^degree[j] z_j`.
@@ -319,22 +341,7 @@ impl Divided {
         if !(model.variables.iter()).all(|v| v.size == 1 && v.var_type == VarType::Continuous) {
             return None;
         }
-        let room = GROWTH * arena.len();
-        let mut left = room;
-        let mut read = |id: ExprId| {
-            let terms = expand(arena, id, left)?;
-            left -= terms.len();
-            let on = |t: Term| {
-                let each = t.of.iter().map(|&f| columns(arena, f));
-                let all = each.collect::<Option<Vec<_>>>()?;
-                Some((t, all))
-            };
-            terms.into_iter().map(on).collect::<Option<Vec<_>>>()
-        };
-        let goal = read(model.objective)?;
-        let rows = (model.constraints.iter())
-            .map(|c| read(c.body))
-            .collect::<Option<Vec<_>>>()?;
+        let (goal, rows) = read(model)?;
         // The variable that stands beside another one most often, if it does in every such term.
         let mut beside: BTreeMap<usize, usize> = BTreeMap::new();
         let mut mixed = 0;
@@ -506,7 +513,7 @@ impl Divided {
 }
 
 /// `(j, p)` where `f` is `x_j^p` with a whole number `p` other than 0.
-fn power_of(arena: &ExprArena, f: ExprId) -> Option<(usize, f64)> {
+pub(crate) fn power_of(arena: &ExprArena, f: ExprId) -> Option<(usize, f64)> {
     match arena.get(f) {
         ExprNode::Variable { index, size: 1, .. } => Some((*index, 1.0)),
         ExprNode::BinaryOp {

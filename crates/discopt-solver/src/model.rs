@@ -1805,6 +1805,7 @@ impl Model {
     /// | `semidefinite` | 1 | 0 tries no semidefinite relaxations on a quadratic model that is given in polar coordinates, as `v w cos(s - t)`, or has quadratic parts that 0/1 variables switch on |
     /// | `one_sided` | 1 | 0 tries no bound from the convex sides of the rows alone, at the multipliers of the best point, on a model whose equations have one each |
     /// | `timestep` | 1 | 0 does not divide out a variable that only sets the scale of others, such as the step in a model of the least time |
+    /// | `stages` | 1 | 0 tries no dynamic programming on a model of stages whose states are linear for a given control, such as a reactor with a choice of catalyst along its length |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

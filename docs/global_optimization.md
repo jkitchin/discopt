@@ -384,6 +384,15 @@ and each variable goes to its least value by itself. This often is the whole pro
 (`without h as a factor, at the multipliers of the best point: bound ..`), for 400 steps too. That `h` cannot
 be close to 0 is shown first. The option `timestep` of the Rust solver switches the step off.
 
+In a chain of stages with one control each, such as a reactor with a choice of catalyst along its length, a harvest
+or a switched linear system, everything is linear in the states once the controls are given. Then the least cost to come
+is a concave function of what one stage hands to the next, and if that is two numbers (or one, with constants beside the
+states) it is a function of one direction. The solver bounds it from the last stage to the first on a grid of directions and
+of intervals of the control, and refines both until the gap is closed
+(`101 stages, 500 directions, 256 intervals: bound ..`). The time grows with the number of stages, not with the
+number of ways to choose the controls. Ends of states and rows over several stages take part with a price, which can leave a
+gap to the search. The option `stages` of the Rust solver switches the step off.
+
 One step goes before it. A nonconvex continuous model in which everything is linear or
 quadratic is first given to its Shor relaxation. That settles the model in about the time of
 a local solve, or it does not at all, and then the route begins with `lagrangian-convex`

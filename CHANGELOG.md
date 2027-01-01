@@ -79,6 +79,11 @@ The release procedure that produces these entries is documented in
   make the bound. `lnts100`, `lnts200` and `lnts400` of MINLPLib, which no solver listed there has closed, take 1 to 5 s on one
   thread, and 16 of 16 random flights with a free time step are proved where the search proved one in 8 s. The option
   `timestep = 0` of the Rust solver switches it off.
+- **A choice along a reactor is proved best by dynamic programming.** Where a model is a chain of stages, each with one control,
+  and everything is linear in the states for given controls, the least cost to come is a concave function of the few numbers that
+  one stage hands to the next. The Rust solver bounds it from the last stage to the first, with room for all controls between two
+  grid values and for rounding. `catmix100`, `200`, `400` and `800` of MINLPLib, 38 to 3,000 % open until now, take 0.5 to 6 s on
+  one thread. Ends of states, budgets and fixed end values get a price. The option `stages = 0` of the Rust solver switches it off.
 
 - **Indicators, either-or constraints and SOS sets need no finite bounds (#2610).** In the Rust solver a part without a bound for
   its big-M row was refused, and is now searched case by case.
