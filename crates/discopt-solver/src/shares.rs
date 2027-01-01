@@ -155,7 +155,7 @@ fn roots(model: &ModelRepr) -> impl Iterator<Item = ExprId> + '_ {
 }
 
 /// The nodes that the objective and the rows read.
-fn reached(model: &ModelRepr) -> Vec<bool> {
+pub(crate) fn reached(model: &ModelRepr) -> Vec<bool> {
     let mut live = vec![false; model.arena.len()];
     for id in (model.constraints.iter().map(|c| c.body)).chain([model.objective]) {
         live[id.0] = true;

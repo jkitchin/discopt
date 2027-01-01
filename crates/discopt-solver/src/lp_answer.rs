@@ -64,7 +64,8 @@ impl Basis {
 }
 
 /// A direction in which an unbounded linear program goes on for ever: from any feasible point,
-/// every step along it is feasible, and the objective improves with the step.
+/// every step along it is feasible, and the objective improves with the step. Where the costs tie
+/// with the rows but for rounding, it does so in exact arithmetic, by less than `f64` may show.
 #[derive(Clone, Debug)]
 pub struct PrimalRay(Multipliers);
 

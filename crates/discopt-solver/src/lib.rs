@@ -210,7 +210,17 @@ pub fn solve(whole: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRe
     let model = expanded.as_ref().unwrap_or(whole);
     let folded = (check_nesting(model).is_err()).then(|| rewrite::chains_as_sums(model));
     let model = folded.as_ref().unwrap_or(model);
-    let fitted = forms::by_range(model);
+    let fitted = forms::by_range(model)?;
+    if forms::has_angle(model) {
+        let Some(fitted) = &fitted else {
+            // The bounds and rows leave no point, as this search finds before it reads a function.
+            return solve_spatial_with(model, &remaining(opts, started), None);
+        };
+        let _form = stands_as_it_is(fitted, whole);
+        let mut found = solve(fitted, &remaining(opts, started))?;
+        of_angles(&mut found, model, opts);
+        return Ok(found);
+    }
     let model = fitted.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
@@ -294,7 +304,18 @@ fn convex_only(
     if linear::is_linear(model) {
         return Ok(None);
     }
-    let fitted = forms::by_range(model);
+    let fitted = forms::by_range(model)?;
+    if forms::has_angle(model) {
+        let Some(fitted) = &fitted else {
+            return Ok(None); // the model has no point
+        };
+        let _form = stands_as_it_is(fitted, whole);
+        let mut found = convex_only(fitted, &remaining(opts, started), prove_time, how)?;
+        if let Some(s) = &mut found {
+            of_angles(s, model, opts);
+        }
+        return Ok(found);
+    }
     let model = fitted.as_ref().unwrap_or(model);
     let _written_out = stands_as_it_is(model, whole);
     let summed = exact_sums(model);
@@ -1422,6 +1443,20 @@ fn as_given(
         if !worth.zip(found.bound).is_some_and(closed) {
             found.status = SolveStatus::Unresolved;
         }
+    }
+}
+
+/// `found` for `given` with its angles in another form ([`forms`]), which has other values for
+/// points that are outside of the bounds by a tolerance: as an answer for `given`.
+fn of_angles(found: &mut Solution, given: &ModelRepr, opts: &SolveOptions) {
+    let unbounded = found.status == SolveStatus::Unbounded;
+    let every_point = exact_sums::Folded {
+        loose: true,
+        ..Default::default()
+    };
+    as_given(found, given, &every_point, opts);
+    if unbounded {
+        found.status = SolveStatus::Unbounded; // inside of the bounds the forms are the same
     }
 }
 

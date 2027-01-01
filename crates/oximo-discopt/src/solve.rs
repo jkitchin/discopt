@@ -1,8 +1,8 @@
 //! One or more solves of [`Problem`]s on a model that stays in memory.
 
 use crate::translate::{Problem, Resident};
-use crate::{backend, DiscoptOptions};
-use discopt_solver::{OptionValue, Outcome};
+use crate::{backend, rejection, DiscoptOptions};
+use discopt_solver::{ModelError, OptionValue, Outcome, RefusalKind};
 use oximo_solver::SolverError;
 use std::time::{Duration, Instant};
 
@@ -79,7 +79,7 @@ impl Engine {
             0 | 1 => native.solve().map(|o| vec![o]),
             _ => native.solve_pool(count),
         };
-        let outcomes = found.map_err(backend)?;
+        let outcomes = found.map_err(refused)?;
         self.state = Some(State {
             params: opts.params().to_vec(),
             problem,
@@ -92,5 +92,18 @@ impl Engine {
     pub(crate) fn last(&mut self) -> (&Problem, &mut Resident) {
         let state = self.state.as_mut().expect("a solve that ended well");
         (&state.problem, &mut state.resident)
+    }
+}
+
+/// The answer for a model with a function that the solver has no method for, at least not for
+/// these ranges, or that of any other error.
+fn refused(why: ModelError) -> SolverError {
+    match why {
+        ModelError::Refused(why)
+            if matches!(why.kind, RefusalKind::Function | RefusalKind::Exponent) =>
+        {
+            rejection(why.to_string())
+        }
+        why => backend(why),
     }
 }

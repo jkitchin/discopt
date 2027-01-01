@@ -884,7 +884,7 @@ fn entropies_are_closed_at_zero() {
 #[test]
 fn each_function_is_solved_to_its_grid_optimum() {
     type F = (&'static str, fn(Expr) -> Expr, fn(f64) -> f64, f64, f64);
-    let cases: [F; 26] = [
+    let cases: [F; 28] = [
         ("tan", Expr::tan, f64::tan, -1.2, 1.3),
         ("asin", Expr::asin, f64::asin, -1.0, 0.9),
         ("acos", Expr::acos, f64::acos, -0.9, 1.0),
@@ -914,6 +914,8 @@ fn each_function_is_solved_to_its_grid_optimum() {
         ("log2", Expr::log2, f64::log2, 0.2, 4.0),
         ("log10", Expr::log10, f64::log10, 0.2, 4.0),
         ("xlogx", Expr::xlogx, xlogx, 0.0, 2.0),
+        ("entropy", Expr::entropy, |t| -xlogx(t), 0.0, 2.0),
+        ("exp2", Expr::exp2, f64::exp2, -2.0, 1.5),
         (
             "centropy",
             |x| x.clone().centropy(3.0 - x),
@@ -988,6 +990,191 @@ fn each_function_is_solved_to_its_grid_optimum() {
             assert!(b >= best - tol, "{name}: {b} {best}");
         }
     }
+}
+
+/// An angle on each side of its jump, as far as the bounds or the rows tell, against a grid.
+#[test]
+fn angles_are_solved_to_their_grid_optimum() {
+    type Box = [(f64, f64); 2];
+    // The box of `y` and `x`, and a row `c . (y, x) >= 0.25`.
+    let cases: [(&str, Box, Option<[f64; 2]>); 8] = [
+        ("right", [(-2.0, 2.0), (0.2, 3.0)], None),
+        ("above", [(0.3, 2.0), (-3.0, 2.0)], None),
+        ("below", [(-2.0, -0.3), (-3.0, 2.0)], None),
+        ("above and right", [(0.3, 2.0), (1.0, 2.0)], None),
+        (
+            "right by a row",
+            [(-2.0, 2.0), (-1.0, 3.0)],
+            Some([0.0, 1.0]),
+        ),
+        (
+            "below by a row",
+            [(-2.0, 1.0), (-3.0, 3.0)],
+            Some([-1.0, 0.0]),
+        ),
+        ("x is a number", [(-2.0, 3.0), (2.0, 2.0)], None),
+        ("y is a number", [(-1.0, -1.0), (-2.0, 3.0)], None),
+    ];
+    for (name, [of_y, of_x], row) in cases {
+        for sense in [Minimize, Maximize] {
+            let mut m = Model::new();
+            let y = m.add_var(Continuous, of_y.0, of_y.1).unwrap();
+            let x = m.add_var(Continuous, of_x.0, of_x.1).unwrap();
+            if let Some([a, b]) = row {
+                m.add_constraint(0.25, a * y + b * x, f64::INFINITY)
+                    .unwrap();
+            }
+            let cost = y.atan2(x) * x + 0.3 * y.pow(2.0) - 0.2 * x;
+            m.set_objective(sense, cost.clone()).unwrap();
+            assert_eq!(m.refusal().unwrap(), None, "{name}");
+            let sign = if sense == Minimize { 1.0 } else { -1.0 };
+            let at = |(l, u): (f64, f64), k: u32| l + (u - l) * f64::from(k) / 800.0;
+            let mut best = f64::INFINITY;
+            for (i, k) in (0..=800).flat_map(|i| (0..=800).map(move |k| (i, k))) {
+                let (y, x) = (at(of_y, i), at(of_x, k));
+                if row.is_none_or(|[a, b]| a * y + b * x >= 0.25) {
+                    best = best.min(sign * (y.atan2(x) * x + 0.3 * y * y - 0.2 * x));
+                }
+            }
+            let s = m.solve().unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{name}");
+            let (v, b) = (sign * s.objective.unwrap(), sign * s.bound.unwrap());
+            assert!(
+                (s.evaluate(&cost).unwrap() - sign * v).abs() <= 1e-9,
+                "{name}"
+            );
+            let tol = 1e-2 * (1.0 + best.abs());
+            assert!(
+                b <= best + 1e-9 && v <= best + 1e-6,
+                "{name}: {v} {b} {best}"
+            );
+            assert!(b >= best - tol, "{name}: {b} {best}");
+        }
+    }
+}
+
+/// An angle of fixed variables is a number, and the linear model that is left has no optimum.
+#[test]
+fn an_angle_does_not_hold_an_unbounded_model() {
+    let mut m = Model::new();
+    let y = m.add_var(Continuous, 1.0, 1.0).unwrap();
+    let x = m.add_var(Continuous, -2.0, -2.0).unwrap();
+    let z = m.add_var(Continuous, f64::NEG_INFINITY, 1.0).unwrap();
+    m.set_objective(Minimize, y.atan2(x) + z).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Unbounded);
+    m.set_objective(Maximize, y.atan2(x) + z).unwrap();
+    optimal(&m, 1f64.atan2(-2.0) + 1.0);
+}
+
+/// What a function needs of its arguments is asked of the model before a solve, and the solve
+/// gives the same answer.
+#[test]
+fn a_function_outside_of_its_part_is_refused() {
+    let same = |m: &Model, what: &str| {
+        let why = m.refusal().unwrap().expect(what).to_string();
+        assert!(why.contains(what), "{why}");
+        match m.solve() {
+            Err(ModelError::Refused(by)) => assert_eq!(by.to_string(), why),
+            other => panic!("{what}: {other:?}"),
+        }
+    };
+    let solved = |m: &Model, want: f64| {
+        assert_eq!(m.refusal().unwrap(), None);
+        optimal(m, want);
+    };
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    m.set_objective(Minimize, y.atan2(x)).unwrap();
+    same(&m, "atan2");
+    // Not read any more, and in a row that says nothing of `x`.
+    m.set_objective(Minimize, x).unwrap();
+    solved(&m, -1.0);
+    let row = m.add_constraint(0.5, y.atan2(x), 1.0).unwrap();
+    same(&m, "atan2");
+    m.add_constraint(0.5, x + 0.1 * y, 2.0).unwrap();
+    solved(&m, 0.5 / (1.0 + 0.1 * 1f64.tan()));
+    m.delete_constraint(row).unwrap();
+    // No point at all: there is nothing to refuse.
+    m.set_objective(Minimize, y.atan2(x - 0.9)).unwrap();
+    same(&m, "atan2");
+    m.add_constraint(5.0, x + y, 6.0).unwrap();
+    assert_eq!(m.refusal().unwrap(), None);
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -1.0, 1.0).unwrap();
+    let n = m.add_var(Integer, 2.0, 3.0).unwrap();
+    m.set_objective(Minimize, x.powf(n)).unwrap();
+    same(&m, "variable exponent");
+    m.add_constraint(0.5, x, 1.0).unwrap();
+    solved(&m, 0.125);
+    // Two values, which a table has.
+    m.set_objective(Minimize, Expr::from(-2.0).powf(n)).unwrap();
+    solved(&m, -8.0);
+    m.set_objective(Minimize, Expr::from(2.0).powf(-n)).unwrap();
+    solved(&m, 0.125);
+}
+
+/// The angle of two numbers or fixed variables. Zero has no sign, as the numbers 0 and -0 are the same.
+#[test]
+fn angles_of_numbers() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    let mut m = Model::new();
+    let t = m.add_var(Continuous, 2.0, 3.0).unwrap();
+    let a = m.add_var(Continuous, 0.0, 0.0).unwrap();
+    let b = m.add_var(Continuous, 0.0, 0.0).unwrap();
+    for (y, x, angle) in [
+        (1.0, 1.0, FRAC_PI_4),
+        (-1.0, -1.0, -3.0 * FRAC_PI_4),
+        (0.0, -1.0, PI),
+        (-0.0, -1.0, PI),
+        (0.0, -0.0, 0.0),
+        (-3.0, 0.0, -FRAC_PI_2),
+    ] {
+        let want = angle * if angle < 0.0 { 3.0 } else { 2.0 };
+        let of_numbers = Expr::from(y).atan2(x);
+        m.set_bounds(a, y, y).unwrap();
+        m.set_bounds(b, x, x).unwrap();
+        for of in [of_numbers, a.atan2(b)] {
+            m.set_objective(Minimize, t * of).unwrap();
+            let s = m.solve().unwrap();
+            assert!((s.objective.unwrap() - want).abs() < 1e-9, "{y} {x}");
+        }
+        let s = m.solve().unwrap();
+        assert_eq!(s.evaluate(&(y * t / t).atan2(x * t / t)).unwrap(), angle);
+    }
+}
+
+/// A rotated cone holds no point with two negative sides, whose product is as good.
+#[test]
+fn a_rotated_cone_has_one_half() {
+    let mut m = Model::new();
+    let u = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let v = m.add_var(Continuous, -10.0, 10.0).unwrap();
+    let w = m.add_var(Continuous, 3.0, 9.0).unwrap();
+    let cone = m
+        .add_rotated_norm([w.into(), Expr::from(4.0)], u, v)
+        .unwrap();
+    m.set_objective(Minimize, u + v).unwrap();
+    let s = optimal(&m, 50f64.sqrt());
+    near(&s, u, 12.5f64.sqrt());
+    near(&s, w, 3.0);
+    // `|(2 w, 8, 2 u - v)| <= 2 u + v`: moving that side by `d` moves `u + v` by `d * force`.
+    let force = m.multipliers(&s).unwrap().dual(cone).unwrap().abs();
+    let less = |d: f64| {
+        let mut m = Model::new();
+        let u = m.add_var(Continuous, 0.0, 10.0).unwrap();
+        let v = m.add_var(Continuous, 0.0, 10.0).unwrap();
+        m.add_norm([Expr::from(6.0), 8.0.into(), 2.0 * u - v], 2.0 * u + v - d)
+            .unwrap();
+        m.set_objective(Minimize, u + v).unwrap();
+        m.solve().unwrap().objective.unwrap()
+    };
+    let slope = (less(1e-2) - less(-1e-2)) / 2e-2;
+    assert!((force - slope).abs() < 1e-3, "{force} {slope}");
+    m.set_bounds(v, -10.0, -1.0).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
 }
 
 /// `(1 + erf(t / sqrt(2))) / 2` by the series of `erf`, for `|t| <= 3`.

@@ -16,19 +16,26 @@ use super::one_lp::{lp_options, solve_cold};
 use super::{LpSolve, LpStatus, SparseCols};
 use crate::bnb::milp_driver::lp_safe_bound;
 use crate::clock::{self, Instant};
-use crate::lp::basis::{Basis, BASIC};
+use crate::lp::basis::{Basis, AT_LOWER, BASIC};
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
 /// The most work of one decision: the products of all operands' lengths in words, and the rows
-/// looked at. It is about a second.
+/// looked at. It is a few seconds.
 const WORK: u64 = 5_000_000;
+/// The same for a second look at a program whose ties leave no direction: some hundredths of a
+/// second.
+const SECOND_LOOK: u64 = WORK / 100;
 /// The largest multiplier of a row that proves a bound, for costs of 1. A point misses its rows by
 /// a tolerance, and what it gains by that is as many times larger.
 const MULTIPLIER: f64 = 1e6;
 /// The LP layer's infinity.
 const INF: f64 = 1e20;
+/// A reduced cost that is a smaller share of its terms may be 0 but for rounding.
+const TIE: f64 = 1e-9;
+/// How often [`Program::confine`] goes over the rows. What it leaves only takes more time.
+const CONFINE_PASSES: usize = 20;
 
 /// `min c x, A x = b, l <= x <= u`.
 #[derive(Clone, Copy)]
@@ -61,7 +68,20 @@ pub enum End {
     Open,
 }
 
+/// Why [`Program::exact_bound`] has none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NoBound {
+    /// It is not decided within the work or the time.
+    TooMuchWork,
+    /// The objective has no end, or the multipliers that show one are too large.
+    NotProven,
+}
+
 type Row = BTreeMap<usize, BigRational>;
+/// Whether a column may go up, and down.
+type Ways = (bool, bool);
+/// It stays where it is.
+const SHUT: Ways = (false, false);
 
 /// The rows solved for a basic column each: `x_basic + row x = 0`. A column with two bounds
 /// stays where it is, and the right-hand side is one of these.
@@ -70,9 +90,9 @@ struct Cone {
     /// `None` for a row that no column was found for yet: nothing in it may move.
     basic: Vec<Option<usize>>,
     cost: Row,
-    /// Whether each column may go up, and down.
-    ways: Vec<(bool, bool)>,
+    ways: Vec<Ways>,
     work: u64,
+    most: u64,
     deadline: Option<Instant>,
 }
 
@@ -103,13 +123,17 @@ impl Cone {
         for other in self.rows.iter_mut().chain([&mut self.cost]) {
             if let Some(by) = other.remove(&j) {
                 take_off(other, &by, &row, &mut self.work);
+                // Nothing looks at the rows after this.
+                if self.work > self.most || clock::over(self.deadline) {
+                    return;
+                }
             }
         }
         self.rows[i] = row;
     }
 
     fn is_over(&self) -> bool {
-        self.work > WORK || clock::over(self.deadline)
+        self.work > self.most || clock::over(self.deadline)
     }
 
     /// Every row gets a column below `n`, those of `first` before others. A row that is left has
@@ -187,11 +211,9 @@ impl Cone {
 impl Program<'_> {
     /// The columns that are open on a side, or `all` with the right-hand side as column `n` and
     /// after it one for each row, which ends with the multiplier of the row as its cost.
-    /// `None` where a pivot for each row is too much work.
-    fn cone(&self, all: bool, deadline: Option<Instant>) -> Option<Cone> {
-        let entries = self.a.raw().2.len() as u64;
-        let work = entries + (self.m as u64).pow(2);
-        if work > WORK {
+    /// `None` where a pivot for each row is more than `most` work.
+    fn cone(&self, all: bool, most: u64, deadline: Option<Instant>) -> Option<Cone> {
+        if self.least_work() > most {
             return None;
         }
         let mut cone = Cone {
@@ -201,7 +223,8 @@ impl Program<'_> {
             ways: (0..self.n)
                 .map(|j| (self.u[j] >= INF, self.l[j] <= -INF))
                 .collect(),
-            work: entries,
+            work: self.a.raw().2.len() as u64,
+            most,
             deadline,
         };
         cone.ways.resize(self.n + 1 + self.m, (false, false));
@@ -224,31 +247,47 @@ impl Program<'_> {
         Some(cone)
     }
 
-    fn decided(&self, all: bool, basis: &Basis, deadline: Option<Instant>) -> Option<(End, Cone)> {
-        let mut cone = self.cone(all, deadline)?;
+    fn decided(
+        &self,
+        all: bool,
+        basis: &Basis,
+        most: u64,
+        deadline: Option<Instant>,
+    ) -> Option<(End, Cone)> {
+        let mut cone = self.cone(all, most, deadline)?;
         let known = basis.col_status.len() == self.n;
         let first: Vec<usize> = (0..self.n)
             .filter(|&j| known && basis.col_status[j] == BASIC)
             .collect();
         let end = cone.start(&first, self.n).then(|| cone.decide())?;
-        Some((end, cone))
+        (end != End::Open).then_some((end, cone))
     }
 
     /// Whether the objective has an end. That does not depend on `b`, as long as there is a
     /// feasible point. `basis` is where to begin: the last one of a solve in floating point
     /// leaves the fewest steps.
     pub fn end(&self, basis: &Basis, deadline: Option<Instant>) -> End {
-        self.decided(false, basis, deadline)
+        self.end_within(WORK, basis, deadline)
+    }
+
+    fn end_within(&self, most: u64, basis: &Basis, deadline: Option<Instant>) -> End {
+        self.decided(false, basis, most, deadline)
             .map_or(End::Open, |(end, _)| end)
     }
 
     /// A lower bound of the objective, proven by exact multipliers for the rows. Where rows and
     /// costs tie on an open column, none in floating point may prove any. It is the optimum if
     /// `basis` is optimal.
-    pub fn exact_bound(&self, basis: &Basis, deadline: Option<Instant>) -> Option<f64> {
-        let (End::Bounded, cone) = self.decided(true, basis, deadline)? else {
-            return None;
+    pub fn exact_bound(&self, basis: &Basis, deadline: Option<Instant>) -> Result<f64, NoBound> {
+        let decided = self.decided(true, basis, WORK, deadline);
+        let (End::Bounded, cone) = decided.ok_or(NoBound::TooMuchWork)? else {
+            return Err(NoBound::NotProven);
         };
+        self.bound_of(&cone).ok_or(NoBound::NotProven)
+    }
+
+    /// What the costs of `cone`, which has all columns, prove.
+    fn bound_of(&self, cone: &Cone) -> Option<f64> {
         let largest = self.c.iter().fold(0.0f64, |a, c| a.max(c.abs()));
         let most = BigRational::from_float(MULTIPLIER * largest)?;
         if cone.cost.range(self.n + 1..).any(|(_, y)| y.abs() > most) {
@@ -290,6 +329,156 @@ impl Program<'_> {
         self.end(&self.solved(deadline).basis, deadline)
     }
 
+    /// [`Self::end`] from what ties alone, which takes far less work; `None` where nothing does,
+    /// and floating point can tell that the objective has an end.
+    ///
+    /// Columns that the signs of a row keep where they are, and then those that cost something by
+    /// more than rounding, are left out. Where more is left than a basis, which has no direction
+    /// of its own, that is decided in exact arithmetic. A ray is one of the whole program. That
+    /// there is none is exact for a small program. For a larger one it is so but for the columns
+    /// left out for their cost: a ray may need 1e-17 of one. `known` are the last basis and the
+    /// multipliers of a solve of this program.
+    pub fn end_of_ties(
+        &self,
+        known: Option<(&Basis, &[f64])>,
+        deadline: Option<Instant>,
+    ) -> Option<End> {
+        let mut ways: Vec<Ways> = (0..self.n)
+            .map(|j| (self.u[j] >= INF, self.l[j] <= -INF))
+            .collect();
+        self.confine(&mut ways);
+        if self.never_pays(&ways) {
+            return None;
+        }
+        let solved;
+        // Not every solve has them.
+        let all = |(b, y): &(&Basis, &[f64])| y.len() == self.m && b.col_status.len() == self.n;
+        let (basis, dual) = match known.filter(all) {
+            Some((basis, dual)) => (basis.clone(), dual),
+            None => {
+                let part = self.part(&ways);
+                if part.program().least_work() > WORK {
+                    return Some(End::Open);
+                }
+                let r = part.solved_in_the_unit_box(deadline);
+                if r.status != LpStatus::Optimal {
+                    return Some(End::Open);
+                }
+                solved = part.of_the_whole(&r, self);
+                (solved.0, &solved.1[..])
+            }
+        };
+        for (j, (up, down)) in ways.iter_mut().enumerate() {
+            let (rows, values) = self.a.col(j);
+            let (mut cost, mut size) = (self.c[j], self.c[j].abs());
+            for (&i, &a) in rows.iter().zip(values) {
+                cost -= a * dual[i];
+                size += (a * dual[i]).abs();
+            }
+            *up &= cost <= TIE * size;
+            *down &= cost >= -TIE * size;
+        }
+        self.confine(&mut ways);
+        let mut left = ways.iter().zip(&basis.col_status);
+        if left.all(|(way, status)| *way == SHUT || *status == BASIC) || self.never_pays(&ways) {
+            return None;
+        }
+        let part = self.part(&ways);
+        let status = part.columns.iter().map(|&j| basis.col_status[j]);
+        let its = Basis {
+            col_status: status.collect(),
+            basic_vars: Vec::new(),
+            dse: None,
+        };
+        Some(match part.program().end(&its, deadline) {
+            End::Ray(ray) => End::Ray(ray.into_iter().map(|(k, v)| (part.columns[k], v)).collect()),
+            End::Bounded => match self.end_within(SECOND_LOOK, &basis, deadline) {
+                End::Open => End::Bounded,
+                end => end,
+            },
+            End::Open => End::Open,
+        })
+    }
+
+    /// Close the ways that no direction takes: what goes up in a row needs something else that can
+    /// go down in it.
+    fn confine(&self, ways: &mut [Ways]) {
+        // What the way of a column does to a row, by the sign of its coefficient.
+        let in_row = |(up, down): Ways, a: f64| if a > 0.0 { (up, down) } else { (down, up) };
+        let entries = |j: usize| {
+            let (rows, values) = self.a.col(j);
+            let all = rows.iter().copied().zip(values.iter().copied());
+            all.filter(|(_, a)| *a != 0.0)
+        };
+        for _ in 0..CONFINE_PASSES {
+            // How many can go up in each row, and down.
+            let mut can = vec![(0usize, 0usize); self.m];
+            for (j, &way) in ways.iter().enumerate().filter(|(_, w)| **w != SHUT) {
+                for (i, a) in entries(j) {
+                    let (up, down) = in_row(way, a);
+                    can[i].0 += usize::from(up);
+                    can[i].1 += usize::from(down);
+                }
+            }
+            let mut closed = false;
+            for (j, way) in ways.iter_mut().enumerate().filter(|(_, w)| **w != SHUT) {
+                let before = *way;
+                for (i, a) in entries(j) {
+                    let (up, down) = in_row(before, a);
+                    let others = (can[i].0 > usize::from(up), can[i].1 > usize::from(down));
+                    let (up, down) = in_row((up && others.1, down && others.0), a);
+                    *way = (way.0 && up, way.1 && down);
+                }
+                closed |= *way != before;
+            }
+            if !closed {
+                return;
+            }
+        }
+    }
+
+    /// Whether every way that is open costs something or nothing.
+    fn never_pays(&self, ways: &[Ways]) -> bool {
+        let pays = |(&(up, down), &c): (&Ways, &f64)| up && c < 0.0 || down && c > 0.0;
+        !ways.iter().zip(self.c).any(pays)
+    }
+
+    /// What a pivot for each row takes.
+    fn least_work(&self) -> u64 {
+        self.a.raw().2.len() as u64 + (self.m as u64).pow(2)
+    }
+
+    /// The columns with an open way, and the rows they are in.
+    fn part(&self, ways: &[Ways]) -> Part {
+        let open = |j: &usize| ways[*j] != SHUT;
+        let columns: Vec<usize> = (0..self.n).filter(open).collect();
+        let mut at = vec![usize::MAX; self.m];
+        let mut rows = Vec::new();
+        let (mut col_ptr, mut row_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
+        for &j in &columns {
+            let (of, values) = self.a.col(j);
+            for (&i, &a) in of.iter().zip(values).filter(|(_, a)| **a != 0.0) {
+                if at[i] == usize::MAX {
+                    at[i] = rows.len();
+                    rows.push(i);
+                }
+                row_idx.push(at[i]);
+                vals.push(a);
+            }
+            col_ptr.push(row_idx.len());
+        }
+        let side = |open: bool, end: f64| if open { end } else { 0.0 };
+        Part {
+            a: SparseCols::from_csc(col_ptr, row_idx, vals),
+            c: columns.iter().map(|&j| self.c[j]).collect(),
+            l: columns.iter().map(|&j| side(ways[j].1, -INF)).collect(),
+            u: columns.iter().map(|&j| side(ways[j].0, INF)).collect(),
+            b: vec![0.0; rows.len()],
+            columns,
+            rows,
+        }
+    }
+
     /// Whether the objective is proven to have an end.
     pub fn is_bounded(&self, deadline: Option<Instant>) -> bool {
         let r = self.solved(deadline);
@@ -306,6 +495,61 @@ impl Program<'_> {
         let bound = || lp_safe_bound(&r, a, m, n, c, l, u, b);
         solved && bound().is_some_and(f64::is_finite)
             || self.end(&r.basis, deadline) == End::Bounded
+    }
+}
+
+/// Some columns of a program and the rows they are in, with the directions for its points.
+struct Part {
+    a: SparseCols,
+    c: Vec<f64>,
+    l: Vec<f64>,
+    u: Vec<f64>,
+    b: Vec<f64>,
+    columns: Vec<usize>,
+    rows: Vec<usize>,
+}
+
+impl Part {
+    fn program(&self) -> Program<'_> {
+        Program {
+            a: &self.a,
+            m: self.rows.len(),
+            n: self.columns.len(),
+            c: &self.c,
+            l: &self.l,
+            u: &self.u,
+            b: &self.b,
+        }
+    }
+
+    /// Each direction up to a component of 1.
+    fn solved_in_the_unit_box(&self, deadline: Option<Instant>) -> LpSolve {
+        let (l, u): (Vec<f64>, Vec<f64>) = (self.l.iter().zip(&self.u))
+            .map(|(l, u)| (l.max(-1.0), u.min(1.0)))
+            .unzip();
+        let boxed = Program {
+            l: &l,
+            u: &u,
+            ..self.program()
+        };
+        boxed.solved(deadline)
+    }
+
+    /// The basis and the multipliers of `r` by the columns and rows of the `whole`.
+    fn of_the_whole(&self, r: &LpSolve, whole: &Program) -> (Basis, Vec<f64>) {
+        let (mut col_status, mut dual) = (vec![AT_LOWER; whole.n], vec![0.0; whole.m]);
+        for (&j, &s) in self.columns.iter().zip(&r.basis.col_status) {
+            col_status[j] = s;
+        }
+        for (&i, &y) in self.rows.iter().zip(&r.dual) {
+            dual[i] = y;
+        }
+        let basis = Basis {
+            col_status,
+            basic_vars: Vec::new(),
+            dse: None,
+        };
+        (basis, dual)
     }
 }
 
@@ -350,7 +594,7 @@ mod tests {
                 b: &[1.5],
             };
             let end = program.solved_end(None);
-            let bound = program.exact_bound(&slack_basis(3), None);
+            let bound = program.exact_bound(&slack_basis(3), None).ok();
             if q(c_x) >= tie {
                 ended += 1;
                 assert_eq!(end, End::Bounded);
@@ -370,6 +614,45 @@ mod tests {
         assert_eq!((ended, endless), (1, 1));
     }
 
+    /// An exact proof takes seconds for some hundred rows, and most programs of that size need
+    /// none. Where it is too much work, [`Program::exact_bound`] says so.
+    #[test]
+    fn exact_work_is_for_what_ties() {
+        for (m, ties, bound) in [
+            (200, None, None),
+            (2300, Some(End::Open), Some(Err(NoBound::TooMuchWork))),
+        ] {
+            // `x_i + 0.7 x_(i-1) - s_i = 1`, all of them positive.
+            let (mut col_ptr, mut row_idx, mut vals) = (vec![0], Vec::new(), Vec::new());
+            for j in 0..m {
+                row_idx.extend([j, (j + 1) % m]);
+                vals.extend([1.0, 0.7]);
+                col_ptr.push(row_idx.len());
+            }
+            for i in 0..m {
+                row_idx.push(i);
+                vals.push(-1.0);
+                col_ptr.push(row_idx.len());
+            }
+            // `x_0` pays for itself, and its slack costs more than that.
+            let mut c = [vec![1.0; m], vec![0.0; m]].concat();
+            (c[0], c[m]) = (-0.5, 1.0);
+            let program = Program {
+                a: &SparseCols::from_csc(col_ptr, row_idx, vals),
+                m,
+                n: 2 * m,
+                c: &c,
+                l: &vec![0.0; 2 * m],
+                u: &vec![EDGE; 2 * m],
+                b: &vec![1.0; m],
+            };
+            assert_eq!(program.end_of_ties(None, None), ties);
+            if let Some(bound) = bound {
+                assert_eq!(program.exact_bound(&slack_basis(2 * m), None), bound);
+            }
+        }
+    }
+
     /// Either proof is checked against the program it is given for, on ties and beside them.
     #[test]
     fn either_proof_holds() {
@@ -380,7 +663,7 @@ mod tests {
             state ^= state << 17;
             (state % n as u64) as usize
         };
-        let (mut bounded, mut proven, mut rays) = (0, 0, 0);
+        let (mut bounded, mut proven, mut rays, mut nothing) = (0, 0, 0, 0);
         for _ in 0..3000 {
             let (m, n) = (1 + up_to(3), 2 + up_to(5));
             let numbers = [0.0, 0.0, 1.0, -1.0, 0.7, -0.3, 0.1, 3.0];
@@ -423,37 +706,56 @@ mod tests {
                     "{bound} {value}"
                 );
             };
+            let solved = program.solved(None);
+            let known = (solved.status == LpStatus::Optimal)
+                .then(|| program.end_of_ties(Some((&solved.basis, &solved.dual)), None));
+            let of_ties = [Some(program.end_of_ties(None, None)), known];
+            let of_ties = of_ties.into_iter().flatten();
             match program.end(&slack_basis(n), None) {
                 End::Bounded => {
                     bounded += 1;
+                    for ties in of_ties {
+                        assert!(matches!(ties, None | Some(End::Bounded)), "{ties:?}");
+                        nothing += usize::from(ties.is_none());
+                    }
                     // None where the rows agree up to rounding only.
                     let bounds = [slack_basis(n), program.solved(None).basis]
-                        .map(|basis| program.exact_bound(&basis, None));
+                        .map(|basis| program.exact_bound(&basis, None).ok());
                     bounds.into_iter().flatten().for_each(least);
                     proven += usize::from(bounds[1].is_some());
                     assert_eq!(program.solved_end(None), End::Bounded);
                 }
                 End::Ray(ray) => {
                     rays += 1;
-                    let mut d = vec![BigRational::zero(); n];
-                    for (j, v) in ray {
-                        assert!(!v.is_positive() || u[j] >= EDGE);
-                        assert!(!v.is_negative() || l[j] <= -EDGE);
-                        d[j] = v;
+                    let keeps_everything = |ray: Vec<(usize, BigRational)>| {
+                        let mut d = vec![BigRational::zero(); n];
+                        for (j, v) in ray {
+                            assert!(!v.is_positive() || u[j] >= EDGE);
+                            assert!(!v.is_negative() || l[j] <= -EDGE);
+                            d[j] = v;
+                        }
+                        for i in 0..m {
+                            let sum: BigRational = (0..n).map(|j| q(a[i * n + j]) * &d[j]).sum();
+                            assert!(sum.is_zero());
+                        }
+                        let cost: BigRational = (0..n).map(|j| q(c[j]) * &d[j]).sum();
+                        assert!(cost.is_negative());
+                    };
+                    keeps_everything(ray);
+                    for ties in of_ties {
+                        let Some(End::Ray(ray)) = ties else {
+                            panic!("{ties:?}")
+                        };
+                        keeps_everything(ray);
                     }
-                    for i in 0..m {
-                        let sum: BigRational = (0..n).map(|j| q(a[i * n + j]) * &d[j]).sum();
-                        assert!(sum.is_zero());
-                    }
-                    let cost: BigRational = (0..n).map(|j| q(c[j]) * &d[j]).sum();
-                    assert!(cost.is_negative());
-                    assert_eq!(program.exact_bound(&slack_basis(n), None), None);
+                    let none = Err(NoBound::NotProven);
+                    assert_eq!(program.exact_bound(&slack_basis(n), None), none);
                     assert!(matches!(program.solved_end(None), End::Ray(_)));
                 }
                 End::Open => panic!("a small program is decided"),
             }
         }
-        assert!(rays > 500 && proven > 500);
+        assert!(rays > 500 && proven > 500 && nothing > 500);
         assert!(100 * proven > 95 * bounded, "{proven} of {bounded}");
     }
 }

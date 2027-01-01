@@ -23,6 +23,11 @@ The release procedure that produces these entries is documented in
   all their digits in the lower tail, where `(1 + erf) / 2` has none, and `signed_pow(p)` is `sign(t) |t|^p`, with `cbrt` for the
   cube root. They have envelopes, curvature and bound tightening of their own. The oximo backend (`oximo-discopt`) made them from custom
   operators before, and now passes `normcdf`, `signpow` and `cbrt` on as they are.
+- **The Rust solver has `atan2`, `exp2`, `entropy` and rotated cones.** `y.atan2(x)` is solved where the bounds and rows keep it off
+  its jump at `y = 0, x < 0`, and refused by name where they do not; `add_rotated_norm` adds `|w|^2 <= 2 u v`. `Model::refusal`
+  tells without a solve whether such an angle, or a variable exponent of what can be negative, is in the way. The oximo backend
+  rewrote all of these itself, by the variables' bounds alone. As the solver counts the rows too, it now takes some models with
+  `atan2` or a variable exponent that it refused before.
 
 - **The Rust solver reads the logic of a `.nl` file (#2610).** Logical constraints (`and`, `or`, `not`, `==>`, `<==>`, `count`,
   `atleast` and its relatives, `numberof`, `alldiff`), which is also how indicator constraints are written there, `if`, and the
@@ -102,7 +107,19 @@ The release procedure that produces these entries is documented in
   and a MILP split an integer for ever, each point better than the last by 1e-15: 510,000 nodes in 30 s on five variables, now 1.
   Presolve made some of these itself, from a model with a clear optimum. An LP without a bound after its first node and a MILP
   after 1,000 nodes are now decided in exact arithmetic, by a direction or by a bound for each node. Of 1,000 LPs made to tie, 27
-  had no answer and all have one now; of 6,000 MILPs, 2 have none, for other reasons.
+  had no answer and all have one now; of 6,000 MILPs, 2 had none, for two other reasons: the first search ended by itself with
+  nodes it had left open, and no cut closed a gap between integers without bounds. Both are mended: cuts of whole numbers no
+  longer ask an integer for a bound, and are tried beside continuous variables where an integer has none.
+- **A linear model that has no optimum by rounding only is `unbounded`, and never `optimal`.** `min 0.1 x + 0.2 y + (0.1 + 0.2) z`
+  over `x + 2 y + 3 z >= 5` goes down for ever, by 2.8e-17 a step, as `0.1 + 0.2` is more than three times `0.1`. Which of
+  the two was said of such a model depended on the steps of the simplex method: `optimal` of about half. Each answer `optimal`
+  of a linear model with an open side is now checked for such a direction, in exact arithmetic where costs tie. The command and
+  the Rust library give the point as before; `Model.solve()` in Python gives none with `unbounded`. HiGHS and other solvers take
+  the cost for 0 and say `optimal`. A bound on the variables, or costs that do not tie by accident, make the model one with an
+  optimum. Where some hundred rows tie, that can take too much work, and the answer stays `optimal`.
+- **`solve_logic_oa` no longer calls a model unbounded that its disjunctions bound.** It first solves the model without them, and
+  took the verdict "unbounded" over if the point it got was in a case of each, though the direction may leave these cases. On `x + y`
+  with `-1 <= x - y <= 1`, `x <= 10`, and `x >= -5` or `-3 <= x <= 7`, that gave `unbounded` for an optimum of -11.
 - **A free variable of an LP is not put at 1e20.** Presolve can take a free column without a cost for the slack of its equation,
   and gave it the upper bound that it does not have when the solution was mapped back.
 - **A start basis for an LP without rows no longer panics.**

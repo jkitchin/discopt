@@ -79,6 +79,13 @@ shows up to 20 variables that are not 0. `-w FILE` writes them all.
 Only the first three rows are proofs. In the others `bound` still holds, and `objective` is the best
 solution that was found, if there is one.
 
+A linear model is taken with the numbers as the machine has them. If its costs are a multiple of a
+constraint but for the last digit, as `0.1 x + 0.2 y + 0.30000000000000004 z` and `x + 2 y + 3 z >= 5`
+are, and its variables have no bounds, the objective can improve for ever by less than any tolerance.
+Such a model is `unbounded`, where solvers that take a cost of `1e-17` for 0 say `optimal`. The command
+and the Rust library give the solution those find with it, and `Model.solve()` in Python gives none.
+Bounds on the variables give the model an optimum.
+
 ## Model files
 
 | Ending | Format | What it cannot say here |

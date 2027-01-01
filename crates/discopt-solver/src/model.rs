@@ -17,8 +17,8 @@ use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{Log, Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::Instant;
 use discopt_core::expr::{
-    centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc,
-    ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
+    atan2, centropy, xlogx, BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode,
+    MathFunc, ModelRepr, ObjectiveSense, UnOp, VarInfo, VarType,
 };
 use discopt_core::operator::{Operator, OperatorId, Registration};
 use discopt_core::signed_power::SignedPower;
@@ -242,7 +242,7 @@ pub(crate) enum Token {
     Neg,
     Bin(BinOp),
     Call(MathFunc),
-    /// A function of two: `Min`, `Max` or `Centropy`.
+    /// A function of two: `Min`, `Max`, `Centropy` or `Atan2`.
     Pick(MathFunc),
     /// A function of the caller's. The expression keeps it registered.
     Own(Function),
@@ -460,6 +460,13 @@ macro_rules! functions {
                 self.tokens.extend(other.into().tokens);
                 self.then(Token::Pick(MathFunc::Centropy))
             }
+            /// The angle of the point `(x, self)`, `atan2(self, x)`, from `-pi` to `pi`. It jumps
+            /// where `self` is 0 and `x` is negative, and a model in which the bounds and rows
+            /// leave room for that is refused: they must give `x > 0` or a sign of `self`.
+            pub fn atan2(mut self, x: impl Into<Expr>) -> Expr {
+                self.tokens.extend(x.into().tokens);
+                self.then(Token::Pick(MathFunc::Atan2))
+            }
             /// `sign(self) |self|^p` for a constant `p > 0`: a power that keeps the sign, as
             /// in the loss of pressure along a pipe, `signed_pow(1.852)` of the flow. For an odd
             /// whole `p` it is [`Expr::pow`]. Any other `p` than a positive number is refused
@@ -475,6 +482,14 @@ macro_rules! functions {
             /// The cube root, which is negative where `self` is.
             pub fn cbrt(self) -> Expr {
                 self.signed_pow(1.0 / 3.0)
+            }
+            /// `2 ^ self`
+            pub fn exp2(self) -> Expr {
+                (std::f64::consts::LN_2 * self).exp()
+            }
+            /// `-self * ln(self)`, which is 0 at 0: the other sign of [`Expr::xlogx`].
+            pub fn entropy(self) -> Expr {
+                -self.xlogx()
             }
             $($(#[$doc])* pub fn $name(self) -> Expr {
                 self.call($func)
@@ -497,6 +512,14 @@ macro_rules! functions {
             pub fn cbrt(self) -> Expr {
                 Expr::from(self).cbrt()
             }
+            /// `2 ^ self`
+            pub fn exp2(self) -> Expr {
+                Expr::from(self).exp2()
+            }
+            /// `-self * ln(self)`, see [`Expr::entropy`].
+            pub fn entropy(self) -> Expr {
+                Expr::from(self).entropy()
+            }
             /// The larger of the two.
             pub fn max(self, other: impl Into<Expr>) -> Expr {
                 Expr::from(self).max(other)
@@ -504,6 +527,10 @@ macro_rules! functions {
             /// The smaller of the two.
             pub fn min(self, other: impl Into<Expr>) -> Expr {
                 Expr::from(self).min(other)
+            }
+            /// The angle of the point `(x, self)`, see [`Expr::atan2`].
+            pub fn atan2(self, x: impl Into<Expr>) -> Expr {
+                Expr::from(self).atan2(x)
             }
             /// `self * ln(self / other)`, see [`Expr::centropy`].
             pub fn centropy(self, other: impl Into<Expr>) -> Expr {
@@ -713,6 +740,9 @@ impl Body {
                     match (l.number()?, r.number()?) {
                         (Some(a), Some(b)) if func == MathFunc::Centropy => {
                             called(l.start, k, centropy(a.value(), b.value()))
+                        }
+                        (Some(y), Some(x)) if func == MathFunc::Atan2 => {
+                            called(l.start, k, atan2(y.value(), x.value()))
                         }
                         (Some(a), Some(b)) => {
                             let most = func == MathFunc::Max;
@@ -1597,6 +1627,23 @@ impl Model {
         self.add_constraint(f64::NEG_INFINITY, squares.sqrt() - bound.into(), 0.0)
     }
 
+    /// Add `sum of terms^2 <= 2 u v` with `u >= 0` and `v >= 0`, a rotated second-order cone.
+    ///
+    /// Its row is `sqrt(sum of (2 terms)^2 + (2 u - v)^2) - (2 u + v) <= 0`, the same set: the
+    /// difference of the squares is four times that of the sides above. A multiplier
+    /// ([`Outcome::duals`], [`Multipliers`](crate::Multipliers)) is the one of this row.
+    pub fn add_rotated_norm<E: Into<Expr>>(
+        &mut self,
+        terms: impl IntoIterator<Item = E>,
+        u: impl Into<Expr>,
+        v: impl Into<Expr>,
+    ) -> Result<Constr, ModelError> {
+        let (u, v) = (2.0 * u.into(), v.into());
+        let twice = terms.into_iter().map(|t| 2.0 * t.into());
+        let all: Vec<Expr> = twice.chain([u.clone() - v.clone()]).collect();
+        self.add_norm(all, u + v)
+    }
+
     /// Add "at most one of `vars` is not zero". One without finite bounds is
     /// slower, as in [`add_indicator`](Self::add_indicator).
     pub fn add_sos1(&mut self, vars: &[Var]) -> Result<Constr, ModelError> {
@@ -2011,6 +2058,21 @@ impl Model {
             *held() = Some(memory);
         }
         out
+    }
+
+    /// Why [`solve`](Self::solve) refuses this model for a function that has to stay in a part
+    /// of its domain, without solving: an angle ([`Expr::atan2`]) that the bounds and rows do not
+    /// keep off its jump, or a power with a variable exponent ([`Expr::powf`]) of what can be
+    /// negative. `None` where there is no such function, or nothing against it.
+    ///
+    /// It goes by the model as it is, and any other reason to refuse one is that of the solve
+    /// alone.
+    pub fn refusal(&self) -> Result<Option<BuildRefusal>, ModelError> {
+        let (mut base, places) = Kept::of(self, None).split();
+        let logic = self.logic(&mut base.arena, &places)?;
+        let deadline = None;
+        let lowered = Lowered::new(base, logic, deadline).map_err(ModelError::NoFiniteBound)?;
+        Ok(crate::forms::refusal(lowered.model()))
     }
 
     /// Drop what earlier solves left in memory: the next one starts from nothing.
@@ -2510,6 +2572,7 @@ pub(crate) fn evaluate(
                     _ if a.is_nan() || b.is_nan() => f64::NAN,
                     MathFunc::Max => a.max(b),
                     MathFunc::Centropy => centropy(a, b),
+                    MathFunc::Atan2 => atan2(a, b),
                     _ => a.min(b),
                 }
             }

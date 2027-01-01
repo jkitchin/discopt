@@ -428,7 +428,12 @@ impl Maker {
                 1 => E::PowOf(Box::new(positive(a)), Box::new(b)),
                 2 => E::SignPow(Box::new(a), self.dice.pick(&[0.5, 1.5, 2.0, 3.0, 1.852])),
                 3 => E::CEntropy(Box::new(positive(a)), Box::new(positive(b))),
-                4 => E::Atan2(Box::new(a), Box::new(positive(b))),
+                // To the right of the jump, above it or below it.
+                4 => match self.dice.below(3) {
+                    0 => E::Atan2(Box::new(a), Box::new(positive(b))),
+                    1 => E::Atan2(Box::new(positive(a)), Box::new(b)),
+                    _ => E::Atan2(Box::new(E::f(F::Neg, positive(a))), Box::new(b)),
+                },
                 5 => E::Min(Box::new(a), Box::new(b)),
                 _ => E::Max(Box::new(a), Box::new(b)),
             };

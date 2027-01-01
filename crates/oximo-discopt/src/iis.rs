@@ -61,7 +61,11 @@ pub(crate) fn compute(model: &ModelCore, opts: &DiscoptOptions) -> Result<Iis, S
         let (trial, others) = open.split_at(size);
         let mut less = rest.clone();
         trial.iter().for_each(|&m| remove(&mut less, m));
-        let answer = ask(&less, probe())?;
+        let answer = match ask(&less, probe()) {
+            // Without these a function leaves the part of its domain it is solved on.
+            Err(SolverError::IncompatibleModel(_)) => Some(true),
+            answer => answer?,
+        };
         if answer == Some(false) {
             (rest, open) = (less, others);
             size *= 2;
