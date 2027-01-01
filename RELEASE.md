@@ -15,7 +15,8 @@ public API -- `Model.solve(solver="rust")` and the `discopt-solver` crate (#2610
 debugger for it (#2933), the oximo backend (#2948), and complementarity without bounds on
 its sides (#2974) -- changed defaults (most models are solved by the Rust crate, #2610 and
 #2914), and correctness fixes for false certificates and bounds (#2927, #2942, #2943,
-#2973)). The `[Unreleased]` section of `CHANGELOG.md` has the full list.
+#2973)). The `[Unreleased]` section of `CHANGELOG.md`
+and the files in `changelog.d/` have the full list.
 
 ---
 
@@ -215,6 +216,7 @@ directly; always re-export from org.
 
 ## 7. Changelog
 
+- [ ] `python scripts/collect_changelog.py` has moved the entries of `changelog.d/` into `## [Unreleased]`, and only its `README.md` is left there.
 - [ ] `CHANGELOG.md` has a new `## [X.Y.Z] - YYYY-MM-DD` section with entries grouped under **Added / Changed / Deprecated / Removed / Fixed / Security**.
 - [ ] Everything previously under `## [Unreleased]` has been moved into the new version section.
 - [ ] Entries cite PR numbers / commit hashes where helpful.

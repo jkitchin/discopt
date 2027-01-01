@@ -185,6 +185,11 @@ was believed.
   before the change and passes after.
 - Benchmark/perf claims in a PR must include the measurement (suite, baseline,
   numbers), not adjectives.
+- **Do not append to a file that every PR appends to.** A changelog entry is a file,
+  `changelog.d/<number>-<words>.<group>.md`, and a performance record is a file,
+  `docs/dev/performance/<number>-<words>.md`, with the number of the issue or PR. Cite the
+  record by its path. `CHANGELOG.md` and the numbered sections of `performance-plan.md` get no
+  new entries: open PRs kept taking the same section number and conflicting there.
 - **Never write an issue-closing keyword near a negation.** GitHub matches the
   substring: "Does **NOT** close #863" auto-closed #863 from PR #868. Write
   "supersedes #863" / "leaves #863 open", and re-check issue state after merging
@@ -255,7 +260,8 @@ not when a first increment lands. The lifecycle:
   issue #396). Loop-executable per its §0 protocol; fix P0/P1 items before
   performance work that touches the same layer.
 - `docs/dev/performance-plan.md` — measured cost model (CC1–CC5) and the record of
-  falsified hypotheses; treat its negative results as binding.
+  falsified hypotheses; treat its negative results as binding. New records are files in
+  `docs/dev/performance/`, just as binding.
 - `docs/design/relaxation-catalog.md` — what the relaxation layer has and its
   soundness rules; do not rebuild what it lists as done.
 

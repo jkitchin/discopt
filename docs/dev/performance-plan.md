@@ -8,6 +8,10 @@
 > *different family* whose cost profile (LP-bound) does **not** match the spatial
 > panel measured here — see §1.1.
 
+> **New records do not go here.** Each is a file in `docs/dev/performance/`, named after its
+> issue or pull request (`docs/dev/performance/README.md`). The numbered sections below stay,
+> and can be corrected in place.
+
 ## 0. The one non-negotiable: correctness is a gate, not a goal
 
 Every change ships **only if the correctness panel stays green** — speed is the
