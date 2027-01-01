@@ -113,7 +113,7 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     };
     let middle: Vec<f64> = lo.iter().zip(&hi).map(middle).collect();
     let mut local = PounceLocal::new(model).ok()?;
-    local = local.with_options(&opts.local_options).ok()?;
+    local = local.with_options(&crate::briefly(opts)).ok()?;
     let mut check = PointCheck::new(model).ok()?;
     let mut out = crate::unstarted(model, opts);
     (out.method, out.status) = (SolveMethod::Decomposition, SolveStatus::Unresolved);
@@ -170,8 +170,8 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     out.local_iterations = local.iterations();
     if let (Some(log), Some(v)) = (&opts.log, out.objective) {
         log.line(&format!(
-            "pairs of variables at the multipliers of a local solution: bound {:.9e}, point {v:.9e}",
-            out.bound.unwrap_or(f64::NAN)
+            "pairs of variables at the multipliers of a local solution: bound {}, point {v:.9e}",
+            crate::shown(out.bound)
         ));
     }
     out.x.is_some().then_some(out)

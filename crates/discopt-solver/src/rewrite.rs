@@ -149,7 +149,9 @@ pub(crate) struct Rewritten {
     zeros: Vec<Zero>,
     /// The shares that no row defines.
     loose: Vec<usize>,
-    /// The same without rows written shorter by others, if there are such.
+    /// Rows are written shorter by others.
+    shorter: bool,
+    /// The same without that, if neither has columns or rows of its own.
     plain: Option<ModelRepr>,
 }
 
@@ -171,10 +173,13 @@ impl Rewritten {
             return plain;
         }
         let mut out = Self::with_rows(model, less, deadline, all)?;
+        out.shorter = true;
         let plain = plain.map_or_else(|| model.clone(), |p| p.model().clone());
-        let same = plain.n_vars == out.model().n_vars
-            && plain.constraints.len() == out.model().constraints.len();
-        out.plain = same.then_some(plain);
+        // Columns of their own may stand for other things in the two, if they are as many or not.
+        let same = |m: &ModelRepr| {
+            m.n_vars == model.n_vars && m.constraints.len() == model.constraints.len()
+        };
+        out.plain = (same(&plain) && same(out.model())).then_some(plain);
         Some(out)
     }
 
@@ -279,12 +284,18 @@ impl Rewritten {
             shares,
             zeros,
             loose,
+            shorter: false,
             plain: None,
         })
     }
 
     pub(crate) fn model(&self) -> &ModelRepr {
         self.lowered.model()
+    }
+
+    /// Whether equations of two terms made others shorter ([`crate::twins`]).
+    pub(crate) fn is_shorter(&self) -> bool {
+        self.shorter
     }
 
     /// What the local solver is to read for [`Self::model`]. Rows that others make shorter are for

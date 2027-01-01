@@ -48,8 +48,12 @@ const STEPS: usize = 500;
 const FINEST: usize = 32_000;
 /// Of the gap, what the steps of the controls may cost.
 const FOR_CONTROLS: f64 = 0.25;
-/// Most values of one control.
+/// Most values of one control, and most tries for them.
 const VALUES: usize = 20_000;
+const TRIED: usize = 4 * VALUES;
+/// How far beyond `L` the values of `g` may go that are looked at, as a part of it. The table is as
+/// long as that.
+const BEYOND: f64 = 2.0;
 /// Of the gap, what may be left.
 const CLOSED: f64 = 0.9;
 /// Most parts of the box.
@@ -646,6 +650,7 @@ struct Want<'a> {
     slopes: (f64, f64),
     /// More of `g` than this no point has.
     top: f64,
+    deadline: Option<Instant>,
 }
 
 impl Grid {
@@ -666,13 +671,17 @@ impl Grid {
         }
         let (mut u, mut step) = (lo, (hi - lo) / 64.0);
         // The last value and its numbers, if it is in the grid.
-        let mut last = false;
+        let (mut last, mut tried) = (false, 0);
         while u < hi {
             if grid.between.len() > VALUES {
                 return None;
             }
             let least = ROUND * (1.0 + u.abs());
-            let (to, parts, b) = loop {
+            let (to, b) = loop {
+                tried += 1;
+                if tried > TRIED || clock::over(w.deadline) {
+                    return None;
+                }
                 let to = if u + 1.01 * step >= hi { hi } else { u + step };
                 let parts = s.at(arena, &Along::variable(u, to), w.prices);
                 if let Some(parts) = parts {
@@ -687,13 +696,22 @@ impl Grid {
                         rest: rest + ROUND * (rest.abs() + square * most * most),
                         values: parts.g.v,
                     };
+                    if b.values.0 > w.top {
+                        step *= 2.0; // no point is here, so that nothing has to be close
+                        break (to, b);
+                    }
                     let may = w.each + w.all * b.values.0.max(0.0);
                     let off = b.off((0.0, w.length), w.slopes);
-                    if off <= may {
+                    let far = b.values.1 > BEYOND * w.top;
+                    if off <= may && !far {
                         step *= (0.9 * (may / off.max(1e-300)).sqrt()).clamp(0.5, 2.0);
-                        break (to, parts, b);
+                        break (to, b);
                     }
-                    step = (to - u) * (0.9 * (may / off).sqrt()).clamp(0.1, 0.9);
+                    let by = match far {
+                        true => 0.5,
+                        false => (0.9 * (may / off).sqrt()).clamp(0.1, 0.9),
+                    };
+                    step = (to - u) * by;
                 } else {
                     step = 0.25 * (to - u);
                 }
@@ -701,11 +719,14 @@ impl Grid {
                     return None;
                 }
             };
-            if !(parts.g.v.0 >= 0.0 && b.rest.is_finite()) {
+            if b.values.0.is_nan() || b.values.0 < 0.0 {
                 return None;
             }
             grid.least = grid.least.min(b.values.0);
             if b.values.0 <= w.top {
+                if !b.rest.is_finite() {
+                    return None;
+                }
                 if !last {
                     grid.push(u, s.at(arena, &Along::variable(u, u), w.prices)?, square);
                 }
@@ -839,6 +860,9 @@ impl Sweep<'_> {
             .iter()
             .flat_map(|g| &g.g)
             .fold(0.0f64, |m, &g| m.max(g));
+        if top.is_nan() || top > 2.0 * BEYOND * length {
+            return None; // no grid of `Grid::of` has this, and the table would have no end
+        }
         let n = steps + 8 + (top / step).ceil() as usize;
         // What the row adds up before each control and from it on, at least and at most.
         let count = grids.len();
@@ -869,6 +893,9 @@ impl Sweep<'_> {
             let wide = best.len().div_ceil(parts);
             let mut costs = vec![0.0; grid.p.len()];
             for (part, best) in best.chunks_mut(wide).enumerate() {
+                if clock::over(deadline) {
+                    return None;
+                }
                 let first = from + part * wide;
                 let s = (first as f64 * step, (first + best.len() - 1) as f64 * step);
                 self.costs(grid, &table, s, step, &mut costs)?;
@@ -1100,7 +1127,7 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
         }
     }
     let mut local = PounceLocal::new(model).ok()?;
-    local = local.with_options(&opts.local_options).ok()?;
+    local = local.with_options(&crate::briefly(opts)).ok()?;
     let inner = SolveOptions {
         time_limit: time,
         ..opts.clone()
@@ -1111,7 +1138,7 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     let (Some(x), Some(value)) = (out.x.clone(), out.objective.map(|v| sign * v)) else {
         return Some(out);
     };
-    let (bound, parts) = proved(
+    let (bound, parts, whole) = proved(
         model,
         &sums,
         (&x, &lo, &hi),
@@ -1120,6 +1147,9 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
         (opts, deadline),
     );
     out.nodes = parts;
+    if let Some((bound, at)) = whole {
+        (out.root_bound, out.root_at) = (Some(sign * bound.min(value)), Some(at));
+    }
     if let Some(bound) = bound {
         let gap = (opts.rel_gap * value.abs()).max(opts.abs_gap);
         // A point that misses a row by the tolerance can be a little better than all that do not.
@@ -1133,9 +1163,9 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     }
     if let Some(log) = &opts.log {
         log.line(&format!(
-            "a table over a running sum for {} controls: bound {:.9e}, point {:.9e}",
+            "a table over a running sum for {} controls: bound {}, point {:.9e}",
             sums.stages.len(),
-            out.bound.unwrap_or(f64::NAN),
+            crate::shown(out.bound),
             sign * value
         ));
     }
@@ -1254,6 +1284,7 @@ impl Search<'_> {
             all: 0.5 * FOR_CONTROLS * self.gap / self.length,
             slopes,
             top: self.length,
+            deadline: self.deadline,
         };
         let mut made: HashMap<&str, Rc<Grid>> = HashMap::new();
         let mut grids = Vec::with_capacity(stages.len());
@@ -1336,13 +1367,13 @@ fn proved(
     value: f64,
     local: &mut PounceLocal,
     (opts, deadline): (&SolveOptions, Option<Instant>),
-) -> (Option<f64>, usize) {
+) -> (Option<f64>, usize, Option<(f64, Instant)>) {
     let finite = |j: usize| lo[j] > -1e20 && hi[j] < 1e20;
     if !finite(sums.ends[0]) || !sums.stages.iter().all(|s| finite(s.j)) {
-        return (None, 0);
+        return (None, 0, None);
     }
     let Some(length) = sums.length.to_f64().filter(|l| *l > 0.0) else {
-        return (None, 0);
+        return (None, 0, None);
     };
     let search = Search {
         arena: &model.arena,
@@ -1360,6 +1391,7 @@ fn proved(
     }];
     // The least bound of the parts that are done with.
     let (mut done, mut parts) = (f64::INFINITY, 0);
+    let mut whole = None;
     while parts < PARTED {
         let least = (0..open.len()).min_by(|&i, &k| open[i].bound.total_cmp(&open[k].bound));
         let Some(mut part) = least.map(|i| open.swap_remove(i)) else {
@@ -1368,6 +1400,9 @@ fn proved(
         parts += 1;
         let tried = search.part(&part);
         part.bound = tried.as_ref().map_or(part.bound, |t| t.bound);
+        if parts == 1 && part.bound.is_finite() {
+            whole = Some((part.bound, Instant::now()));
+        }
         let closed = value - part.bound <= CLOSED * search.gap;
         let split = tried.and_then(|t| t.split).filter(|_| !closed);
         let Some((j, at)) = split else {
@@ -1400,7 +1435,7 @@ fn proved(
         }
     }
     let all = open.iter().fold(done, |b, p| b.min(p.bound));
-    (Some(all).filter(|b| b.is_finite()), parts)
+    (Some(all).filter(|b| b.is_finite()), parts, whole)
 }
 
 #[cfg(test)]
@@ -1635,6 +1670,8 @@ mod tests {
         let (value, bound) = (found.objective.unwrap(), found.bound.unwrap());
         assert!((value - 5.0834).abs() < 1e-3, "{value}");
         assert!(bound <= value && value - bound < 1e-4 * value);
+        let root = found.root_bound.expect("the bound of the whole box");
+        assert!(root <= bound && found.root_at.is_some());
     }
 
     /// The smallest concave function above some values, and on beyond both sides.
@@ -1684,5 +1721,68 @@ mod tests {
         assert!(of(2.0, 0, false).is_none());
         assert!(of(1.0, 2, false).is_none());
         assert!(of(1.0, 0, true).is_none());
+    }
+
+    /// `g = u^2 exp(-u)` is far above what its row adds up to in most of the box. Nothing there has
+    /// to be close, no table has to go that far, and no value that a point may have is left out.
+    #[test]
+    fn values_that_no_point_has() {
+        let mut checked = 0;
+        for (w, l, moves) in [(12.0, 1.0, 0.1), (14.0, 1.0, 0.1), (200.0, 1e-3, 0.0)] {
+            let (c, mut m) = (VarType::Continuous, Model::new());
+            let u: Vec<Var> = (0..3).map(|_| m.add_var(c, -w, w).unwrap()).collect();
+            let x: Vec<Var> = (0..4)
+                .map(|k| match k {
+                    0 => m.add_var(c, 1.0, 1.0).unwrap(),
+                    _ => m.add_var(c, -5.0, 5.0).unwrap(),
+                })
+                .collect();
+            let g = |u: Var| u.pow(2.0) * (-1.0 * u).exp();
+            for k in 0..3 {
+                let row = x[k + 1] - x[k] - moves * u[k];
+                m.add_constraint(moves, row, moves).unwrap();
+            }
+            let all: Expr = u.iter().map(|&u| g(u)).sum();
+            m.add_constraint(l, all, l).unwrap();
+            let cost: Expr = (0..3).map(|k| g(u[k]) * x[k]).sum();
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let model = whole(&m);
+
+            let sums = Sums::of(&model).expect("a model of this kind");
+            let stage = &sums.stages[0];
+            let stage = Prepared::of(stage, &sums.often, (-w, w)).expect("numbers");
+            let prices = Prices::default();
+            let want = |deadline| Want {
+                prices: &prices,
+                length: l,
+                each: 1e-5 * l,
+                all: 1e-5,
+                slopes: (-5.0, 5.0),
+                top: l,
+                deadline,
+            };
+            let grid = Grid::of(&model.arena, &stage, (-w, w), &want(None)).expect("a grid");
+            assert!(grid.g.iter().all(|&g| g <= BEYOND * l), "{w}");
+            assert!(grid.u.len() < 2_000, "{w}: {}", grid.u.len());
+            for k in 0..=100_000 {
+                let u = w * (f64::from(k) / 50_000.0 - 1.0);
+                if u * u * (-u).exp() <= l {
+                    let next = grid.u.partition_point(|&v| v < u).max(1);
+                    assert!(grid.u[next - 1] <= u && u <= grid.u[next], "{w}: {u}");
+                    assert!(grid.between[next - 1].eighth > 0.0, "{w}: {u} is in a gap");
+                    checked += 1;
+                }
+            }
+            let over = Some(Instant::now());
+            assert!(Grid::of(&model.arena, &stage, (-w, w), &want(over)).is_none());
+
+            let s = crate::solve(&model, &opts(true)).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal, "{w}");
+            let without = crate::solve(&model, &opts(false)).unwrap();
+            let (a, b) = (s.objective.unwrap(), without.objective.unwrap());
+            assert!((a - b).abs() < 1e-3 * (1e-3 + b.abs()), "{w}: {a} {b}");
+            assert!(s.bound.unwrap() <= b + 1e-6, "{w}");
+        }
+        assert!(checked > 10_000);
     }
 }

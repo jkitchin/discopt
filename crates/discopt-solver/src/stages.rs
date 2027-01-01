@@ -1460,6 +1460,8 @@ pub(crate) fn solve(
     // A point that misses a row by the tolerance can be a little better than all that do not.
     let bound = value.map_or(bound, |v| bound.min(v));
     found.bound = bound.is_finite().then_some(sign * bound);
+    // The rounds are finer and finer tables for all of the box, and no branches.
+    (found.root_bound, found.root_at) = (found.bound, Some(Instant::now()));
     found.nodes += rounds;
     Some(found)
 }
@@ -1755,6 +1757,7 @@ mod tests {
             let (s, without) = (of(true), of(false));
             assert_eq!(s.status, SolveStatus::Optimal, "{rule:?}");
             assert_eq!(s.method, SolveMethod::Decomposition);
+            assert!(s.root_bound == s.bound && s.root_at.is_some());
             let (a, b) = (s.objective.unwrap(), without.objective.unwrap());
             let sign = if sense == Minimize { 1.0 } else { -1.0 };
             assert!(sign * s.bound.unwrap() <= sign * b + 1e-9);

@@ -26,8 +26,6 @@ use std::time::Duration;
 
 /// Of the time, the part that this may take.
 const SHARE: u32 = 8;
-/// Most iterations of the local solver, which has a point of this kind after few or never.
-const ITERATIONS: usize = 200;
 /// Sweeps of interval propagation, and the change that one more has to make.
 const SWEEPS: usize = 100;
 const MOVED: f64 = 1e-7;
@@ -60,11 +58,7 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     };
     let middle: Vec<f64> = lo.iter().zip(&hi).map(middle).collect();
     let mut local = PounceLocal::new(model).ok()?;
-    let mut options = opts.local_options.clone();
-    if !options.iter().any(|o| o.0 == "max_iter") {
-        options.push(("max_iter".into(), ITERATIONS.to_string()));
-    }
-    local = local.with_options(&options).ok()?;
+    local = local.with_options(&crate::briefly(opts)).ok()?;
     let mut check = PointCheck::new(model).ok()?;
     let mut out = crate::unstarted(model, opts);
     (out.method, out.status) = (SolveMethod::Decomposition, SolveStatus::Unresolved);

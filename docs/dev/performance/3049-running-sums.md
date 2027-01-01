@@ -23,6 +23,8 @@
 
 *Checked*: a second program (numpy, prices from the path of a Newton method, the whole range of the slopes, no terms for errors) has 5.0722036, 5.0696661, 5.0686805 and 5.0681845 for the first part and more than 6.49 for the others. Its formula is the `.gms` text at 20 random points (3,790 rows, off by 3e-15 at most).
 
+*Limits, found in review*: values of a control that no point can have, as `g` is above what its row adds up to, were still refined to full accuracy and then thrown away, and the table was as long as the largest `g`. With `g = u^2 exp(-u)` on a wide box a solve with a limit of 5 s took 22 s (104 s on a still wider one), and another asked for 80 GB. Such values are now passed over in growing steps, kept ones have at most twice the sum of the row, all tries count, and the clock is looked at in between. The three models end in 5.0 s (at the limit), 2.3 s and 8 ms, the last two solved.
+
 *Not done*: models in which the last state is a product too, or where two rows add up what weighs the states.
 
 *Verdict*: on by default, `running_sums = 0` switches it off. Four new proofs.

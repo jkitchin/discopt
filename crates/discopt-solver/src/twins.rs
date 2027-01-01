@@ -286,13 +286,21 @@ pub(crate) fn shorter(model: &ModelRepr) -> Option<ModelRepr> {
         if c.sense != ConstraintSense::Eq || arena.is_linear(c.body) {
             return None;
         }
-        let terms = summands(arena, c.body);
+        // A model from Python has each row as `left - right == 0`, a number on the right included.
+        let (mut terms, mut rhs) = (Vec::new(), exact(c.rhs)?);
+        for (s, id) in summands(arena, c.body) {
+            match arena.get(id) {
+                _ if s.is_zero() => {}
+                ExprNode::Constant(v) => rhs -= s * exact(*v)?,
+                _ => terms.push((s, id)),
+            }
+        }
         let fits = match terms.len() {
-            1 => c.rhs != 0.0,
-            2 => c.rhs == 0.0,
+            1 => !rhs.is_zero(),
+            2 => rhs.is_zero(),
             _ => false,
         };
-        fits.then_some(terms)
+        fits.then_some((terms, rhs))
     };
     let found: Vec<_> = (0..model.constraints.len())
         .filter_map(|k| Some((k, of_two(k)?)))
@@ -310,7 +318,7 @@ pub(crate) fn shorter(model: &ModelRepr) -> Option<ModelRepr> {
             }
         }
     }
-    for (k, terms) in found {
+    for (k, (terms, rhs)) in found {
         let product = |t: &(Q, ExprId)| classes.product(arena, t.0.clone(), t.1);
         let all = terms.iter().map(product).collect::<Option<Vec<_>>>();
         let Some((a, b)) = all.and_then(|mut all| Some((all.pop()?, all.pop()))) else {
@@ -318,12 +326,9 @@ pub(crate) fn shorter(model: &ModelRepr) -> Option<ModelRepr> {
         };
         let b = match b {
             Some(b) => Product { by: -b.by, ..b },
-            None => match exact(model.constraints[k].rhs) {
-                Some(by) => Product {
-                    by,
-                    of: BTreeMap::new(),
-                },
-                None => continue,
+            None => Product {
+                by: rhs,
+                of: BTreeMap::new(),
             },
         };
         pairs.add(k, a, b);
@@ -403,7 +408,8 @@ pub(crate) fn shorter(model: &ModelRepr) -> Option<ModelRepr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Expr, Model, SolveOptions, SolveStatus, VarType};
+    use crate::{Expr, Model, SolveOptions, SolveStatus, Var, VarType};
+    use discopt_core::bnb::point_check::PointCheck;
     use discopt_core::expr::ObjectiveSense;
 
     fn repr(m: &Model) -> ModelRepr {
@@ -446,6 +452,46 @@ mod tests {
         assert_eq!(s.status, SolveStatus::Optimal);
         assert!((s.objective.unwrap() + 1.5).abs() < 1e-6);
         assert!((s.bound.unwrap() + 1.5).abs() < 1e-6);
+    }
+
+    /// The number of a row may be on its left, as in each row of a model from Python.
+    #[test]
+    fn a_number_on_either_side() {
+        // `x0 x1 = 2` makes `x0 x1 x2` linear, and `x0 x1 = x3 x2` with a 0 makes `x3 x2^2 / x1`
+        // the product `x0 x2`.
+        let mut checked = 0;
+        for two in [false, true] {
+            let (mut m, x) = vars(4, 0.5);
+            let (row, rhs, cost) = match two {
+                false => (x[0] * x[1], 2.0, x[0] * x[1] * x[2]),
+                true => (x[0] * x[1] - x[3] * x[2], 0.0, x[3] * x[2].pow(2.0) / x[1]),
+            };
+            m.add_constraint(rhs, row, rhs).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let right = repr(&m);
+            let mut left = right.clone();
+            let c = &mut left.constraints[0];
+            let number = left.arena.add(ExprNode::Constant(c.rhs));
+            c.body = left.arena.add(ExprNode::BinaryOp {
+                op: BinOp::Sub,
+                left: c.body,
+                right: number,
+            });
+            c.rhs = 0.0;
+            let p = match two {
+                false => [0.8, 2.5, 1.5, 1.0],
+                true => [1.5, 2.0, 2.5, 1.2],
+            };
+            for given in [&right, &left] {
+                let less = shorter(given).expect("shorter");
+                assert_eq!(less.arena.is_linear(less.objective), !two);
+                let was = given.arena.evaluate(given.objective, &p);
+                let now = less.arena.evaluate(less.objective, &p);
+                assert!((was - now).abs() < 1e-12 * (1.0 + was.abs()), "{was} {now}");
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 4);
     }
 
     /// Where the equations hold, what is written shorter has the value that it had.
@@ -496,5 +542,158 @@ mod tests {
             assert_eq!(own.arena.evaluate(own.constraints[0].body, &p), 0.0);
             assert_eq!(own.arena.evaluate(own.objective, &p), 16.0);
         }
+    }
+
+    /// A term times 0 is none: `0 x0 x1 x2 - x1 x2 = 0` has one, and with `x3` beside it has two.
+    #[test]
+    fn a_term_times_0() {
+        for more in [false, true] {
+            let (mut m, x) = vars(4, 0.5);
+            let row = match more {
+                false => 0.0 - x[1] * x[2],
+                true => x[3] - x[1] * x[2],
+            };
+            m.add_constraint(0.0, row, 0.0).unwrap();
+            m.set_objective(ObjectiveSense::Minimize, x[0] * x[1] * x[2])
+                .unwrap();
+            let mut own = repr(&m);
+            let first = own.arena.add(ExprNode::Constant(0.0));
+            let other = own.constraints[0].body;
+            let times = own.arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: first,
+                right: own.objective,
+            });
+            own.constraints[0].body = own.arena.add(ExprNode::SumOver {
+                terms: vec![times, other],
+            });
+            assert_eq!(shorter(&own).is_some(), more);
+            let s = crate::solve(&own, &SolveOptions::default()).unwrap();
+            // No product is 0 here, so that the first has no point.
+            let status = match more {
+                false => SolveStatus::Infeasible,
+                true => SolveStatus::Optimal,
+            };
+            assert_eq!(s.status, status);
+        }
+    }
+
+    /// The cost `a z w` is written as `b w`. Of the model as it was `a` has a column, and of the
+    /// shorter one `b`: as many columns, and the ends of one are none for the other.
+    #[test]
+    fn columns_that_stand_for_other_things() {
+        let inf = f64::INFINITY;
+        let mut m = Model::new();
+        let mut v = |l, u| m.add_var(VarType::Continuous, l, u).unwrap();
+        let (x, y, z, w) = (v(0.0, 3.0), v(0.0, 10.0), v(0.0, 100.0), v(1.0, 2.0));
+        let (s, t) = (v(-inf, inf), v(-inf, inf));
+        let (p, r, q) = (v(0.0, 5.0), v(0.0, 1e3), v(0.0, 1e5));
+        let (a, b) = (|| x.pow(2.0).max(1.0), || y.pow(2.0).max(25.0));
+        m.add_constraint(0.0, b() * p + y.exp() - q, 0.0).unwrap();
+        m.add_constraint(0.0, b() * p - r, 0.0).unwrap();
+        m.add_constraint(0.0, a() * z - b(), 0.0).unwrap();
+        // Only the whole row closes the sides of `s`, and that is why there is a box.
+        let round = s.pow(2.0) + t.pow(2.0) - s * t;
+        m.add_constraint(-inf, round, 4.0).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, a() * z * w + s)
+            .unwrap();
+        let found = crate::solve(&repr(&m), &SolveOptions::default()).unwrap();
+        assert_eq!(found.status, SolveStatus::Optimal);
+        let best = 25.0 - (16.0f64 / 3.0).sqrt();
+        assert!((found.objective.unwrap() - best).abs() < 1e-4 * best);
+        assert!(found.bound.unwrap() <= best + 1e-6);
+    }
+
+    /// Random models around a point, with functions that get columns and with open sides. Whatever
+    /// is written by what, the point stays and no bound is above its value.
+    #[test]
+    fn a_point_stays_a_point() {
+        let mut state = 7u64;
+        let mut unit = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let inf = f64::INFINITY;
+        let (mut written, mut more, mut proved) = (0, 0, 0);
+        for case in 0..200 {
+            let (mut m, mut at) = (Model::new(), Vec::new());
+            let mut var = |m: &mut Model, lo: f64, up: f64, v: f64| {
+                at.push(v);
+                m.add_var(VarType::Continuous, lo, up).unwrap()
+            };
+            let of: Vec<(Var, f64, usize, f64)> = (0..3)
+                .map(|_| {
+                    let v = 3.0 * unit();
+                    let (kind, c) = ((3.0 * unit()) as usize, 1.0 + 8.0 * unit());
+                    (var(&mut m, 0.0, 3.0, v), v, kind, c)
+                })
+                .collect();
+            // New nodes for each use, as from a file.
+            let f = |k: usize| {
+                let (x, _, kind, c) = of[k];
+                match kind {
+                    0 => x.pow(2.0).max(c),
+                    1 => x.exp().max(c),
+                    _ => x.exp(),
+                }
+            };
+            let value = |k: usize| {
+                let (_, v, kind, c) = of[k];
+                match kind {
+                    0 => (v * v).max(c),
+                    1 => v.exp().max(c),
+                    _ => v.exp(),
+                }
+            };
+            let (s, t) = (unit() - 0.5, unit() - 0.5);
+            let (a, b) = (var(&mut m, -inf, inf, s), var(&mut m, -inf, inf, t));
+            let mut rows = vec![(a.pow(2.0) + b.pow(2.0) - a * b, -inf, 4.0)];
+            let (mut cost, mut best) = (Expr::from(a), s);
+            for _ in 0..1 + case % 2 {
+                let (i, j) = ((3.0 * unit()) as usize, (3.0 * unit()) as usize);
+                let v = value(j) / value(i);
+                let z = var(&mut m, 0.0, 2.0 * v + 1.0, v);
+                rows.push((f(i) * z - f(j), 0.0, 0.0));
+                let q = 1.0 + unit();
+                let w = var(&mut m, 1.0, 2.0, q);
+                if unit() < 0.8 {
+                    (cost, best) = (cost + f(i) * z * w, best + value(j) * q);
+                }
+                if unit() < 0.8 {
+                    let (v, k) = (4.0 * unit(), (3.0 * unit()) as usize);
+                    let p = var(&mut m, 0.0, 5.0, v);
+                    let (r, e) = (value(j) * v, value(j) * v + value(k));
+                    let (r, e) = (var(&mut m, 0.0, 1e3, r), var(&mut m, 0.0, 1e5, e));
+                    rows.push((f(j) * p + f(k) - e, 0.0, 0.0));
+                    rows.push((f(j) * p - r, 0.0, 0.0));
+                }
+            }
+            while !rows.is_empty() {
+                let (row, lo, up) = rows.swap_remove((unit() * rows.len() as f64) as usize);
+                m.add_constraint(lo, row, up).unwrap();
+            }
+            m.set_objective(ObjectiveSense::Minimize, cost).unwrap();
+            let own = repr(&m);
+            let mut check = PointCheck::new(&own).unwrap();
+            assert!(check.check(&at).is_ok(), "{case}");
+            if shorter(&own).is_some() {
+                written += 1;
+                let other = crate::rewrite::Rewritten::of(&own, None).unwrap();
+                more += usize::from(other.model().n_vars > own.n_vars);
+            }
+            let opts = SolveOptions {
+                max_nodes: 1,
+                ..SolveOptions::default()
+            };
+            let s = crate::solve(&own, &opts).unwrap();
+            assert_ne!(s.status, SolveStatus::Infeasible, "{case}");
+            let bound = s.bound.unwrap_or(-inf);
+            assert!(bound <= best + 1e-6 * best.abs(), "{case}: {bound} {best}");
+            proved += usize::from(s.status == SolveStatus::Optimal);
+        }
+        assert!(written > 120 && more > 40, "{written} {more}");
+        assert!(proved > 60, "{proved}");
     }
 }
