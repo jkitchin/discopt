@@ -434,9 +434,9 @@ fn sol_text(header: &NlHeader, s: &Outcome, n: usize, values: Option<&[(&str, f6
             s.nodes,
             s.time.as_secs_f64()
         ),
-        String::new(),
-        "Options".into(),
     ];
+    lines.extend(s.warning.map(|why| format!("warning: {why}")));
+    lines.extend([String::new(), "Options".into()]);
     lines.extend(header.options.iter().cloned());
     // Constraints and multipliers, of which there are none; variables and values.
     let known = values.map_or(0, <[_]>::len);
@@ -520,6 +520,9 @@ fn run(args: Args) -> Result<(), Failure> {
         _ => Tone::Warn,
     };
     say(label("status:").put(tone, s.status.name()));
+    if let Some(why) = s.warning {
+        say(label("warning:").put(Tone::Warn, why));
+    }
     if let Some(v) = s.objective {
         say(label("objective:").text(v.to_string()));
     }

@@ -688,6 +688,7 @@ pub(crate) fn unstarted(model: &ModelRepr, opts: &SolveOptions) -> Solution {
         infeasible_how: None,
         refuted: None,
         bound_contradicted: false,
+        warning: None,
     }
 }
 
@@ -2300,6 +2301,7 @@ mod tests {
             infeasible_how: None,
             refuted: None,
             bound_contradicted: false,
+            warning: None,
             solutions: usize::from(objective.is_some()),
         }
     }

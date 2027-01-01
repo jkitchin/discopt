@@ -242,6 +242,46 @@ fn is_a_solver_for_ampl() {
     assert_eq!(last, "objno 0 200");
 }
 
+/// An optimum that could not be checked to the last digit says so on the screen and in the
+/// message of `stub.sol`, whose other parts stay where they are.
+#[test]
+fn an_unchecked_optimum_is_said() {
+    let dir = Folder::new("unchecked");
+    // As many times `c x1 - 0.1 x0` over `x0 <= 3 x1`, which ties but for the last digit.
+    let model = |n: usize| {
+        let each = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+        let (rows, cols) = (n, 2 * n);
+        let mut nl = format!(
+            "g3 0 1 0\n {cols} {rows} 1 0 0\n 0 0\n 0 0\n 0 0 0\n 0 0 0 1\n 0 0 0 0 0\n {cols} \
+             {cols}\n 0 0\n 0 0 0 0 0\n"
+        );
+        nl += &each(&|i| format!("C{i}\nn0\n"));
+        nl += &format!(
+            "O0 0\nn0\nr\n{}b\n{}",
+            "1 0\n".repeat(rows),
+            "2 0\n".repeat(cols)
+        );
+        nl += &format!("k{}\n", cols - 1);
+        nl += &(1..cols).map(|j| format!("{j}\n")).collect::<String>();
+        nl += &each(&|i| format!("J{i} 2\n{} 1\n{} -3\n", 2 * i, 2 * i + 1));
+        nl += &format!("G0 {cols}\n");
+        nl + &each(&|i| format!("{} -0.1\n{} 0.30000000000000004\n", 2 * i, 2 * i + 1))
+    };
+    for (n, warns) in [(2300, true), (30, false)] {
+        dir.write("m.nl", &model(n));
+        let (code, text) = run(&[&dir.path("m"), "-AMPL", "log=0"]);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(field(&text, "status").as_deref(), Some("optimal"), "{text}");
+        assert_eq!(text.contains("warning:"), warns, "{text}");
+        let sol = dir.0.join("m.sol");
+        let (head, values, last) = parts(&sol);
+        assert_eq!((head.len(), values.len()), (8, 2 * n));
+        assert_eq!(last, "objno 0 0");
+        let all = std::fs::read_to_string(&sol).unwrap();
+        assert_eq!(all.contains("\nwarning: optimal up to rounding"), warns);
+    }
+}
+
 /// `discopt_options` counts with `-AMPL` only, and less than the command line.
 #[test]
 fn ampl_options_come_from_the_environment() {

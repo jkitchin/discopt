@@ -1042,6 +1042,50 @@ fn a_tie_without_an_end_is_never_optimal() {
     assert!(near(s.objective.unwrap(), 9.36, 1e-6), "{s:?}");
 }
 
+/// `n` times `c z - 0.1 x` over `x <= 3 z` and `z >= 1`, which ties but for rounding at a cost of
+/// 0.3, and has an end at `0.1 + 0.2`.
+fn many_ties(n: usize, c: f64, upper: f64, integers: usize) -> Model {
+    let mut m = Model::new();
+    let mut costs = Vec::new();
+    for k in 0..n {
+        let kind = match k < integers {
+            true => VarType::Integer,
+            false => VarType::Continuous,
+        };
+        let x = m.add_var(VarType::Continuous, 0.0, upper).unwrap();
+        let z = m.add_var(kind, 0.0, upper).unwrap();
+        m.add_constraint(-INF, x - 3.0 * z, 0.0).unwrap();
+        m.add_constraint(1.0, z + 0.5 * x, INF).unwrap();
+        costs.push(c * z - 0.1 * x);
+    }
+    let all: Expr = costs.into_iter().sum();
+    m.set_objective(ObjectiveSense::Minimize, all).unwrap();
+    m
+}
+
+/// Where costs and rows tie in too many places to be decided, an `Optimal` says that it was not.
+/// It says so again when it is asked again, and nowhere else: not for a model of that size
+/// without a tie, for one with bounds, and for one that is small enough.
+#[test]
+fn an_optimum_that_was_not_checked_has_a_warning() {
+    let tie = 0.1 + 0.2;
+    for (n, cost, upper, integers, warns) in [
+        (1200, tie, INF, 0, true),
+        (1200, tie, INF, 3, true),
+        (1200, 0.35, INF, 3, false),
+        (1200, tie, 1e3, 3, false),
+        (40, tie, INF, 3, false),
+    ] {
+        let m = many_ties(n, cost, upper, integers);
+        for _ in 0..2 {
+            let s = m.solve().unwrap();
+            let at = format!("{n} {cost} {upper} {integers}: {:?}", s.warning);
+            assert_eq!(s.status, SolveStatus::Optimal, "{at}");
+            assert_eq!(s.warning.is_some(), warns, "{at}");
+        }
+    }
+}
+
 /// Solutions that repeat for ever along the integers, `(7, 10, -10)` further in the first model,
 /// with a gap below the best of them: every node has one again and the bound does not move. One
 /// cut closes the gap. It needs ten times the row, or it was thrown away because an integer has no
