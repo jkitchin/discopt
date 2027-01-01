@@ -222,7 +222,7 @@ impl Pricing<'_> {
     }
 
     /// The cost of `column` for block `k` with the rows of the master at `node` priced.
-    fn value(
+    pub(super) fn value(
         &self,
         column: &Column,
         k: usize,

@@ -15,7 +15,8 @@ use crate::bnb::convex_model::{ConvexModel, LinearRow, Proof, Scratch, Tangent};
 use crate::bnb::hull_cuts::{HullRow, Hulls};
 use crate::bnb::milp_driver::{
     solve_milp_node_hooked, HookedNode, MilpDebugControl, MilpDebugHook, MilpDebugState,
-    MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions, MilpStatus,
+    MilpDecert, MilpLazyHook, MilpLazyVerdict, MilpNodeHook, MilpNodeVerdict, MilpOptions,
+    MilpStatus,
 };
 use crate::bnb::mode_cuts::Modes;
 use crate::bnb::point_check::PointCheck;
@@ -1139,6 +1140,13 @@ impl<'a> Master<'_, 'a> {
             *nodes += res.nodes;
             if res.status == MilpStatus::Infeasible {
                 return true;
+            }
+            if let (Some(MilpDecert::UnscalableEntry), Some(log)) = (res.decert, &self.opts.log) {
+                log.line(
+                    "WARNING: a factor in a row is too small beside the others for the linear \
+                     programs, and its term is not too small to matter; the search proves no bound \
+                     (#1296)",
+                );
             }
             if res.bound.is_finite() {
                 *bound = bound.max(res.bound);

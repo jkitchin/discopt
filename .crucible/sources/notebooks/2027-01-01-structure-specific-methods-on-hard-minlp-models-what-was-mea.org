@@ -1,0 +1,131 @@
+#+TITLE: Structure-specific methods on hard MINLP models: what was measured
+#+AUTHOR: Claude Code
+#+DATE: 2027-01-01T13:58:57+00:00
+#+RECORDED_WITH: claude-code_2-1-358_agent, session 810f6c62-2f75-56f0-9170-350f23a25bbd
+
+* What was measured
+
+Structures of hard MINLP models, the method that was tried on each, and the result. All of it is from the plan documents of the discopt repository, where the commands, the panels and the commits are. It is collected here so that the general methods in the wiki can cite one record. Most runs are on one thread and at 30 s or less, on a shared machine with four cores; numbers from different sections are not comparable.
+
+** Bounding the Ratios of Neighbours
+
+From =docs/dev/performance/3042-ratios.md=.
+- Held: largest cam outline, 100 to 800 angles. Proved at the root in under 0.5 s; the tree had 12 to 22 % open.
+- Held: 40 random chains. 36 for 31 proved within 6 s, none lost.
+- Failed: smallest outline with one given radius, and sequences with a given sum. Nothing gained.
+
+** Starting Points from Simpler Models
+
+From =docs/dev/performance-plan.md= section 285, =docs/dev/performance-plan.md= section 290, =docs/dev/performance-plan.md= section 297.
+- Held: 27 large pooling models. From the relaxation by steps on its tangents, with one side held after each: a point on 27, where local solves from the middle of the box had 2.
+- Held: gas networks with many integers, =gastrans582_*=. A dive that fixes the integers of the relaxation one by one: 13 of 20 proved in 30 s, for none before.
+- Failed: the same gas networks. All integers of the relaxed model fixed at once: none of 10 such choices left a rest with a point.
+
+** Dividing Out a Common Factor
+
+From =docs/dev/performance/3042-time-step.md=.
+- Held: minimal time with a free step, 50 to 400 steps. Proved in 0.6 to 4.6 s; the tree had 18 % open after 15 s.
+- Held: 16 random flights with a push in any direction. 16 for 1 within 8 s.
+- Failed: 16 random cars with drag that grows with the square of the speed. The bound has a real gap, and the tree solves them anyway.
+
+** Variable Elimination for 0/1 Polynomials
+
+From =docs/dev/performance-plan.md= section 308.
+- Held: tournament scheduling as a quadratic polynomial, 40 to 50 teams. Exact in 2 to 107 s; no bound had closed them before.
+- Held: 112 unconstrained 0/1 models. 71 for 65 proved at 10 s, none lost.
+
+** Fixing Signs for Dense 0/1 Polynomials
+
+From =docs/dev/performance-plan.md= section 309.
+- Held: autocorrelation models with 35 to 50 variables. Proved in 0.2 to 550 s, and confirmed by a second program.
+- Held: 24 random dense polynomials with 25 to 60 variables. 17 for 6 proved within 10 s.
+
+** Finding the Missing Ranges
+
+From =docs/notebooks/debug_stuck_solve.ipynb=, =docs/dev/performance-plan.md= section 279.
+- Held: small model with a cube of a difference and no bounds. Two bounds from the equations and the best value: a proof in a fraction of a second, for no bound after thousands of nodes.
+
+** First Points by Holding One Side of the Products
+
+From =docs/dev/performance-plan.md= sections 296.
+- Held: 27 large pooling models. A point on 27 for 2 after 30 s, 9 of them within 10 % of the best known.
+- Held: 450 random pooling models. Nodes fell from 49 to 11 where the root was not enough, as the better point makes the boxes smaller.
+- Failed: turns between the two sides alone. Stopped 5 to 37 % away, or did not move.
+
+** Equations That Matter on One Side
+
+From =docs/dev/performance-plan.md= section 315.
+- Held: growth and control models with production functions, up to 50,000 rows. Proved by one local solve in 0.02 to 20 s; up to all of the value was open before.
+- Held: 40 models of MINLPLib that reach the step. 26 for 23 proved in 30 s, none lost.
+
+** More Time Does Not Move a Standing Bound
+
+From =docs/dev/performance-plan.md= section 308, =docs/debugger.md=.
+- Held: 192 open models of MINLPLib, 15 s each. Four groups as above; for the first two no amount of nodes moved the bound.
+
+** Multiplying Rows That Know the Product
+
+From =docs/dev/performance-plan.md= section 317.
+- Held: 300 random pooling models with the quality as a variable. 295 for 258 proved, 7 for 53 with more than the root.
+- Failed: every set of variables with a common factor. 98 million new columns on one model, none of which cut.
+
+** Solver Options Are Not a Method
+
+From =docs/dev/agent-config-headroom-2026-12-22.md=, =docs/dev/solve-routing.md=.
+- Held: 60 models that the default leaves open at 30 s. The best of 12 configurations each solved 5, the default at 120 s solved 8, and 1 was solved by a configuration only.
+- Held: pooling and layout models that the default solves in 0.3 s. With rlt, psd_cuts, strategy or presolve=False the route was the search in Python, and 5 to 8 s.
+
+** Pricing Every Row of a Separable Model
+
+From =docs/dev/performance-plan.md= section 316.
+- Held: 50 priced goods under 5 budget rows. Bound within 1e-9 of the best point in 0.3 s; 15 % was the best known.
+- Failed: hanging chain: one length row over stages that are linked. The best single price left 8 % open; the length had to be a state.
+
+** Pricing the Rows Between Blocks
+
+From =docs/dev/performance-plan.md= sections 204 and 311.
+- Held: phase equilibrium, 3 phases linked by balances. Proved in under a second at the multipliers of the best point, where the tree had more than half of the value open.
+- Failed: 72 open models with blocks of 2 to 30 variables. Better than the tree on 1 of 72 by column generation for 20 s.
+- Failed: 91 models of MINLPLib and 21 of MIPLIB with blocks. Dantzig-Wolfe closed nothing of the root gap on the median one, and most of it on a few.
+
+** Ordering Interchangeable Parts
+
+From =docs/dev/performance-plan.md= section 217.
+- Held: assignment to 4 equal clusters with a convex objective. 652 for 5,476 nodes with six binaries fixed by this argument, and the bounds of the helper variables made equal first.
+
+** Homogeneous Functions: Search Only the Far Faces
+
+From =docs/dev/performance-plan.md= section 311.
+- Held: 75 random phase models with three activity models. Proved 63 for 31 within 10 s, no value differs.
+- Held: the phases of three phase-split models, priced. 1 to 1,365 nodes on the faces, where 76,000 on the box left a gap.
+
+** Semidefinite Bounds for Quadratic Networks
+
+From =docs/dev/performance-plan.md= sections 239.
+- Held: power flow in polar coordinates, 9 to 39 buses. Proved in 0.06 to 0.5 s; bounds were 0 to 2 for values in the thousands.
+- Held: lines that can be switched, 14 to 30 buses. Proved by a tree of semidefinite relaxations with strong branching.
+
+** Branching on What Closes the Gap
+
+From =docs/dev/performance-plan.md= section 318.
+- Held: 36 pooling models that branch. 294 for 2,133 nodes.
+- Held: 249 models of MINLPLib that take more than one node. 69,401 for 80,692 nodes where both have a proof, 85 proved either way.
+- Failed: always the side of the proportions. 635 nodes for 175 on a model with its best point in the middle.
+
+** Logarithmic Change of Variables
+
+From =docs/dev/performance-plan.md= section 273.
+- Held: 75 random geometric programs, a fifth of them without a solution. 69 for 62 proved in 10 s, in 4 to 15 % of the time of the earlier route.
+
+** Dynamic Programming with Bounds Along a Chain
+
+From =docs/dev/performance/3042-stages.md=, =docs/dev/performance-plan.md= section 316.
+- Held: catalyst mixing, 100 to 800 stages with two states. Proved in 0.5 to 6 s; listed bounds were 38 to 3,000 % off.
+- Held: 80 random chains of nine kinds. 73 for 59 proved within 6 s, no bound past a point.
+- Failed: hanging chain with one length over all stages. A price on the length leaves 8 % open.
+
+** Enumerating Cases and Convex Hulls of Switches
+
+From =docs/dev/performance-plan.md= section 312.
+- Held: power lines that can be switched. The hull of both sides closed the root gap to 0.1 % and less, where a product with the switch gave no bound.
+

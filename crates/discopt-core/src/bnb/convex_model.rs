@@ -35,6 +35,7 @@ use crate::bnb::spatial_build::{
 use crate::clock::Instant;
 use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
+use crate::lp::simplex::scaling::MAX_LINE_RANGE;
 use crate::presolve::directed::{add_down, add_up, div_down, div_up, mul_up, sub_down, sub_up};
 use crate::text::{univariate, Text};
 use num_rational::BigRational;
@@ -48,6 +49,9 @@ const TINY_COEFF: f64 = 1e-9;
 /// engine takes back its bound where a row has entries of 1e-14 beside others of 1e6
 /// (`ibs2`).
 const TINY_LOSS: f64 = 1e-9;
+/// The factor of an atom that is this much smaller than the largest of its row goes into the atom.
+/// Ten times what the LP layer still sees, as a row may get a larger entry on its way there.
+const FAINT: f64 = 10.0 * MAX_LINE_RANGE;
 /// This close to an integer a point counts as one.
 const AT_INTEGER: f64 = 1e-6;
 /// A tangent steeper than this is left to a better placed point.
@@ -1120,11 +1124,12 @@ impl ConvexModel {
             return Ok(None);
         }
         let mut atoms = atoms;
-        let ends: Vec<Iv> = if how.split {
+        let mut ends: Vec<Iv> = if how.split {
             split(&mut nodes, &mut atoms, lo, hi)
         } else {
             lo.iter().copied().zip(hi.iter().copied()).collect()
         };
+        in_units_of_their_factors(&nodes, &mut atoms, (&cost, &mut rows), n, &mut ends);
         let (all_lo, all_hi): (Vec<f64>, Vec<f64>) = ends.iter().copied().unzip();
         let rules = Rules::new(&nodes, &all_lo, &all_hi);
 
@@ -2480,6 +2485,75 @@ fn split(nodes: &mut Vec<Node>, atoms: &mut Atoms, lo: &[f64], hi: &[f64]) -> Ve
         }
     }
     ends
+}
+
+/// Put the factor of an atom into the atom itself, in each row where the LP layer would not see it
+/// beside the others ([`FAINT`]).
+///
+/// The factor is the user's, but the column it stands at is ours, and so is its unit. In
+/// `x + 1e-11 y^2 / z <= 1` the second term is 1e-3 at `y = 1` and `z = 1e-8`. The LP works as if it
+/// were absent, and the MILP engine takes back every bound it has found with such an entry. As
+/// `x + t <= 1` with a column `t >= 1e-11 y^2 / z` there is none. Another row with the same atom may
+/// read it with a factor of 1, so a row gets a column of its own. By a power of 2, which is exact.
+fn in_units_of_their_factors(
+    nodes: &[Node],
+    atoms: &mut Atoms,
+    (cost, rows): (&[(usize, f64)], &mut [LinearRow]),
+    n: usize,
+    ends: &mut Vec<Iv>,
+) {
+    let mut uses = vec![0usize; atoms.list.len()];
+    let read = nodes.iter().filter_map(|node| match node {
+        Node::Var(j) => Some(*j),
+        _ => None,
+    });
+    let in_rows = rows.iter().flat_map(|r| &r.terms);
+    let read = read.chain(in_rows.chain(cost).map(|t| t.0));
+    read.filter(|&j| j >= n).for_each(|j| uses[j - n] += 1);
+    for row in rows {
+        // The slack of the row has the factor 1.
+        let most = row.terms.iter().fold(1.0, |m: f64, t| m.max(t.1.abs()));
+        for (j, c) in &mut row.terms {
+            let share = c.abs() / most;
+            if *j < n || share >= FAINT || share < f64::MIN_POSITIVE {
+                continue;
+            }
+            let atom = &atoms.list[*j - n];
+            if atom.over != 0.0 {
+                continue; // its tangents are of the function itself
+            }
+            // The new factor is not above the largest, or that one would be another for the rest.
+            let unit = share.log2().ceil().exp2();
+            let terms = atom.terms.iter().map(|&(c, ch)| (c * unit, ch)).collect();
+            let made = Atom {
+                // Rounded up, as it is what a tangent may be off.
+                slack: mul_up(atom.slack, unit),
+                over: 0.0,
+                terms,
+                order: Vec::new(),
+                only: None,
+                whole: None,
+                parts: Vec::new(),
+                switch: None,
+            };
+            *c /= unit;
+            if uses[*j - n] == 1 {
+                atoms.list[*j - n] = made;
+            } else {
+                uses[*j - n] -= 1;
+                atoms.list.push(made);
+                uses.push(1);
+                *j = n + atoms.list.len() - 1;
+            }
+            if let Some(end) = ends.get_mut(*j) {
+                *end = iv_mul(*end, (unit, unit));
+            }
+        }
+    }
+    if ends.len() > n {
+        // With [`split`] they are of the atoms too, and nothing reads the new ones.
+        ends.resize(n + atoms.list.len(), (f64::NEG_INFINITY, f64::INFINITY));
+    }
 }
 
 /// `scale * terms` when every child is a variable.

@@ -1,0 +1,46 @@
+#+TITLE: Semidefinite Bounds for Quadratic Networks
+#+FILETAGS: :method:lesson:quadratic:on-off:
+
+* Semidefinite Bounds for Quadratic Networks
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+For quadratics on a sparse network the semidefinite relaxation is often tight where linear ones stay at zero.
+
+** When it applies
+
+Every function is quadratic, or becomes so in other coordinates, with negative curvature in many variables at once. A bound that never moves is typical.
+
+** What to do
+
+1. Get rid of what hides the quadratics. Magnitudes and angles become two coordinates. A switch times a quadratic gets two copies of its variables, one for each side.
+2. First try the cheap test: a local solve, and the matrix of the Lagrange function at its multipliers. If it has no negative eigenvalue, that point is proved.
+3. If not, solve the relaxation with the multipliers as its result, and prove the bound from these with outward rounding.
+4. With switches, branch on them by trying both sides of a few.
+5. In the Rust solver: =semidefinite= is on by itself, and =relaxation=shor= asks for the root bound.
+
+** Why it holds
+
+The relaxation leaves out only that a matrix has rank one. Its dual is the Lagrange function with the demand that it is convex, so any multipliers that meet this give a bound.
+
+citet:lavaei2012 show when the relaxation of power flow is exact, and citet:kocuk2017 treat switched lines.
+
+** When it stops working
+
+More than about 5 % is open after the first relaxation. A tree on semidefinite programs then takes too long. Solvers of these programs stop early, so never take their value as a bound without the check in step 3.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: power flow in polar coordinates, 9 to 39 buses: proved in 0.06 to 0.5 s; bounds were 0 to 2 for values in the thousands.
+- Held :: lines that can be switched, 14 to 30 buses: proved by a tree of semidefinite relaxations with strong branching.
+
+See also [[file:spatial-branch-and-bound.org][spatial branch and bound]], [[file:write-few-cases-out.org][Enumerating Cases and Convex Hulls of Switches]].
+
+bibliography:../../references.bib

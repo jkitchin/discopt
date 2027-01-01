@@ -1,0 +1,46 @@
+#+TITLE: Pricing Every Row of a Separable Model
+#+FILETAGS: :method:lesson:separable:few-linking-rows:
+
+* Pricing Every Row of a Separable Model
+:PROPERTIES:
+:ARTICLE_TYPE: method
+:SOURCE_KEYS: 20270101-structure-specific-methods
+:STATUS: draft
+:CREATED: 2027-01-01
+:MODIFIED: 2027-01-01
+:END:
+
+With prices on the rows of a separable model, every variable is solved by itself, and the sum is a bound.
+
+** When it applies
+
+No two variables meet in a nonlinear term, there are many more variables than rows, and the gap is the sum of many small ones. =separable= in the review.
+
+** What to do
+
+1. Get a good point by local solves, and the multipliers of the rows there.
+2. Move each row into the objective with its multiplier. What is left is a sum of functions of one variable each.
+3. Take every one of them to its global minimum over its range, by a fine search with a bound on the slope or by branch and bound in one dimension.
+4. The sum, with the right-hand sides, is the bound. If it misses, improve the multipliers by a bundle or subgradient method, and look at which variables have two minima of the same value.
+5. Look at each function on a grid first. If that already lies further below the best point than the gap allows, stop.
+
+** Why it holds
+
+Any multipliers with the right signs give a valid bound (weak duality), so nothing from the local solve is taken on trust. The gap of such a sum is at most a part that depends on the number of rows, and not on the number of variables.
+
+Estimates of the duality gap of such sums are due to citet:aubin1976, and citet:udell2016 treat separable nonconvex models in this way. Lagrangian relaxation in general is described by citet:geoffrion1974.
+
+** When it stops working
+
+There are as many rows as variables, or an important function has a large jump between its two minima. Then the gap is real: split that variable, or carry the row as a state. An integer variable fits as well, but few rows are needed even more.
+
+** Evidence
+
+The measurements are in citet:20270101-structure-specific-methods.
+
+- Held :: 50 priced goods under 5 budget rows: bound within 1e-9 of the best point in 0.3 s; 15 % was the best known.
+- Failed :: hanging chain: one length row over stages that are linked: the best single price left 8 % open; the length had to be a state.
+
+See also [[file:price-the-rows-between-blocks.org][Pricing the Rows Between Blocks]], [[file:walk-a-chain-with-a-table.org][Dynamic Programming with Bounds Along a Chain]].
+
+bibliography:../../references.bib
