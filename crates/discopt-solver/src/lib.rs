@@ -62,6 +62,7 @@ mod nodes;
 mod nodes_tests;
 mod objectives;
 mod once;
+mod one_sided;
 mod outer;
 mod outer_point;
 mod pieces;
@@ -1504,7 +1505,8 @@ fn search_as_is(
         let look = |m: &ModelRepr, o: &SolveOptions, l: &mut PounceLocal| spatial(m, o, l).ok();
         let first = switched::solve(model, &rest, &mut local)
             .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
-            .or_else(|| linked::solve(model, &rest, &mut local, look));
+            .or_else(|| linked::solve(model, &rest, &mut local, look))
+            .or_else(|| one_sided::solve(model, &remaining(opts, started), &mut local));
         let Some(first) = first else {
             return by_the_tree(model, &remaining(opts, started), &mut local);
         };

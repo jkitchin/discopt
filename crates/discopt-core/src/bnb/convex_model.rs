@@ -35,7 +35,7 @@ use crate::bnb::spatial_build::{
 use crate::clock::Instant;
 use crate::debug::{Column, Own, LIFTED_TEXT};
 use crate::expr::{ConstraintSense, ModelRepr, ObjectiveSense, VarType};
-use crate::presolve::directed::{add_down, sub_down};
+use crate::presolve::directed::{add_down, add_up, div_down, div_up, mul_up, sub_down, sub_up};
 use crate::text::{univariate, Text};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -58,6 +58,8 @@ const MAX_WORK: u64 = 6_000_000_000;
 const MAX_PRODUCTS: usize = 1 << 20;
 /// Largest error of a tangent of a singular quadratic part that is accepted.
 const MAX_SLACK: f64 = 1e-7;
+/// Exponents that add up to at most this much more than they may are taken for rounded ones.
+const MAX_OVER: f64 = 1e-12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Curv {
@@ -113,6 +115,8 @@ struct Rules<'a> {
     /// Whether the methods of the module's third paragraph are used, and until when.
     more: bool,
     deadline: Option<Instant>,
+    /// Nodes `g^(1 + d)` with a concave `g >= 0`, and `d` ([`Rules::nearly`]).
+    near: HashMap<NodeId, f64>,
 }
 
 impl<'a> Rules<'a> {
@@ -137,6 +141,7 @@ impl<'a> Rules<'a> {
             memo: HashMap::new(),
             more: false,
             deadline: None,
+            near: HashMap::new(),
         }
     }
 
@@ -159,7 +164,10 @@ impl<'a> Rules<'a> {
                     k.plus(self.curv(ch, s).scaled(c))
                 }
             }),
-            Node::Pow(b, p) => self.pow(*b, *p, s),
+            Node::Pow(b, p) => match self.pow(*b, *p, s) {
+                Unknown if self.more && s.is_none() => self.nearly(id, *b, *p),
+                k => k,
+            },
             Node::Prod(factors) => self.prod(factors, s),
             Node::Call(f, b) => self.call(*f, *b, s),
         };
@@ -176,9 +184,25 @@ impl<'a> Rules<'a> {
         }
         let k = self.curv(b, s);
         match power(k, self.range[b], p) {
-            Unknown if self.more && s.is_none() => self.mean(b, Some(p)),
+            Unknown if self.more && s.is_none() => match self.spread(b, p) {
+                Some(factors) => self.power_product(&factors, None),
+                None => self.mean(b, Some(p)),
+            },
             k => k,
         }
+    }
+
+    /// The factors of `(prod b_i ^ a_i) ^ p` as powers of the `b_i`, where none is below 0 and no
+    /// exponent rounds.
+    fn spread(&self, id: NodeId, p: f64) -> Option<Vec<(NodeId, f64)>> {
+        let Node::Prod(factors) = &self.nodes[id] else {
+            return None;
+        };
+        let own = |&(b, a): &(NodeId, f64)| {
+            let exact = self.range[b].0 >= 0.0 && a.mul_add(p, -(a * p)) == 0.0;
+            exact.then_some((b, a * p))
+        };
+        factors.iter().map(own).collect()
     }
 
     /// `(sum a_i h_i^r) ^ q` with `a_i > 0` and `h_i >= 0`, a constant among them; `log` of the sum
@@ -247,6 +271,57 @@ impl<'a> Rules<'a> {
                 }
             }
         }
+    }
+
+    /// The node `id`, which is `(c + sum a_k m_k) ^ q` with `c >= 0`, `a_k > 0` and each `m_k` a
+    /// product of powers of concave `h >= 0`, whose exponents have the sign of `q` and add up
+    /// to `r_k`. It is concave for `q < 0` and for `q >= 1` if `r_k q <= 1` for every `k`.
+    ///
+    /// For `m_k = n_k^(1/q)` with `n_k = m_k^q`, the `r_k q`-th power of a weighted geometric mean
+    /// and so concave, and `(sum a_k n_k^(1/q))^q` is [`Self::mean`] with the order `1/q <= 1`.
+    /// A production function of Cobb-Douglas inputs with a constant elasticity of substitution
+    /// (Arrow et al. 1961) has `r_k q = 1`, and the exponents as they are printed add up to
+    /// `1 + d` with `d` of 1e-16. Then it is `g^(1 + d)` with a concave `g`, the node stays
+    /// [`Unknown`] and is noted in `near`. That costs a tangent next to nothing ([`excess`]).
+    fn nearly(&mut self, id: NodeId, sum: NodeId, q: f64) -> Curv {
+        let nodes = self.nodes;
+        let Node::Sum(terms, c) = &nodes[sum] else {
+            return Unknown;
+        };
+        if *c < 0.0 || terms.iter().any(|t| t.0 <= 0.0) || !(q < 0.0 || q >= 1.0) {
+            return Unknown;
+        }
+        let mut most = 0.0f64;
+        for &(_, ch) in terms {
+            let single;
+            let parts = match &nodes[ch] {
+                Node::Pow(b, r) => {
+                    single = [(*b, *r)];
+                    &single[..]
+                }
+                Node::Call(Func::Sqrt, b) => {
+                    single = [(*b, 0.5)];
+                    &single[..]
+                }
+                Node::Prod(parts) => &parts[..],
+                _ => return Unknown,
+            };
+            let own = |p: &(NodeId, f64)| p.1 * q > 0.0 && self.range[p.0].0 >= 0.0;
+            if !parts.iter().all(own) || !parts.iter().all(|p| self.curv(p.0, None).cave()) {
+                return Unknown;
+            }
+            let order = parts.iter().fold(0.0, |s, p| add_up(s, p.1.abs()));
+            most = most.max(mul_up(order, q.abs()));
+        }
+        let over = sub_up(most, 1.0);
+        if over <= 0.0 {
+            return Concave;
+        }
+        if over > MAX_OVER || (q > 0.0 && q < 1.0 + 2.0 * over) {
+            return Unknown;
+        }
+        self.near.insert(id, over);
+        Unknown
     }
 
     /// Whether `log` of the node is convex (`up`) or concave, its value positive but at the
@@ -732,6 +807,9 @@ struct Atom {
     /// How far a tangent may exceed the function: 0, or the rounding of a singular
     /// quadratic form.
     slack: f64,
+    /// Above 0, it is `-g^(1 + over)` with a concave `g >= 0`, and its tangents are moved to
+    /// where they hold ([`excess`]).
+    over: f64,
     terms: Vec<(f64, NodeId)>,
     /// The nodes it reads, children first.
     order: Vec<NodeId>,
@@ -744,6 +822,20 @@ struct Atom {
     /// A binary that holds everything it reads at 0 while it is 0, and a value the function
     /// does not fall below there.
     switch: Option<(usize, f64)>,
+}
+
+/// A tangent `T` of `f = g^(1 + d)` at a point where `f` is in `[a, b]`, for a concave `g >= 0`: the
+/// `(k, c)` with `f <= k (T + c)` wherever `f` is a finite number.
+///
+/// The tangent of `g` there is no less than `g` elsewhere, so that `T` is at least the tangent of
+/// `t^(1 + d)` from the value `h` of `g` at the point to the one elsewhere. What that lacks is the
+/// integral of `(1 + d) (t^d - h^d)` between them: below the point at most its value down to
+/// `t = 0`, which is `d h^(1 + d) <= d b`, and above it at most `d f ln(f / a)`, with `ln f < 710`. So `T`
+/// is at least `f (1 - e) - c` with the `e` of the second and the `c` of the first, and the 1 % on
+/// each is for the rounding here.
+fn excess(d: f64, (a, b): Iv) -> Option<(f64, f64)> {
+    let e = 1.01 * d * (710.0 + a.ln().abs());
+    (a > 0.0 && b < f64::INFINITY && e <= 1e-3).then_some((1.0 + 1.01 * e, 1.01 * d * b))
 }
 
 /// A bound this far out is none.
@@ -775,8 +867,10 @@ pub(super) struct Proof {
     pub(super) more: bool,
     /// A function of a sum in terms of columns for what is added up ([`split`]).
     pub(super) split: bool,
-    /// Leave out the objective and each side of a row that is not proven.
+    /// Leave out each side of a row that is not proven.
     pub(super) rows: bool,
+    /// And the objective, if it is not.
+    pub(super) any_goal: bool,
 }
 
 /// A model proven convex on a box: minimise `cost * (x, t) + offset`.
@@ -818,11 +912,12 @@ struct Atoms {
 }
 
 impl Atoms {
-    fn single(&mut self, node: NodeId, positive: bool) -> usize {
+    fn single(&mut self, node: NodeId, positive: bool, over: f64) -> usize {
         *self.at.entry((node, positive)).or_insert_with(|| {
             let c = if positive { 1.0 } else { -1.0 };
             self.list.push(Atom {
                 slack: 0.0,
+                over,
                 terms: vec![(c, node)],
                 order: Vec::new(),
                 only: None,
@@ -898,7 +993,7 @@ impl ConvexModel {
             let mut atoms = Atoms::default();
             let (cost, offset) = match lift(&mut rules, &mut atoms, objective, sign, n) {
                 Some(goal) => goal,
-                None if how.rows => (Vec::new(), 0.0),
+                None if how.any_goal => (Vec::new(), 0.0),
                 None => return Ok(None),
             };
             let mut rows = Vec::with_capacity(given.len());
@@ -932,7 +1027,15 @@ impl ConvexModel {
                     None => return Ok(None),
                 }
             }
+            let leave = |left: Vec<usize>, given: &mut Vec<_>, from: &mut Vec<_>| {
+                let mut stays = vec![true; given.len()];
+                left.into_iter().for_each(|i| stays[i] = false);
+                let (mut a, mut b) = (stays.iter(), stays.iter());
+                given.retain(|_| *a.next().expect("one each"));
+                from.retain(|_| *b.next().expect("one each"));
+            };
             if changed.is_empty() {
+                leave(left, &mut given, &mut from);
                 break (atoms, cost, offset, rows);
             }
             let base = nodes.len();
@@ -957,10 +1060,7 @@ impl ConvexModel {
                 let factor = from[i].zip(w.factor);
                 from[i] = factor.map(|((row, side), by)| (row, side * by));
             }
-            for i in left.into_iter().rev() {
-                given.remove(i);
-                from.remove(i);
-            }
+            leave(left, &mut given, &mut from);
         };
         if atoms.list.is_empty() || !rows.iter().all(|r| r.rhs.is_finite()) {
             return Ok(None);
@@ -1017,7 +1117,7 @@ impl ConvexModel {
                 (Some(&j), 1) if all_lo[j] < all_hi[j] => Some(j),
                 _ => None,
             };
-            atom.whole = atom.only.filter(|&j| j < n && whole[j]);
+            atom.whole = (atom.only).filter(|&j| j < n && whole[j] && atom.over == 0.0);
             atom.parts = read
                 .into_iter()
                 .filter(|&j| j >= n)
@@ -1037,7 +1137,9 @@ impl ConvexModel {
             hi,
             integer: (0..n).filter(|&j| whole[j]).collect(),
             rows,
-            as_given: !how.more && any_side && atoms.list.iter().all(|a| a.slack == 0.0),
+            as_given: !(how.more || how.rows)
+                && any_side
+                && atoms.list.iter().all(|a| a.slack == 0.0 && a.over == 0.0),
             from,
             cost,
             offset,
@@ -1388,11 +1490,24 @@ impl ConvexModel {
         let atom = &self.atoms[k];
         let x = &*self.point(k, x, w)?;
         let value = iv_add(self.forward(k, x, w)?, (-atom.slack, 0.0));
+        let (k, value) = match atom.over {
+            0.0 => (1.0, value),
+            d => {
+                let (k, c) = excess(d, (-value.1, -value.0))?;
+                (k, iv_mul((k, k), iv_add(value, (-c, -c))))
+            }
+        };
         for &id in &atom.order {
             w.adj[id] = (0.0, 0.0);
         }
         for &(c, ch) in &atom.terms {
-            w.adj[ch] = iv_add(w.adj[ch], (c, c));
+            // A product is rounded outwards, also one with 1.
+            let c = if k == 1.0 {
+                (c, c)
+            } else {
+                iv_mul((k, k), (c, c))
+            };
+            w.adj[ch] = iv_add(w.adj[ch], c);
         }
         let mut slopes: Vec<(usize, Iv)> = Vec::new();
         for &id in atom.order.iter().rev() {
@@ -1422,6 +1537,79 @@ impl ConvexModel {
         self.rounded(value, slopes, |j| x[j])
     }
 
+    /// Move the multipliers `by` of some rows so that the slopes `on` of the columns without any
+    /// side are exactly 0, as the bound of such a column needs. The one that does it is a real
+    /// number in a small interval, and with that the others go on.
+    ///
+    /// A row may serve one column, if it has none that was dealt with before. Taken from the end
+    /// that is an order of rows with a single one left. A column that an atom reads is left as it
+    /// is.
+    fn balance(&self, by: &[f64], within: Option<(&[f64], &[f64])>, on: &mut [Iv], sum: &mut Iv) {
+        let n = self.n_vars;
+        let side = |own: &[f64], j: usize, k: usize| match within {
+            Some(b) => own[j].abs() >= INF && [b.0, b.1][k][j].abs() >= INF,
+            None => own[j].abs() >= INF,
+        };
+        let mut free: Vec<bool> = (0..n)
+            .map(|j| side(&self.lo, j, 0) && side(&self.hi, j, 1))
+            .collect();
+        if !(0..n).any(|j| free[j] && on[j] != (0.0, 0.0)) {
+            return;
+        }
+        for id in self.atoms.iter().flat_map(|a| &a.order) {
+            if let Node::Var(j) = self.nodes[*id] {
+                if j < n {
+                    free[j] = false;
+                }
+            }
+        }
+        let open = |j: usize| j < n && free[j];
+        let mut rows_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut left = vec![0usize; self.rows.len()];
+        for (i, row) in self.rows.iter().enumerate() {
+            for &(j, _) in row.terms.iter().filter(|t| open(t.0)) {
+                rows_of.entry(j).or_default().push(i);
+                left[i] += 1;
+            }
+        }
+        let serves = |i: usize| self.rows[i].eq || by[i] > 0.0;
+        let mut ready: Vec<usize> = (0..left.len())
+            .filter(|&i| left[i] == 1 && serves(i))
+            .collect();
+        let mut done: BTreeSet<usize> = BTreeSet::new();
+        let mut pairs: Vec<(usize, usize, f64)> = Vec::new();
+        while let Some(i) = ready.pop() {
+            let mut own = self.rows[i].terms.iter();
+            let Some(&(j, a)) = own.find(|t| open(t.0) && !done.contains(&t.0)) else {
+                continue;
+            };
+            if a == 0.0 || own.any(|t| t.0 == j) {
+                continue;
+            }
+            pairs.push((j, i, a));
+            done.insert(j);
+            for &r in &rows_of[&j] {
+                left[r] -= 1;
+                if left[r] == 1 && serves(r) {
+                    ready.push(r);
+                }
+            }
+        }
+        for (j, i, a) in pairs.into_iter().rev() {
+            let inverse = (div_down(1.0, a), div_up(1.0, a));
+            let row = &self.rows[i];
+            let by_how = iv_mul((-1.0, -1.0), iv_mul(on[j], inverse));
+            if on[j] == (0.0, 0.0) || !(row.eq || by_how.0 >= -by[i]) {
+                continue;
+            }
+            *sum = iv_add(*sum, iv_mul(by_how, (-row.rhs, -row.rhs)));
+            for &(c, v) in &row.terms {
+                on[c] = iv_add(on[c], iv_mul(by_how, (v, v)));
+            }
+            on[j] = (0.0, 0.0);
+        }
+    }
+
     /// A lower bound on the minimised objective from `weight` on each constraint of the model,
     /// as the multipliers of `minimise f + weight * body`, and the tangents at `x`; `-inf`
     /// where there is none. It is valid whatever the two are; a weight left out is 0.
@@ -1439,6 +1627,35 @@ impl ConvexModel {
         within: Option<(&[f64], &[f64])>,
         w: &mut Scratch,
     ) -> f64 {
+        let (mut sum, on) = self.reduced(weight, x, within, w);
+        for (j, &d) in on.iter().enumerate() {
+            let (mut l, mut u) = (self.lo[j], self.hi[j]);
+            if let Some((lo, hi)) = within.filter(|(lo, _)| j < lo.len()) {
+                (l, u) = (l.max(lo[j]), u.min(hi[j]));
+            }
+            if d == (0.0, 0.0) {
+                continue;
+            }
+            if (d.1 > 0.0 && l <= -INF) || (d.0 < 0.0 && u >= INF) {
+                return f64::NEG_INFINITY;
+            }
+            sum = iv_add(sum, iv_mul(d, (l.max(-INF), u.min(INF))));
+        }
+        if sum.0.is_nan() {
+            return f64::NEG_INFINITY;
+        }
+        sum.0
+    }
+
+    /// What [`Self::dual_bound`] has before it takes each column to its better end: a constant,
+    /// and the slope of every column.
+    pub(super) fn reduced(
+        &self,
+        weight: &[f64],
+        x: &[f64],
+        within: Option<(&[f64], &[f64])>,
+        w: &mut Scratch,
+    ) -> (Iv, Vec<Iv>) {
         let add = |at: &mut Iv, c: Iv, v: f64| *at = iv_add(*at, iv_mul(c, (v, v)));
         // The atoms are convex on the box, and a solve may end a rounding error outside of it.
         let ends = self.lo.iter().zip(&self.hi);
@@ -1450,18 +1667,21 @@ impl ConvexModel {
         for &(j, c) in &self.cost {
             add(&mut on[j], (1.0, 1.0), c);
         }
-        for (row, from) in self.rows.iter().zip(&self.from) {
-            let k = from.map_or(0.0, |(i, side)| {
+        let mut by = vec![0.0; self.rows.len()];
+        for ((row, from), k) in self.rows.iter().zip(&self.from).zip(&mut by) {
+            let own = from.map_or(0.0, |(i, side)| {
                 side * weight.get(i).copied().unwrap_or(0.0)
             });
-            let k = if row.eq { k } else { k.max(0.0) };
-            if k != 0.0 && k.is_finite() {
-                add(&mut sum, (-k, -k), row.rhs);
-                row.terms
-                    .iter()
-                    .for_each(|&(j, a)| add(&mut on[j], (k, k), a));
+            let own = if row.eq { own } else { own.max(0.0) };
+            if own != 0.0 && own.is_finite() {
+                *k = own;
+                add(&mut sum, (-own, -own), row.rhs);
+                for &(j, a) in &row.terms {
+                    add(&mut on[j], (own, own), a);
+                }
             }
         }
+        self.balance(&by, within, &mut on, &mut sum);
         // An atom goes when every one that reads it has.
         let mut readers = vec![0usize; self.atoms.len()];
         self.atoms
@@ -1486,23 +1706,7 @@ impl ConvexModel {
                 }
             }
         }
-        for (j, &d) in on.iter().enumerate() {
-            let (mut l, mut u) = (self.lo[j], self.hi[j]);
-            if let Some((lo, hi)) = within.filter(|(lo, _)| j < lo.len()) {
-                (l, u) = (l.max(lo[j]), u.min(hi[j]));
-            }
-            if d == (0.0, 0.0) {
-                continue;
-            }
-            if (d.1 > 0.0 && l <= -INF) || (d.0 < 0.0 && u >= INF) {
-                return f64::NEG_INFINITY;
-            }
-            sum = iv_add(sum, iv_mul(d, (l.max(-INF), u.min(INF))));
-        }
-        if sum.0.is_nan() {
-            return f64::NEG_INFINITY;
-        }
-        sum.0
+        (sum, on)
     }
 
     /// The sum of `terms` over the columns from below, each atom at its tangent at `x`. The
@@ -1626,7 +1830,8 @@ impl ConvexModel {
             let size = [l, u].map(|v| if v.abs() < OPEN { v.abs() } else { 0.0 });
             mag += a.abs() * size[0].max(size[1]);
         }
-        let (weight, slack) = (c.abs(), self.atoms[k].slack);
+        let atom = &self.atoms[k];
+        let (weight, slack) = (c.abs(), atom.slack.max(atom.over));
         if slack != 0.0 || !(weight.is_finite() && weight > 0.0 && mag.is_finite()) {
             return None;
         }
@@ -1799,7 +2004,8 @@ fn lift(
         if let Node::Var(j) = nodes[ch] {
             out.push((j, c));
         } else {
-            let vex = rules.curv(ch, None).scaled(c).vex();
+            let vex =
+                rules.curv(ch, None).scaled(c).vex() || (c < 0.0 && rules.near.contains_key(&ch));
             if !vex && rules.quadratic(ch).is_none() {
                 if !rules.more {
                     return None;
@@ -1821,6 +2027,7 @@ fn lift(
             out.push((n + atoms.list.len(), 1.0));
             atoms.list.push(Atom {
                 slack,
+                over: 0.0,
                 terms,
                 order: Vec::new(),
                 only: None,
@@ -1832,7 +2039,11 @@ fn lift(
         nonlinear = rest;
     }
     for (c, ch) in nonlinear {
-        out.push((n + atoms.single(ch, c > 0.0), c.abs()));
+        let over = match rules.curv(ch, None) {
+            Unknown => rules.near.get(&ch).copied().unwrap_or(0.0),
+            _ => 0.0,
+        };
+        out.push((n + atoms.single(ch, c > 0.0, over), c.abs()));
     }
     Some((out, sign * cst))
 }
@@ -2175,7 +2386,7 @@ fn split(nodes: &mut Vec<Node>, atoms: &mut Atoms, lo: &[f64], hi: &[f64]) -> Ve
                 own.push((c, ch));
                 continue;
             }
-            let t = n + atoms.single(ch, c > 0.0);
+            let t = n + atoms.single(ch, c > 0.0, 0.0);
             nodes.push(Node::Var(t));
             own.push((c.abs(), nodes.len() - 1));
         }
@@ -2375,6 +2586,7 @@ mod tests {
     }
 
     const MORE: Proof = Proof {
+        any_goal: false,
         more: true,
         split: false,
         rows: false,
@@ -2817,6 +3029,41 @@ mod tests {
                 (y().pow(-0.5) * z().pow(-0.5) + y().pow(-1.0)).pow(-1.0),
                 Ge,
             ),
+            ("root of a product", (y() * z()).pow(0.5), Ge),
+            (
+                "power of a product of powers",
+                (y().pow(-0.25) * z().pow(-0.5)).pow(-1.0),
+                Ge,
+            ),
+            (
+                "power of a product with a negative one",
+                (y().pow(0.5) * z()).pow(-0.25),
+                Le,
+            ),
+            (
+                "orders below that of the power",
+                (C(0.4) * y().pow(-0.25) + C(0.07) * (y().pow(-0.25) * z().pow(-0.75)) + C(0.1))
+                    .pow(-1.0),
+                Ge,
+            ),
+            (
+                "roots of several orders, squared",
+                (call(Sqrt, y()) + z().pow(0.3)).pow(2.0),
+                Ge,
+            ),
+            (
+                "a production function with its exponents as printed",
+                (C(0.820744282617518) * y().pow(-0.342222222222222)
+                    + C(0.306708090151268)
+                        * (y().pow(-0.427777777777778) * z().pow(-0.794444444444445)))
+                .pow(-0.818181818181818),
+                Ge,
+            ),
+            (
+                "exponents that add up to a little more than 1",
+                (y().pow(-0.5) * z().pow(-0.5000000000001) + y().pow(-1.0)).pow(-1.0),
+                Ge,
+            ),
             (
                 "log of reciprocals",
                 call(Log, y().pow(-1.0) + z().pow(-1.0)),
@@ -2893,6 +3140,21 @@ mod tests {
             (
                 "orders that differ",
                 (y().pow(-2.0) + z().pow(-4.0)).pow(-0.5) - x(),
+                Ge,
+            ),
+            (
+                "power of a product above its root",
+                (y() * z()).pow(0.625),
+                Ge,
+            ),
+            (
+                "exponents that add up to more than 1",
+                (y().pow(-0.5) * z().pow(-0.5001) + C(0.001) * y().pow(-1.0)).pow(-1.0) - x(),
+                Ge,
+            ),
+            (
+                "an order above that of the power",
+                (call(Sqrt, y()) + z().pow(0.7)).pow(2.0) - x(),
                 Ge,
             ),
             (

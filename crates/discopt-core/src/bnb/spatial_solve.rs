@@ -705,6 +705,10 @@ pub struct Extra {
     /// switch on, is tried with semidefinite relaxations (`docs/dev/performance-plan.md`,
     /// section 312). Read by the solver crate.
     pub semidefinite: bool,
+    /// A model with equations that only one side of is convex, the side that the objective
+    /// presses on, is tried with a bound from the multipliers of its best point
+    /// (`docs/dev/performance-plan.md`, section 314). Read by the solver crate.
+    pub one_sided: bool,
 }
 
 impl Default for Extra {
@@ -723,13 +727,14 @@ impl Default for Extra {
             relaxation_milp: true,
             faces: true,
             semidefinite: true,
+            one_sided: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 13] = [
+    pub const NAMES: [&'static str; 14] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -743,6 +748,7 @@ impl Extra {
         "relaxation_milp",
         "faces",
         "semidefinite",
+        "one_sided",
     ];
 
     /// The switch of the method called `name`.
@@ -761,6 +767,7 @@ impl Extra {
             "relaxation_milp" => Some(&mut self.relaxation_milp),
             "faces" => Some(&mut self.faces),
             "semidefinite" => Some(&mut self.semidefinite),
+            "one_sided" => Some(&mut self.one_sided),
             _ => None,
         }
     }
