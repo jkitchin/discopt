@@ -7,7 +7,7 @@ Updated: 2027-01-01
 
 - 89 articles (1 comparison, 28 concept, 57 method, 3 summary)
 - 235 concepts
-- 80 sources (5 notebook, 5 pdf, 70 web)
+- 82 sources (7 notebook, 5 pdf, 70 web)
 - 337 cross-links
 
 ## Topics
