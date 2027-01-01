@@ -327,11 +327,16 @@ class DiscoptSolver(OptSolver):
         return None, "upper_bound", "lower_bound"
 
     @staticmethod
-    def _warmstart_seed(discopt_model, cols) -> dict[str, Any]:
-        seed: dict[str, Any] = {}
+    def _warmstart_seed(discopt_model, cols) -> dict[Any, float]:
+        """The values of the Pyomo variables, as ``Model.solve(initial_solution=...)`` takes them.
+
+        The keys are the ``Variable`` objects, not their names (#3028). A Pyomo variable without a
+        value has no key.
+        """
+        seed: dict[Any, float] = {}
         for var, vdata in zip(discopt_model._variables, cols):
             if vdata.value is not None:
-                seed[var.name] = float(vdata.value)
+                seed[var] = float(vdata.value)
         return seed
 
     @staticmethod

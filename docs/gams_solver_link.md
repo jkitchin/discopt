@@ -222,7 +222,8 @@ and `=B=` rows are refused.
 
 Forwarded options: `reslim` (time limit), `optcr` (relative gap), `optca`
 (absolute gap), `nodlim` (node limit; `0` = no limit, not discopt's default
-100,000-node cap) and `threads`. GAMS's `optca = 0` is read at floating-point
+100,000-node cap) and `threads` (`1` keeps the whole solve on one thread). GAMS's
+`optca = 0` is read at floating-point
 resolution: the gap counts as closed when `|PB − DB| ≤ 1e-9·max(1, |PB|, |DB|)`
 or the `optcr` test holds. A literal zero could never certify an optimum at
 exactly 0, because a rigorous dual bound carries a small safety margin and the

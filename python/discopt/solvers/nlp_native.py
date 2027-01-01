@@ -47,6 +47,8 @@ from typing import Optional
 
 import numpy as np
 
+from discopt._one_thread import active as one_thread_active
+from discopt._one_thread import factor_options
 from discopt.solver_tuning import subsolve_wall_options
 
 logger = logging.getLogger("discopt.nlp_native")
@@ -379,7 +381,11 @@ def solve_node_native(nb: NativeNlpBase, x0, node_lb, node_ub, options) -> "obje
     subsolve_wall_options(opts)  # #2120: role-2 cap -> role-1 under ``deterministic``
 
     node = nb.variant(node_lb, node_ub, warm)
-    results = pounce.solve_nlp_batch([node], x0s=[nb.to_nl_order(warm)], options=opts)
+    opts.update(factor_options(nb.n, int(nb.base.m), opts))
+    # A batch of one: without ``parallel`` it runs here and not on rayon's global pool.
+    results = pounce.solve_nlp_batch(
+        [node], x0s=[nb.to_nl_order(warm)], options=opts, parallel=not one_thread_active()
+    )
     x_nl, info = results[0]
     status = _IPOPT_STATUS_MAP.get(info.get("status", -100), SolveStatus.ERROR)
     x_eval = nb.to_eval_order(x_nl)

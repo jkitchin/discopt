@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Optional, Sequence, cast
 import numpy as np
 
 from discopt import _timing
+from discopt._one_thread import factor_options
 from discopt._relax._numeric import row_bound_excess
 from discopt.modeling.core import Model
 from discopt.solver_tuning import subsolve_wall_options
@@ -692,6 +693,7 @@ def solve_nlp(
         if declined is not None:
             return declined
     opts.update(tree_options(n, m, lambda: callbacks.jacobianstructure()[1], opts))
+    opts.update(factor_options(n, m, opts))
 
     def _solve_with(obj_, m_, cl_, cu_, schur_, ordering_, blocks_, ws_):
         # One POUNCE solve of ``obj_`` (``m_`` rows). Factored out so the

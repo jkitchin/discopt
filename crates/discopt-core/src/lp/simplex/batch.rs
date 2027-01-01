@@ -150,12 +150,12 @@ where
     {
         use rayon::prelude::*;
         const PAR_MIN_BATCH: usize = 4;
-        // `threads_available()` as well as the size floor: rayon's global pool
+        // `may_spread()` as well as the size floor: rayon's global pool
         // is built lazily on this first `par_iter`, and on a threadless
         // platform that build *panics* instead of erroring (see
         // `crate::parallel`). Nothing downstream can catch it, so the question
         // is asked before entering the branch.
-        if instances.len() >= PAR_MIN_BATCH && crate::parallel::threads_available() {
+        if instances.len() >= PAR_MIN_BATCH && crate::parallel::may_spread() {
             let sink = crate::work::current();
             let trust = super::farkas_exact::trust_float_state();
             let flag = crate::clock::watched();

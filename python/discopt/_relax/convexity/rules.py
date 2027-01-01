@@ -71,7 +71,7 @@ from typing import Any, Optional, TypeVar, cast
 
 import numpy as np
 
-from discopt import _setup_clock, _timing
+from discopt import _one_thread, _setup_clock, _timing
 from discopt.modeling.core import (
     BinaryOp,
     Constant,
@@ -2296,7 +2296,7 @@ def _run_with_deep_recursion(
         # reports it as Python.
         before = _timing.snapshot()
         try:
-            box["value"] = caller_ctx.run(fn)
+            box["value"] = caller_ctx.run(_one_thread.carried(fn))
         except BaseException as exc:  # noqa: BLE001 - re-raised on the caller thread
             box["error"] = exc
         finally:

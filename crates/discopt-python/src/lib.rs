@@ -84,6 +84,13 @@ fn _large_alloc_probe(n_bytes: usize) -> (Option<u64>, Option<u64>, Option<u64>,
     (before, held, resident(), cfg!(target_os = "macos"))
 }
 
+/// Keep what the extension computes for this Python thread on it, or let it use others again
+/// (`discopt_core::parallel::one_thread`). Returns what held before, to be given back at the end.
+#[pyfunction]
+fn set_one_thread(on: bool) -> bool {
+    discopt_core::parallel::set_one_thread(on)
+}
+
 /// The discopt Rust extension module.
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -109,6 +116,7 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "solver")]
     m.add_class::<debug_bindings::Console>()?;
     m.add_function(wrap_pyfunction!(_large_alloc_probe, m)?)?;
+    m.add_function(wrap_pyfunction!(set_one_thread, m)?)?;
     m.add_function(wrap_pyfunction!(kkt_work_bindings::ipm_kkt_work_py, m)?)?;
     m.add_class::<batch::PyBatchDispatcher>()?;
     m.add_class::<sat_bindings::PySatSolver>()?;

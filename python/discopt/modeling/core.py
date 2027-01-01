@@ -66,6 +66,7 @@ import numpy as np
 from discopt._cut_trust import withholds_what_rests_on_unproven_cuts
 from discopt._early_primal import seed_scope as _early_seed_scope
 from discopt._heuristic_ledger import publishes_heuristic_stats as _publishes_heuristic_stats
+from discopt._one_thread import scoped as _one_thread_scoped
 from discopt._setup_clock import poll as _poll_setup_clock
 from discopt.constants import SENTINEL_THRESHOLD as _SENTINEL_THRESHOLD
 from discopt.solver_tuning import deterministic_active as _deterministic_active
@@ -11557,12 +11558,13 @@ class Model:
     @_stops_setup_at_deadline
     @_raises_recursion_limit
     @_solve_leaves_model_unchanged
+    @_one_thread_scoped
     def solve(
         self,
         time_limit: float = 3600,
         gap_tolerance: float = 1e-4,
         abs_gap_tolerance: Optional[float] = None,
-        threads: int = 1,
+        threads: Optional[int] = None,
         llm: bool = False,
         sensitivity: bool = False,
         stream: bool = False,
@@ -11627,12 +11629,18 @@ class Model:
             ``"absolute"`` or ``"relative"``, naming which arm stopped the
             search; the key is absent when neither did (a ``time_limit`` /
             ``node_limit`` stop, or an exhausted tree).
-        threads : int, default 1
+        threads : int, optional
             Threads of the tree search of a linear model, and of the MILPs that a convex
             model with integers is solved by. The default leaves the number to the solver:
             one per CPU, at most four (``DISCOPT_MILP_THREADS``). The search of a nonconvex
             model has one thread. The tree is the same on every run with one number and
             differs between two.
+
+            With ``threads=1`` the whole solve computes on one thread: the factorizations of
+            the local solver, which otherwise use every CPU for a large model, do too, and
+            no heuristic runs beside the search. Use it to run many solves side by side. The
+            threads of HiGHS, Gurobi and the BLAS of NumPy, where a solve uses them, are set by
+            their own options and variables (``OPENBLAS_NUM_THREADS``).
         llm : bool, default False
             Enable LLM explanation of results.
         sensitivity : bool, default False

@@ -144,6 +144,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from discopt import _timing
+from discopt._one_thread import conic_solve
 from discopt._relax.convexity import eigenvalue as _eig
 from discopt._relax.convexity.eigenvalue import exact_psd as _exact_psd  # noqa: F401 (re-export)
 from discopt._relax.convexity.eigenvalue import psd_certified
@@ -831,7 +832,7 @@ def _solve(
         try:
             # #2750: native POUNCE time; without the charge the whole IPM solve
             # was reported as ``python_time`` with ``rust_time = pounce_time = 0``.
-            with _timing.charge("pounce"), blocks_early(*in_rows):
+            with _timing.charge("pounce"), blocks_early(*in_rows), conic_solve():
                 return _pounce_solve_qp(
                     P=P_eng,
                     c=c_eng,
