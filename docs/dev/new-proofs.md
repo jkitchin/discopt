@@ -16,14 +16,14 @@ it is proved to that gap here. In every case the value is the one already listed
 | `transswitch0014r`, `0014p` | 8082.58 | 0, 7622.89 | tree over switches, 312 | 2.7, 4.4 s with four threads |
 | `transswitch0030r`, `0030p` | 573.918 | 0, 0 | tree over switches, 312 | 22, 43 s with four threads |
 | `transswitch0039r`, `0039p` | 41866.12 | 27081.57, 19029.24 | tree over switches, 312 | 6.5, 6.0 s with four threads |
-| `etamac` | -15.294676 | -15.405671 | convex sides at their multipliers, 315 | 0.02 s |
+| `etamac` | -15.294676 | -15.405671 | convex sides at their multipliers, 315 | 0.04 s |
 | `arki0010`, `arki0009` | -187908.69, -207096.55 | -266287.17, -312225.76 | convex sides at their multipliers, 315 | 4, 13 s with four threads |
 | `dtoc5` | 5.389672 | 0.002431 | convex sides at their multipliers, 315 | 17 to 20 s with four threads |
 | `pricing050` | -1813.829078 (max) | -1534.3281 | every row priced, 316 | 0.3 s |
 | `lnts100`, `lnts200`, `lnts400` | 0.5545954, 0.5545770, 0.5545724 | 0.5529904, 0.5521987, 0.5520440 | time step divided out, [time step](performance/3042-time-step.md) | 1.2, 2.2, 4.6 s |
 | `catmix100`, `200`, `400`, `800` | -0.04806939, -0.04805912, -0.04805652, -0.04805584 | -0.06655801, -0.07254639, -0.65810523, -1.48896963 | stages by dynamic programming, [stages](performance/3042-stages.md) | 0.5, 0.9, 1.6, 6.2 s |
-| `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, [ratios](performance/3042-ratios.md) | 0.15, 0.25, 0.50 s |
-| `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 2.7 s |
+| `camshape200`, `400`, `800` | -4.27850023, -4.27569663, -4.27430687 | -4.63229055, -4.97265746, -5.12584096 | ratios of neighbours, [ratios](performance/3042-ratios.md) | 0.3, 0.6, 0.5 s |
+| `pooling_digabel19` | -4539.912185 | -4540.616376 | flows through a pool (#3013), 317 | 3.5 s |
 | `hvycrash` | -0.2185 | -218500000 | rows written shorter by an equation of two terms, [two-term rows](performance/3045-two-term-rows.md) | 0.8 s |
 | `cont6-qq` | 1.3119965 | 1.30510367 | one local solve and every pair of variables at its least value, [pairs](performance/3045-pairs.md) | 15.5 s |
 | `optcdeg2` | 293.8762 | 292.4171 | ends of states from the rows, and chords between them, [reach](performance/3045-reach.md) | 35 s |
