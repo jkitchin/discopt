@@ -263,9 +263,20 @@ impl Pairs {
     }
 }
 
+/// The switch, on by default. `docs/dev/performance/3045-two-term-rows.md` has what it is worth.
+fn enabled() -> bool {
+    match std::env::var("DISCOPT_TWO_TERM_ROWS") {
+        Err(_) => true,
+        Ok(v) => !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+    }
+}
+
 /// `model` with terms written shorter by its equations of two terms; `None` if none gets shorter.
 pub(crate) fn shorter(model: &ModelRepr) -> Option<ModelRepr> {
-    if !crate::kinks::is_on("DISCOPT_TWO_TERM_ROWS") {
+    if !enabled() {
         return None;
     }
     // Rows that are linear say nothing about a product.

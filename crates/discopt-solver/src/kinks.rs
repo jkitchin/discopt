@@ -174,12 +174,7 @@ pub(crate) fn as_columns(
 /// The switch of the Python side for the same form, default on. Its measurement is in
 /// `docs/dev/performance-plan.md`, section 275.
 fn enabled() -> bool {
-    is_on("DISCOPT_KINK_EPIGRAPH")
-}
-
-/// Whether the variable `name` of the environment leaves a method on that is on without it.
-pub(crate) fn is_on(name: &str) -> bool {
-    match std::env::var(name) {
+    match std::env::var("DISCOPT_KINK_EPIGRAPH") {
         Err(_) => true,
         Ok(v) => !matches!(
             v.trim().to_ascii_lowercase().as_str(),
