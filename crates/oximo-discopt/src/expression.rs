@@ -9,7 +9,6 @@ use oximo_expr::{
     BinaryOp, ExprArena, ExprId, ExprNode, ParamId, ParameterSnapshot, UnaryOp, VarId,
 };
 use std::collections::HashMap;
-use std::f64::consts::{FRAC_PI_2, LN_2};
 
 /// Most steps of one expression once its shared parts are written out. An arena is a graph and
 /// the solver takes a tree, so nested sharing grows exponentially.
@@ -29,7 +28,7 @@ pub(crate) enum Step {
     Divide,
     /// To a constant power.
     Power(f64),
-    /// To a power that varies, of a base that is not negative.
+    /// To a power that varies.
     PowerOf,
     /// `sign(t) |t|^p`
     SignedPower(f64),
@@ -37,22 +36,20 @@ pub(crate) enum Step {
     Greatest,
     /// `a ln(a / b)`
     RelativeEntropy,
-    /// `t ln(t)`
-    TimesLog,
+    /// `atan2(a, b)`
+    Angle,
     Of(UnaryOp),
 }
 
 pub(crate) type Body = Vec<Step>;
 
-/// Reads expressions of one arena over variables with the ranges `ranges`.
+/// Reads expressions of one arena over `variables` variables.
 pub(crate) struct Reader<'a> {
     arena: &'a ExprArena,
     parameters: ParameterSnapshot,
-    ranges: &'a [(f64, f64)],
-    /// What is known of the nodes seen so far: the steps they take, and their range where
-    /// something asked for it.
+    variables: usize,
+    /// The steps that the nodes seen so far take.
     steps: HashMap<ExprId, u64>,
-    found: HashMap<ExprId, (f64, f64)>,
 }
 
 /// No variable has a value, so only constant expressions do.
@@ -73,13 +70,12 @@ enum Work {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn new(arena: &'a ExprArena, ranges: &'a [(f64, f64)]) -> Self {
+    pub(crate) fn new(arena: &'a ExprArena, variables: usize) -> Self {
         Reader {
             arena,
             parameters: arena.parameter_snapshot(),
-            ranges,
+            variables,
             steps: HashMap::new(),
-            found: HashMap::new(),
         }
     }
 
@@ -171,20 +167,19 @@ impl<'a> Reader<'a> {
                     number(p)?;
                     out.extend([Read(*base), Write(Step::Power(p))]);
                 }
-                None if self.range(*base).0 >= 0.0 => {
-                    out.extend([Read(*base), Read(*power), Write(Step::PowerOf)]);
-                }
-                None => {
-                    return Err(format!(
-                        "a power with a variable exponent whose base can be negative by the \
-                         variables' bounds: {}",
-                        self.shown(*base)
-                    ))
-                }
+                None => out.extend([Read(*base), Read(*power), Write(Step::PowerOf)]),
             },
-            ExprNode::Atan2(y, x) => self.angle(id, *y, *x, out)?,
+            ExprNode::Atan2(y, x) => out.extend([Read(*y), Read(*x), Write(Step::Angle)]),
             ExprNode::Unary(UnaryOp::Neg, t) => out.extend([Read(*t), Write(Step::Negate)]),
-            ExprNode::Unary(op, t) => unary(*op, *t, out)?,
+            ExprNode::Unary(
+                op @ (UnaryOp::Floor
+                | UnaryOp::Ceil
+                | UnaryOp::Trunc
+                | UnaryOp::Round
+                | UnaryOp::Fract),
+                _,
+            ) => return Err(discontinuous(op.name())),
+            ExprNode::Unary(op, t) => out.extend([Read(*t), Write(Step::Of(*op))]),
             ExprNode::Binary(BinaryOp::SignPow, t, p) => match self.constant(*p) {
                 Some(p) if p > 0.0 && p.is_finite() => {
                     out.extend([Read(*t), Write(Step::SignedPower(p))]);
@@ -204,60 +199,8 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// The angle of the point `(x, y)`, on a half plane that does not hold the cut.
-    fn angle(
-        &mut self,
-        id: ExprId,
-        y: ExprId,
-        x: ExprId,
-        out: &mut Vec<Work>,
-    ) -> Result<(), String> {
-        use Work::{Read, Write};
-        if let Some(v) = self.constant(id) {
-            out.push(Write(number(v)?));
-            return Ok(());
-        }
-        let ratio = |a, b| {
-            [
-                Read(a),
-                Read(b),
-                Write(Step::Divide),
-                Write(Step::Of(UnaryOp::Atan)),
-            ]
-        };
-        let ((below, above), right) = (self.range(y), self.range(x).0);
-        if right > 0.0 {
-            out.extend(ratio(y, x));
-            return Ok(());
-        }
-        let turn = match (below > 0.0, above < 0.0) {
-            (true, _) => FRAC_PI_2,
-            (_, true) => -FRAC_PI_2,
-            _ => {
-                return Err(format!(
-                    "atan2(y, x) jumps where y = 0 and x < 0, and the variables' bounds prove \
-                     neither x > 0 nor a sign of y: y is {}, x is {}",
-                    self.shown(y),
-                    self.shown(x)
-                ))
-            }
-        };
-        out.extend(ratio(x, y));
-        out.extend([
-            Write(Step::Negate),
-            Write(Step::Number(turn)),
-            Write(Step::Add),
-        ]);
-        Ok(())
-    }
-
-    fn shown(&mut self, id: ExprId) -> String {
-        let (low, high) = self.range(id);
-        format!("in [{low}, {high}]")
-    }
-
     fn variable(&self, v: VarId) -> Result<Step, String> {
-        match v.index() < self.ranges.len() {
+        match v.index() < self.variables {
             true => Ok(Step::Variable(v.index())),
             false => Err(format!("an unknown variable {}", v.index())),
         }
@@ -300,187 +243,6 @@ impl<'a> Reader<'a> {
         }
         self.steps[&root]
     }
-
-    /// An interval that holds every value of the expression at `root`, by the bounds of the
-    /// variables. It is for choosing a form, so functions that no choice rests on are given
-    /// the range of all reals.
-    fn range(&mut self, root: ExprId) -> (f64, f64) {
-        for id in order(self.arena, root, |id| self.found.contains_key(id)) {
-            let range = self.range_of(self.arena.get(id));
-            let known = !range.0.is_nan() && !range.1.is_nan();
-            self.found.insert(id, if known { range } else { ALL });
-        }
-        self.found[&root]
-    }
-
-    fn range_of(&self, node: &ExprNode) -> (f64, f64) {
-        let at = |id: &ExprId| self.found[id];
-        let variable = |v: &VarId| self.ranges.get(v.index()).copied().unwrap_or(ALL);
-        let point = |v: f64| (v, v);
-        let term = |v: &VarId, c: f64| times(variable(v), point(c));
-        match node {
-            ExprNode::Const(v) => point(*v),
-            ExprNode::Param(p) => point(self.arena.param_value(*p)),
-            ExprNode::Var(v) => variable(v),
-            ExprNode::Add(parts) => sum(parts.iter().map(at)),
-            ExprNode::Mul(parts) => {
-                let mut factors: Vec<(ExprId, i32)> = Vec::new();
-                for &part in parts {
-                    match factors.iter_mut().find(|f| self.same(f.0, part)) {
-                        Some(f) => f.1 += 1,
-                        None => factors.push((part, 1)),
-                    }
-                }
-                let factors = factors.iter().map(|(p, n)| whole_power(at(p), *n));
-                factors.fold(point(1.0), times)
-            }
-            ExprNode::Linear { coeffs, constant } => {
-                let terms = coeffs.iter().map(|(v, c)| term(v, *c));
-                sum(terms.chain([point(*constant)]))
-            }
-            ExprNode::Quadratic(q) => {
-                let products = q.quadratic().iter().map(|(a, b, c)| {
-                    let product = match a == b {
-                        true => whole_power(variable(a), 2),
-                        false => times(variable(a), variable(b)),
-                    };
-                    times(product, point(*c))
-                });
-                let linear = q.linear().iter().map(|(v, c)| term(v, *c));
-                sum(products.chain(linear).chain([point(q.constant())]))
-            }
-            ExprNode::Min(parts) | ExprNode::Max(parts) => {
-                let all = parts.iter().map(at);
-                let all = all.reduce(|a, b| match node {
-                    ExprNode::Min(_) => (a.0.min(b.0), a.1.min(b.1)),
-                    _ => (a.0.max(b.0), a.1.max(b.1)),
-                });
-                all.unwrap_or(ALL)
-            }
-            ExprNode::Div(a, b) => {
-                let (low, high) = at(b);
-                match low > 0.0 || high < 0.0 {
-                    true => times(at(a), (1.0 / high, 1.0 / low)),
-                    false => ALL,
-                }
-            }
-            ExprNode::Pow(base, power) => match self.constant(*power) {
-                Some(p) if p.fract() == 0.0 && (0.0..100.0).contains(&p) => {
-                    whole_power(at(base), p as i32)
-                }
-                // Defined for a base that is not negative, or else a whole negative power.
-                Some(p) if p.fract() != 0.0 || p.rem_euclid(2.0) == 0.0 => (0.0, f64::INFINITY),
-                Some(_) => ALL,
-                None if at(base).0 >= 0.0 => (0.0, f64::INFINITY),
-                None => ALL,
-            },
-            ExprNode::Atan2(..) => (-4.0, 4.0),
-            ExprNode::Unary(op, t) => unary_range(*op, at(t)),
-            ExprNode::Binary(BinaryOp::SignPow, t, p) => {
-                let raised = |v: f64| match self.constant(*p) {
-                    Some(p) => v.signum() * v.abs().powf(p),
-                    None => f64::NAN,
-                };
-                loose((raised(at(t).0), raised(at(t).1)))
-            }
-            ExprNode::Binary(..) => ALL,
-        }
-    }
-}
-
-const ALL: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
-
-fn unary_range(op: UnaryOp, (low, high): (f64, f64)) -> (f64, f64) {
-    // The function is increasing, and has these values at the ends of its domain.
-    let rising = |low: f64, high: f64| loose((op.apply(low), op.apply(high)));
-    match op {
-        UnaryOp::Neg => (-high, -low),
-        UnaryOp::Abs if low >= 0.0 => (low, high),
-        UnaryOp::Abs if high <= 0.0 => (-high, -low),
-        UnaryOp::Abs => (0.0, high.max(-low)),
-        UnaryOp::Sqrt if high >= 0.0 => rising(low.max(0.0), high),
-        UnaryOp::Exp | UnaryOp::Exp2 | UnaryOp::NormCdf => {
-            let (low, high) = rising(low, high);
-            (low.max(0.0), high)
-        }
-        UnaryOp::Log | UnaryOp::Log2 | UnaryOp::Log10 if high > 0.0 => rising(low.max(0.0), high),
-        UnaryOp::Log1p if high > -1.0 => rising(low.max(-1.0), high),
-        UnaryOp::Cbrt
-        | UnaryOp::Expm1
-        | UnaryOp::Atan
-        | UnaryOp::Sinh
-        | UnaryOp::Tanh
-        | UnaryOp::Asinh => rising(low, high),
-        UnaryOp::Acosh => (0.0, f64::INFINITY),
-        UnaryOp::Cosh => (1.0, f64::INFINITY),
-        UnaryOp::Sin | UnaryOp::Cos => (-1.0, 1.0),
-        UnaryOp::Asin => (-2.0, 2.0),
-        UnaryOp::Acos => (0.0, 4.0),
-        _ => ALL,
-    }
-}
-
-/// Room for rounding, with an end at 0 left alone.
-fn loose((low, high): (f64, f64)) -> (f64, f64) {
-    (low - 1e-12 * low.abs(), high + 1e-12 * high.abs())
-}
-
-fn sum(parts: impl Iterator<Item = (f64, f64)>) -> (f64, f64) {
-    // Each end is off by what its own terms are: a sum of parts that are not negative is not
-    // either, however large they can get.
-    let (mut low, mut high, mut sizes) = (0.0, 0.0, (0.0, 0.0));
-    let size = |v: f64| if v.is_finite() { v.abs() } else { 0.0 };
-    for (l, h) in parts {
-        low += l;
-        high += h;
-        sizes = (sizes.0 + size(l), sizes.1 + size(h));
-    }
-    (low - 1e-12 * sizes.0, high + 1e-12 * sizes.1)
-}
-
-fn times(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
-    let product = |x: f64, y: f64| if x == 0.0 || y == 0.0 { 0.0 } else { x * y };
-    let all = [
-        product(a.0, b.0),
-        product(a.0, b.1),
-        product(a.1, b.0),
-        product(a.1, b.1),
-    ];
-    loose((
-        all.into_iter().fold(f64::INFINITY, f64::min),
-        all.into_iter().fold(f64::NEG_INFINITY, f64::max),
-    ))
-}
-
-fn whole_power((low, high): (f64, f64), n: i32) -> (f64, f64) {
-    let (a, b) = (low.powi(n), high.powi(n));
-    if n == 0 {
-        (1.0, 1.0)
-    } else if n % 2 == 1 || low >= 0.0 {
-        loose((a, b))
-    } else if high <= 0.0 {
-        loose((b, a))
-    } else {
-        loose((0.0, a.max(b)))
-    }
-}
-
-fn unary(op: UnaryOp, t: ExprId, out: &mut Vec<Work>) -> Result<(), String> {
-    use Work::{Read, Write};
-    match op {
-        UnaryOp::Exp2 => out.extend([
-            Write(Step::Number(LN_2)),
-            Read(t),
-            Write(Step::Multiply),
-            Write(Step::Of(UnaryOp::Exp)),
-        ]),
-        UnaryOp::Entropy => out.extend([Read(t), Write(Step::TimesLog), Write(Step::Negate)]),
-        UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Trunc | UnaryOp::Round | UnaryOp::Fract => {
-            return Err(discontinuous(op.name()))
-        }
-        _ => out.extend([Read(t), Write(Step::Of(op))]),
-    }
-    Ok(())
 }
 
 /// All of `parts`, joined by `step`; `empty` without any.
@@ -672,7 +434,6 @@ pub(crate) fn expression(body: &[Step], vars: &[Var]) -> Expr {
             Step::Negate => -pop(),
             Step::Power(p) => pop().pow(p),
             Step::SignedPower(p) => pop().signed_pow(p),
-            Step::TimesLog => pop().xlogx(),
             Step::Of(op) => called(op, pop()),
             Step::Add
             | Step::Multiply
@@ -680,6 +441,7 @@ pub(crate) fn expression(body: &[Step], vars: &[Var]) -> Expr {
             | Step::PowerOf
             | Step::Least
             | Step::Greatest
+            | Step::Angle
             | Step::RelativeEntropy => {
                 let (b, a) = (pop(), pop());
                 match step {
@@ -689,6 +451,7 @@ pub(crate) fn expression(body: &[Step], vars: &[Var]) -> Expr {
                     Step::PowerOf => a.powf(b),
                     Step::Least => a.min(b),
                     Step::Greatest => a.max(b),
+                    Step::Angle => a.atan2(b),
                     _ => a.centropy(b),
                 }
             }
@@ -703,6 +466,7 @@ fn called(op: UnaryOp, t: Expr) -> Expr {
         UnaryOp::Abs => t.abs(),
         UnaryOp::Sqrt => t.sqrt(),
         UnaryOp::Exp => t.exp(),
+        UnaryOp::Exp2 => t.exp2(),
         UnaryOp::Expm1 => t.expm1(),
         UnaryOp::Log => t.log(),
         UnaryOp::Log2 => t.log2(),
@@ -721,8 +485,9 @@ fn called(op: UnaryOp, t: Expr) -> Expr {
         UnaryOp::Acosh => t.acosh(),
         UnaryOp::Atanh => t.atanh(),
         UnaryOp::Cbrt => t.cbrt(),
+        UnaryOp::Entropy => t.entropy(),
         UnaryOp::NormCdf => t.norm_cdf(),
-        _ => unreachable!("the reader writes {op} in other steps"),
+        _ => unreachable!("the reader writes {op} in another step, or refuses it"),
     }
 }
 

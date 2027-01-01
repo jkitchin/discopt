@@ -132,8 +132,7 @@ impl Problem {
                     .map_err(|why| format!("variable {}: {why}", v.name))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ranges: Vec<(f64, f64)> = columns.iter().map(|c| (c.lower, c.upper)).collect();
-        let mut reader = Reader::new(context.arena(), &ranges);
+        let mut reader = Reader::new(context.arena(), columns.len());
         let constraints = context.constraints();
         let mut row = |name: &str, body: ExprId, lower: f64, upper: f64| {
             let made = check_ends(lower, upper).and_then(|()| {
@@ -218,6 +217,29 @@ impl Problem {
         })
     }
 
+    /// Why the solver would refuse the model for a function that the bounds do not keep in the
+    /// part of its domain it has a method for ([`Native::refusal`]).
+    pub(crate) fn refusal(&self) -> Option<String> {
+        let of_row = |r: &Row| r.body.iter().any(is_partial);
+        let of_cone = |c: &Cone| {
+            let heads = match &c.head {
+                SocHead::Standard(t) => vec![t],
+                SocHead::Rotated(u, v) => vec![u, v],
+            };
+            c.terms.iter().chain(heads).flatten().any(is_partial)
+        };
+        let partial = self.objective.iter().any(is_partial)
+            || self.rows.iter().flatten().any(of_row)
+            || self.cones.iter().flatten().any(of_cone)
+            || self.indicators.iter().flatten().any(|i| of_row(&i.row));
+        if !partial {
+            return None;
+        }
+        // A model that cannot be built or written as rows is for the solve to judge.
+        let made = Resident::new(self, false).ok()?;
+        made.native.refusal().ok()?.map(|why| why.to_string())
+    }
+
     /// Whether the model leaves a choice that is not one of real numbers.
     pub(crate) fn has_choices(&self) -> bool {
         let discrete = |c: &Column| c.kind != VarType::Continuous || matches!(c.gap, Gap::Semi(..));
@@ -225,6 +247,11 @@ impl Problem {
             || self.sets.iter().any(Option::is_some)
             || self.indicators.iter().any(Option::is_some)
     }
+}
+
+/// Whether the solver has no method for a function on all of its domain.
+fn is_partial(step: &Step) -> bool {
+    matches!(step, Step::Angle | Step::PowerOf)
 }
 
 /// The type, the bounds and the gap of a variable of `domain` with the bounds `lower` and
@@ -467,18 +494,17 @@ impl Resident {
     }
 
     fn cone(&mut self, cone: &Cone) -> Result<Constr, ModelError> {
-        let mut terms: Vec<Expr> = cone.terms.iter().map(|t| self.expression(t)).collect();
-        let head = match &cone.head {
-            SocHead::Standard(t) => self.expression(t),
-            // `|w|^2 <= 2 u v` and `u, v >= 0` is `|(2 w, 2 u - v)| <= 2 u + v`.
-            SocHead::Rotated(u, v) => {
-                let (u, v) = (2.0 * self.expression(u), self.expression(v));
-                terms.iter_mut().for_each(|w| *w = 2.0 * w.clone());
-                terms.push(u.clone() - v.clone());
-                u + v
+        let terms: Vec<Expr> = cone.terms.iter().map(|t| self.expression(t)).collect();
+        match &cone.head {
+            SocHead::Standard(t) => {
+                let head = self.expression(t);
+                self.native.add_norm(terms, head)
             }
-        };
-        self.native.add_norm(terms, head)
+            SocHead::Rotated(u, v) => {
+                let (u, v) = (self.expression(u), self.expression(v));
+                self.native.add_rotated_norm(terms, u, v)
+            }
+        }
     }
 
     fn ordered(&mut self, set: &Ordered) -> Result<Constr, ModelError> {

@@ -68,6 +68,9 @@ pub enum MathFunc {
     Tan,
     /// Arctangent.
     Atan,
+    /// The angle `atan2(y, x)` of the point `(x, y)`, from `-pi` to `pi` and 0 at the origin.
+    /// It jumps where `y = 0` and `x < 0`. Takes exactly two arguments, `y` first.
+    Atan2,
     /// Hyperbolic sine.
     Sinh,
     /// Hyperbolic cosine.
@@ -204,6 +207,12 @@ pub fn centropy(x: f64, y: f64) -> f64 {
     } else {
         x * (x.max(XLOG_FLOOR) / y).ln()
     }
+}
+
+/// The angle of the point `(x, y)`, from `-pi` to `pi` and 0 at the origin. As the numbers 0 and
+/// -0 are the same, `-0` is taken for 0, where [`f64::atan2`] has the other end of the jump.
+pub fn atan2(y: f64, x: f64) -> f64 {
+    (y + 0.0).atan2(x + 0.0)
 }
 
 /// Argument floor for [`xlogx`]; matches `_nl_expr_compiler._XLOG_FLOOR`.
@@ -2237,6 +2246,9 @@ impl ExprArena {
                     MathFunc::Centropy => args
                         .get(1)
                         .map_or(f64::NAN, |&b| centropy(a0, self.evaluate(b, x))),
+                    MathFunc::Atan2 => args
+                        .get(1)
+                        .map_or(f64::NAN, |&b| atan2(a0, self.evaluate(b, x))),
                     MathFunc::Abs => a0.abs(),
                     MathFunc::Sign => sign(a0),
                     MathFunc::Min => {
@@ -2684,6 +2696,9 @@ impl ModelRepr {
                     MathFunc::Centropy => args
                         .get(1)
                         .map_or(f64::NAN, |&b| centropy(a0, self.evaluate_node(b, x))),
+                    MathFunc::Atan2 => args
+                        .get(1)
+                        .map_or(f64::NAN, |&b| atan2(a0, self.evaluate_node(b, x))),
                     MathFunc::Abs => a0.abs(),
                     MathFunc::Sign => sign(a0),
                     MathFunc::Min => {

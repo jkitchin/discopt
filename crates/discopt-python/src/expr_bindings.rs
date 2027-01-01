@@ -574,6 +574,7 @@ impl PyModelRepr {
                         MathFunc::Softplus => "softplus",
                         MathFunc::Entropy => "entropy",
                         MathFunc::Centropy => "centropy",
+                        MathFunc::Atan2 => "atan2",
                         MathFunc::Norm1 => "norm1",
                         MathFunc::NormInf => "norminf",
                         MathFunc::NormP(_) | MathFunc::SignedPower(_) => unreachable!(),

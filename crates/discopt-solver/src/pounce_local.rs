@@ -246,7 +246,7 @@ impl PounceLocal {
         let products = complement::as_products(model);
         let model = products.as_ref().unwrap_or(model);
         // For multipliers and local solutions, which are of the model as it was given.
-        let fitted = by_range(model);
+        let fitted = by_range(model).map_err(|why| why.to_string())?;
         let model = fitted.as_ref().unwrap_or(model);
         let roots: Vec<ExprId> = std::iter::once(model.objective)
             .chain(model.constraints.iter().map(|c| c.body))
@@ -1584,6 +1584,7 @@ fn build(
             match func {
                 MathFunc::Min => Expr::MinList(all),
                 MathFunc::Max => Expr::MaxList(all),
+                MathFunc::Atan2 => return Err("atan2 where it can jump".into()),
                 _ => {
                     let b = all.pop().expect("it takes two");
                     let a = all.pop().expect("it takes two");

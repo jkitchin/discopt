@@ -1,8 +1,8 @@
 //! One or more solves of [`Problem`]s on a model that stays in memory.
 
 use crate::translate::{Problem, Resident};
-use crate::{backend, DiscoptOptions};
-use discopt_solver::{Model as Native, ModelError, OptionValue, Outcome};
+use crate::{backend, rejection, DiscoptOptions};
+use discopt_solver::{Model as Native, ModelError, OptionValue, Outcome, RefusalKind};
 use oximo_solver::SolverError;
 use std::time::{Duration, Instant};
 
@@ -98,7 +98,7 @@ impl Engine {
             Err(ModelError::NoFiniteBound(what)) if count <= 1 => {
                 by_cases(&problem, opts, clock, &what)?
             }
-            Err(why) => return Err(backend(why)),
+            Err(why) => return Err(refused(why).unwrap_or_else(backend)),
         };
         self.state = Some(State {
             params: opts.params().to_vec(),
@@ -119,6 +119,19 @@ impl Engine {
     }
 }
 
+/// The answer for a model with a function that the solver has no method for, at least not for
+/// these ranges; `Err` hands any other error back.
+fn refused(why: ModelError) -> Result<SolverError, ModelError> {
+    match why {
+        ModelError::Refused(why)
+            if matches!(why.kind, RefusalKind::Function | RefusalKind::Exponent) =>
+        {
+            Ok(rejection(why.to_string()))
+        }
+        why => Err(why),
+    }
+}
+
 /// Solve a model whose choices cannot be written as rows, for want of the bound `what`, by a
 /// search over them.
 fn by_cases(
@@ -129,8 +142,10 @@ fn by_cases(
 ) -> Result<Solved, SolverError> {
     let mut resident = Resident::new(problem, true)?;
     opts.apply(&mut resident.native, clock.left())?;
-    let outcome = Native::solve_cases(&resident.native)
-        .map_err(|why| backend(format!("no finite bound for {what}, and by cases: {why}")))?;
+    let outcome = Native::solve_cases(&resident.native).map_err(|why| {
+        let both = |why| backend(format!("no finite bound for {what}, and by cases: {why}"));
+        refused(why).unwrap_or_else(both)
+    })?;
     Ok(Solved {
         outcomes: vec![outcome],
         other: Some(resident),

@@ -231,7 +231,8 @@ fn add_duals(
 }
 
 /// The dual vector of a cone from the multiplier `force` of the row that says it to the
-/// solver, `|w| - t <= 0` or `|(2 w, 2 u - v)| - (2 u + v) <= 0`: `-force` times the row's
+/// solver, `|w| - t <= 0` or `|(2 w, 2 u - v)| - (2 u + v) <= 0`
+/// ([`add_rotated_norm`](discopt_solver::Model::add_rotated_norm)): `-force` times the row's
 /// gradient in the cone's components. The gradient has no value where the norm is 0.
 fn cone_dual(head: &SocHead<f64>, terms: &[f64], force: f64) -> Option<Vec<f64>> {
     let (scale, last, size) = match *head {

@@ -23,6 +23,11 @@ The release procedure that produces these entries is documented in
   all their digits in the lower tail, where `(1 + erf) / 2` has none, and `signed_pow(p)` is `sign(t) |t|^p`, with `cbrt` for the
   cube root. They have envelopes, curvature and bound tightening of their own. The oximo backend (`oximo-discopt`) made them from custom
   operators before, and now passes `normcdf`, `signpow` and `cbrt` on as they are.
+- **The Rust solver has `atan2`, `exp2`, `entropy` and rotated cones.** `y.atan2(x)` is solved where the bounds and rows keep it off
+  its jump at `y = 0, x < 0`, and refused by name where they do not; `add_rotated_norm` adds `|w|^2 <= 2 u v`. `Model::refusal`
+  tells without a solve whether such an angle, or a variable exponent of what can be negative, is in the way. The oximo backend
+  rewrote all of these itself, by the variables' bounds alone. As the solver counts the rows too, it now takes some models with
+  `atan2` or a variable exponent that it refused before.
 
 ### Changed
 
