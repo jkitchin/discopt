@@ -68,7 +68,7 @@ The release procedure that produces these entries is documented in
 
 - **A search that goes on after its point is moved keeps its tree (#2610).** When the point of a nonconvex model is moved onto its
   rows and the proof no longer closes, the Rust solver searched the model a second time from the start. It goes on from the tree
-  it has.
+  it has first, and begins anew only where that does not do.
 - **`SolverFactory("discopt").solve(m, warmstart=True)` solves (#3028).** The start was given to the solver by the names of the
   variables and not by the variables, so every such solve ended with the status `error`. A variable without a value is left out
   of the start, as before.

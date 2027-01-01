@@ -34168,7 +34168,7 @@ No solver that minlplib.org lists has a bound within 1e-4 of the best value for 
 
 *Built*, in the Rust solver:
 
-- The second search goes on from the tree of the first.
+- The second search goes on from the tree of the first, with a quarter of its nodes. Where that does not do, a search from the root follows, with the number of nodes it had before. Without this second step a proof was lost now and then: the leaves are small boxes about a point that is off its rows, and a search from the root can need fewer nodes.
 - A local solve that ends at the value of the best point again (within 1e-6) halves the free work of the next one, down to 1/32. A better point puts it back.
 - The iteration limit of a local solve no longer stays doubled once there is a point.
 
@@ -34177,7 +34177,11 @@ Medians of three interleaved runs, deterministic, equal objectives:
 | `rel_gap` | before | after |
 |---|---|---|
 | 1e-4 | 2.5 s, 4,907 nodes | 1.4 s, 4,907 nodes |
-| 1e-6 | 20 s, 85,416 nodes | 10 s, 47,034 nodes |
+| 1e-6 | 20 s, 85,416 nodes | 10 s, 48,341 nodes |
+
+The splits of the first tree are carried over by the meaning of their columns. Where two columns have one meaning, the choice followed the order of a `HashMap`, and the same run took 47,034 or 48,341 nodes. It is now the first column: 16 of 16 runs agree.
+
+60 random models with waves and a row like `x^2 <= 9 b`, at two gaps, of which 108 runs needed the second search: 21 are proved by it, 17 before, and none is lost. All of those searches together take 142,428 nodes, 119,800 before, as most of them prove nothing either way and now do so twice.
 
 *Corpus*: 578 models of MINLPLib, 10 s, five at a time: 503 and 507 optimal, 5 and 5 infeasible, shifted geometric means 0.930 and 0.926 s; 1,122 bounds and all objectives agree with the reference values. So it is neutral there, and helps where a search is long and its point is early. Three models lost their proof in the panel (`crudeoil_lee1_07`, `crudeoil_lee2_05`, `gastrans582_cold17`). They need about 10 s: in six interleaved repeats with 30 s both sides prove all of them each time, in 9.2 and 9.2, 9.0 and 8.9, 9.8 and 10.1 s. Of five others, `clay0305hfsg` is proved 4 and 6 times of 6, and `tspn10` takes 14.0 and 16.3 s (standard deviations 1.6 and 1.0).
 
