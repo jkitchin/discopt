@@ -83,7 +83,7 @@ impl Moves {
         }
         let mut rows = Vec::with_capacity(model.constraints.len());
         for (i, row) in model.constraints.iter().enumerate() {
-            if i % LINES == 0 && poly::is_over() {
+            if i.is_multiple_of(LINES) && poly::is_over() {
                 return None;
             }
             rows.push((row.sense, read.gain(row.body)?));
@@ -205,7 +205,8 @@ impl Lines {
     /// too many of them, and once the time is over.
     fn sum(&mut self, line: &Line) -> Option<ExprId> {
         self.entries += line.len();
-        if self.entries > MAX_ENTRIES || (self.rows.len() % LINES == 0 && poly::is_over()) {
+        if self.entries > MAX_ENTRIES || (self.rows.len().is_multiple_of(LINES) && poly::is_over())
+        {
             return None;
         }
         let mut all = Q::one();

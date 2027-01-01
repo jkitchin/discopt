@@ -390,15 +390,29 @@ fn total(arena: &ExprArena) -> Vec<bool> {
                 BinOp::Div => number(right).is_some_and(|by| by != 0.0),
                 BinOp::Pow => number(right).is_some_and(|by| by >= 0.0 && by.fract() == 0.0),
             },
-            ExprNode::FunctionCall { func, .. } => match func {
-                MathFunc::Exp | MathFunc::Expm1 | MathFunc::Sinh | MathFunc::Cosh => true,
-                MathFunc::Sin | MathFunc::Cos | MathFunc::Atan | MathFunc::Atan2 => true,
-                MathFunc::Tanh | MathFunc::Asinh | MathFunc::Erf | MathFunc::Sigmoid => true,
-                MathFunc::Softplus | MathFunc::NormCdf | MathFunc::LogNormCdf => true,
-                MathFunc::Abs | MathFunc::Sign | MathFunc::SignedPower(_) => true,
-                MathFunc::Min | MathFunc::Max => true,
-                _ => false,
-            },
+            ExprNode::FunctionCall { func, .. } => matches!(
+                func,
+                MathFunc::Exp
+                    | MathFunc::Expm1
+                    | MathFunc::Sinh
+                    | MathFunc::Cosh
+                    | MathFunc::Sin
+                    | MathFunc::Cos
+                    | MathFunc::Atan
+                    | MathFunc::Atan2
+                    | MathFunc::Tanh
+                    | MathFunc::Asinh
+                    | MathFunc::Erf
+                    | MathFunc::Sigmoid
+                    | MathFunc::Softplus
+                    | MathFunc::NormCdf
+                    | MathFunc::LogNormCdf
+                    | MathFunc::Abs
+                    | MathFunc::Sign
+                    | MathFunc::SignedPower(_)
+                    | MathFunc::Min
+                    | MathFunc::Max
+            ),
             _ => true,
         };
         let of = |of: Vec<ExprId>| of.iter().all(|of| all[of.0]);
