@@ -790,37 +790,47 @@ def test_univariate_output_is_never_eliminated():
 
 # --- (f) slow: the cstr entry --------------------------------------------------------------
 
-#: The entry run takes ~300 s (20,000 kernel nodes), five times the slow lane's 60 s
-#: budget, and no smaller budget separates the arms: at 2,000 nodes the original and
-#: presolved specs reach 0.3421 and 0.3412 (``docs/dev/data/2168-kernel-presolve/``).
-#: So it is skipped at collection; ``DISCOPT_RUN_2168_ENTRY=1`` re-runs it.
+#: The entry run is 20,000 kernel nodes: 43 s on a dev machine (2027-01; 300 s when it was
+#: first measured), which CI would take past the slow lane's 60 s budget. So it is skipped at
+#: collection and ``DISCOPT_RUN_2168_ENTRY=1`` re-runs it. The 200-node run is always on: the
+#: harness once read its options from solver helpers that were deleted, and nothing noticed.
 _ENTRY = os.environ.get("DISCOPT_RUN_2168_ENTRY") == "1"
 
 
-@pytest.mark.slow
-@pytest.mark.skipif(not _ENTRY, reason="~300 s; set DISCOPT_RUN_2168_ENTRY=1 (measured 2.7936)")
-def test_f_cstr_homog_presolved_beats_bigm_line_at_20k():
-    """The captured cstr homog-hull spec, presolved, seeded with the verified incumbent
-    value, 20,000 deterministic kernel nodes: the bound passes the big-M default's 20k
-    line 2.7875 (the pre-registered kill line; measured 2.7936, original spec 1.9044).
-    A kernel-harness pin only: the full solve reaches 2.2395 at 20k and passes the cstr
-    bar by certifying instead (performance-plan section 119)."""
+def _kernel_arm(max_nodes: int) -> tuple[str, float]:
+    """``(status, bound)`` of the presolved cstr spec, seeded with the verified incumbent
+    value. The harness itself asserts that the presolve fired and that the bound is sound."""
     script = (
         Path(__file__).resolve().parents[2] / "docs/dev/data/2168-kernel-presolve/kernel_arm.py"
     )
-    env = dict(os.environ, PYTHONHASHSEED="0")
     out = subprocess.run(
-        [sys.executable, str(script), "pre", "20000", "seeded"],
+        [sys.executable, str(script), "pre", str(max_nodes), "seeded"],
         capture_output=True,
         text=True,
-        env=env,
+        env=dict(os.environ, PYTHONHASHSEED="0"),
         timeout=3000,
     )
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     line = next(ln for ln in out.stdout.splitlines() if ln.startswith("RESULT"))
-    bound = float(line.split("bound=")[1].split()[0])
-    status = line.split("status=")[1].split()[0]
-    assert status == "optimal" or bound > 2.7875, line
+    return line.split("status=")[1].split()[0], float(line.split("bound=")[1].split()[0])
+
+
+def test_f_cstr_homog_harness_runs():
+    status, bound = _kernel_arm(200)
+    assert status == "node_limit"
+    assert bound > 0.0  # measured 0.094
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not _ENTRY, reason="~45 s; set DISCOPT_RUN_2168_ENTRY=1 (measured 2.7982)")
+def test_f_cstr_homog_presolved_beats_bigm_line_at_20k():
+    """The captured cstr homog-hull spec, presolved, 20,000 deterministic kernel nodes: the
+    bound passes the big-M default's 20k line 2.7875 (the pre-registered kill line; measured
+    2.7936 in 2026-11 and 2.7982 in 2027-01, original spec 1.9044 and 1.3832).
+    A kernel-harness pin only: the full solve reaches 2.2395 at 20k and passes the cstr
+    bar by certifying instead (performance-plan section 119)."""
+    status, bound = _kernel_arm(20000)
+    assert status == "optimal" or bound > 2.7875, (status, bound)
 
 
 # --- #2446 review: substitutions and fixings round outward -------------------------------
