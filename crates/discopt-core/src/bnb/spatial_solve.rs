@@ -772,11 +772,6 @@ pub struct Extra {
     /// shows whether any point of the box can be better
     /// (`docs/dev/performance/3049-second-order.md`). Read by the solver crate.
     pub second_order: bool,
-    /// A model in blocks that share at most three variables is tried with a search over these alone.
-    /// Off: it proves `ex8_4_7`, but of 20 generated models of the same kind it proved 3 in 10 s and
-    /// the tree 4, with a wider gap on 10 and a narrower one on 7. On once it does no harm on models
-    /// it was not tuned on. Read by the solver crate.
-    pub few_shared: bool,
     /// Write the concentrations of a mixing network as shares of its supplies. Read by the solver
     /// crate. Off: it is being measured.
     pub mixing: bool,
@@ -795,6 +790,9 @@ pub struct Extra {
     /// Facilities whose distance is a sum over the coordinates are on the grid of its kinks, which
     /// leaves a linear program in integers (`places` in `discopt-solver`).
     pub places: bool,
+    /// A model of sums of functions of one variable in layers, with few inputs, such as a trained network of
+    /// splines, by a tree over the inputs (`layers` in `discopt-solver`).
+    pub layers: bool,
 }
 
 impl Default for Extra {
@@ -820,13 +818,13 @@ impl Default for Extra {
             pairs: true,
             running_sums: true,
             second_order: true,
-            few_shared: false,
             mixing: false,
             two_sided: false,
             sphere: true,
             tanks: true,
             whole_rows: true,
             places: true,
+            layers: true,
         }
     }
 }
@@ -854,13 +852,13 @@ impl Extra {
         "pairs",
         "running_sums",
         "second_order",
-        "few_shared",
         "mixing",
         "two_sided",
         "sphere",
         "tanks",
         "whole_rows",
         "places",
+        "layers",
     ];
 
     /// The switch of the method called `name`.
@@ -886,13 +884,13 @@ impl Extra {
             "pairs" => Some(&mut self.pairs),
             "running_sums" => Some(&mut self.running_sums),
             "second_order" => Some(&mut self.second_order),
-            "few_shared" => Some(&mut self.few_shared),
             "mixing" => Some(&mut self.mixing),
             "two_sided" => Some(&mut self.two_sided),
             "sphere" => Some(&mut self.sphere),
             "tanks" => Some(&mut self.tanks),
             "whole_rows" => Some(&mut self.whole_rows),
             "places" => Some(&mut self.places),
+            "layers" => Some(&mut self.layers),
             _ => None,
         }
     }

@@ -62,7 +62,7 @@ struct Body {
 }
 
 /// The nodes that `root` is a sum of.
-fn terms(model: &ModelRepr, root: ExprId) -> (Vec<(ExprId, f64)>, f64) {
+pub(crate) fn terms(model: &ModelRepr, root: ExprId) -> (Vec<(ExprId, f64)>, f64) {
     let (mut out, mut number, mut open) = (Vec::new(), 0.0, vec![(root, 1.0)]);
     while let Some((id, w)) = open.pop() {
         match model.arena.get(id) {
@@ -82,7 +82,7 @@ fn terms(model: &ModelRepr, root: ExprId) -> (Vec<(ExprId, f64)>, f64) {
 }
 
 /// `w x_j` as a node.
-fn line(model: &ModelRepr, (id, w): (ExprId, f64)) -> Option<(usize, f64)> {
+pub(crate) fn line(model: &ModelRepr, (id, w): (ExprId, f64)) -> Option<(usize, f64)> {
     match model.arena.get(id) {
         ExprNode::Variable { index, .. } => Some((*index, w)),
         &ExprNode::BinaryOp { op, left, right } if op == BinOp::Mul => {
@@ -101,7 +101,7 @@ fn line(model: &ModelRepr, (id, w): (ExprId, f64)) -> Option<(usize, f64)> {
 }
 
 /// The columns below a node.
-fn columns(model: &ModelRepr, root: ExprId, to: &mut BTreeSet<usize>) -> Option<()> {
+pub(crate) fn columns(model: &ModelRepr, root: ExprId, to: &mut BTreeSet<usize>) -> Option<()> {
     let mut open = vec![root];
     while let Some(id) = open.pop() {
         match model.arena.get(id) {

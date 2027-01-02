@@ -15,7 +15,7 @@ use std::time::Duration;
 /// A bound from here on is none.
 const INF: f64 = 1e20;
 /// Work on one body, in products of monomials.
-const MAX_WORK: usize = 2_000_000;
+pub(crate) const MAX_WORK: usize = 2_000_000;
 /// Products of monomials between two looks at the clock.
 const STEP: usize = 1024;
 /// Largest exponent that is written out.

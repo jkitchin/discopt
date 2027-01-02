@@ -39,7 +39,6 @@ mod eliminate;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
-mod few_shared;
 mod falls;
 mod files;
 mod first_order;
@@ -52,6 +51,7 @@ mod interchange;
 mod kept;
 mod kinks;
 mod knapsack;
+mod layers;
 mod level;
 mod lifted;
 mod linear;
@@ -1401,6 +1401,17 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
             search_nonlinear(&with_bound(model, bound), &whole)
         }));
     }
+    if let Some(first) = layers::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.layers = false;
+            search_nonlinear(&with_bound(model, bound), &whole)
+        }));
+    }
     if let Some(first) = whole_rows::solve(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -2044,7 +2055,6 @@ fn by_structure(
     let first = switched::solve(model, opts, local)
         .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
         .or_else(|| linked::solve(model, opts, local, look))
-        .or_else(|| few_shared::solve(model, &remaining(opts, started), local, look))
         .or_else(|| two_sided::solve(model, &remaining(opts, started), local, look))
         .or_else(|| timestep::solve(model, &remaining(opts, started), local))
         .or_else(|| one_sided::solve(model, &remaining(opts, started), local));
