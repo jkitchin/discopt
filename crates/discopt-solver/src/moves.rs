@@ -73,6 +73,7 @@ impl Moves {
         }
         let mut read = Read {
             model,
+            moving: moving(&model.arena, &ways),
             still: Vec::new(),
             seen: HashSet::new(),
             work: 0,
@@ -283,6 +284,9 @@ impl Lines {
 /// Reads the bodies of a model.
 struct Read<'a> {
     model: &'a ModelRepr,
+    /// Whether a column that can move occurs in each node. What has none is the same along all
+    /// directions, and is not read: often that is all but a few of the rows.
+    moving: Vec<bool>,
     still: Vec<Line>,
     /// The arguments that were read.
     seen: HashSet<usize>,
@@ -296,8 +300,12 @@ impl Read<'_> {
         let arena = &self.model.arena;
         let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
         let (mut line, mut curved) = (Line::new(), Poly::default());
+        if !self.moving[root.0] {
+            return Some(line);
+        }
         for (id, by) in summands(arena, root)? {
             match arena.get(id) {
+                _ if !self.moving[id.0] => {}
                 ExprNode::Constant(_) | ExprNode::Parameter { .. } => {}
                 ExprNode::Variable { index, .. } => {
                     *line.entry(*index).or_insert_with(Q::zero) += by;
@@ -347,6 +355,47 @@ impl Read<'_> {
         }
         Some(())
     }
+}
+
+/// Whether a column that is `open` may occur other than linearly in `model`, one of scalars. If
+/// none does, [`Moves::still`] is empty. This sees it without reading a row.
+pub(crate) fn bends(model: &ModelRepr, open: impl Fn(usize) -> bool) -> bool {
+    let ways: Vec<Ways> = (0..model.variables.len())
+        .map(|j| if open(j) { (true, true) } else { SHUT })
+        .collect();
+    let arena = &model.arena;
+    let moving = moving(arena, &ways);
+    let number = |id: ExprId| arena.try_constant_value_pub(id).is_some();
+    (0..arena.len()).any(|id| {
+        let linear = || match arena.get(ExprId(id)) {
+            ExprNode::Variable { .. } | ExprNode::SumOver { .. } => true,
+            ExprNode::UnaryOp { op, .. } => *op == UnOp::Neg,
+            ExprNode::BinaryOp { op, left, right } => match op {
+                BinOp::Add | BinOp::Sub => true,
+                BinOp::Mul => number(*left) || number(*right),
+                BinOp::Div => number(*right),
+                BinOp::Pow => false,
+            },
+            _ => false,
+        };
+        moving[id] && !linear()
+    })
+}
+
+/// [`Read::moving`]. True of a node that is not known.
+fn moving(arena: &ExprArena, ways: &[Ways]) -> Vec<bool> {
+    let mut all: Vec<bool> = Vec::with_capacity(arena.len());
+    // A node stands after its operands.
+    for id in 0..arena.len() {
+        let own = match arena.get(ExprId(id)) {
+            ExprNode::Variable { index, .. } => ways[*index] != SHUT,
+            ExprNode::BinaryOp { left, right, .. } => all[left.0] || all[right.0],
+            ExprNode::SumOver { terms } => terms.iter().any(|of| all[of.0]),
+            node => operands(node).map_or(true, |of| of.iter().any(|of| all[of.0])),
+        };
+        all.push(own);
+    }
+    all
 }
 
 /// What `root` is a sum of, each with the number it is multiplied by: columns, numbers, and
@@ -435,6 +484,42 @@ mod tests {
         assert_eq!(own.0, 2, "{own:?}"); // `d_x = d_y` and `d_z = 0`, which shuts `z`
                                          // Nothing moves.
         assert!(read(|[x, y, z]| x.pow(2.0) + y.exp() + z.sin()).is_none());
+    }
+
+    /// Columns with two bounds keep what they occur in as it is, and that is not read. MINLPLib
+    /// faclay70 has 109,481 rows and one column that can move, and each look took a second.
+    #[test]
+    fn what_cannot_move_is_not_read() {
+        let mut m = Model::new();
+        let t = m.add_var(VarType::Continuous, -OPEN, OPEN).unwrap();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Continuous, 0.0, 1.0).unwrap());
+        let held = || (x - y).pow(3.0) * x + (x * y).sin();
+        m.add_constraint(0.0, 2.0 * t - held(), OPEN).unwrap();
+        m.add_constraint(0.0, held(), OPEN).unwrap();
+        m.add_constraint(0.0, held() + t * x, OPEN).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, t).unwrap();
+        let model = repr(&m);
+        let mut read = Read {
+            model: &model,
+            moving: moving(&model.arena, &[(true, true), SHUT, SHUT]),
+            still: Vec::new(),
+            seen: HashSet::new(),
+            work: 0,
+        };
+        let gains = [0, 1].map(|i| read.gain(model.constraints[i].body).unwrap());
+        assert_eq!(gains, [line(&[(0, 2)]), Line::new()]);
+        assert_eq!((read.work, read.seen.len(), read.still.len()), (0, 0, 0));
+        // `t x` changes with the point unless `t` stays.
+        read.gain(model.constraints[2].body).unwrap();
+        assert!(read.still.iter().any(|own| own.contains_key(&0)));
+        assert!(bends(&model, |j| j == 0) && bends(&model, |j| j == 1));
+        // `x` alone is curved, and then not the column that moves.
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(VarType::Continuous, -OPEN, OPEN).unwrap());
+        m.add_constraint(0.0, 1.0 - (2.0 * y - x.exp()) / 3.0, OPEN)
+            .unwrap();
+        let model = repr(&m);
+        assert!(bends(&model, |j| j == 0) && !bends(&model, |j| j == 1));
     }
 
     /// The linear program of the improving directions is unbounded if there is one.

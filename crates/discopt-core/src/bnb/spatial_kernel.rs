@@ -1562,6 +1562,28 @@ fn exact_bound_of_a_tie(
     bound.ok()
 }
 
+/// Whether the relaxation of `spec` on its whole box seems to have no bound: [`Program::seems_to_fall`]
+/// of its LP, which is not solved.
+pub(crate) fn relaxation_seems_to_fall(
+    spec: &SpatialKernelSpec,
+    most: Option<u64>,
+    deadline: Option<crate::clock::Instant>,
+) -> Option<bool> {
+    let lp = assemble_node_lp(spec, &spec.global_lo, &spec.global_hi);
+    let mut c = spec.c.clone();
+    c.resize(lp.n_total, 0.0);
+    let program = Program {
+        a: &lp.sp,
+        m: lp.m,
+        n: lp.n_total,
+        c: &c,
+        l: &lp.l,
+        u: &lp.u,
+        b: &lp.b,
+    };
+    program.seems_to_fall(most, deadline)
+}
+
 /// [`node_lp_dual_retry_enabled`]'s re-solve: when the warm-started `sol` is optimal
 /// but its safe `bound` trails `sol.obj` by more than [`DUAL_RETRY_GAP_TOL`], solve
 /// the same LP cold and return whichever solve certifies the higher bound, with the

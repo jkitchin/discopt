@@ -533,7 +533,7 @@ fn falls_in(model: &ModelRepr, open: &[Interval]) -> bool {
 
 /// Whether the objective may have no end: not if it is a sum of scalars that are bounded in the
 /// box of `model`.
-fn may_fall(model: &ModelRepr) -> bool {
+pub(crate) fn may_fall(model: &ModelRepr) -> bool {
     let scalars = model.variables.iter().all(|v| v.size == 1);
     let given = || model.variables.iter().map(|v| sides(v.lb[0], v.ub[0]));
     scalars && check_nesting(model).is_ok() && falls_in(model, &given().collect::<Vec<_>>())
@@ -917,6 +917,35 @@ mod tests {
         });
         solve(&m, &opts).unwrap();
         assert_eq!(count(), 2, "at the root and late");
+    }
+
+    /// Nor does it pay for the question. That solved the relaxation of the whole model once more,
+    /// without a time limit: models with a root LP of minutes ran on after their limit.
+    #[test]
+    fn a_model_with_a_bound_pays_nothing_for_the_question() {
+        let boxed = [(Continuous, -1.0, 1.0); 6];
+        let vars = [&[FREE][..], &boxed].concat();
+        // `t` over a function of the others, which the relaxation has many rows for.
+        let m = model(&vars, Minimize, |v| {
+            let pair = |k: usize| v[1 + k % 6] * v[1 + (k + 1) % 6] * v[1 + (k + 3) % 6];
+            let f: crate::Expr = (0..6).map(|k| pair(k) - v[1 + k].pow(3.0)).sum();
+            (v[0].into(), vec![(0.0, v[0] - f, OPEN)])
+        });
+        let work = |no_end: Option<AskedForEnd>| {
+            let opts = SolveOptions {
+                no_end,
+                max_nodes: 20,
+                ..SolveOptions::default()
+            };
+            let before = discopt_core::work::lu_tally();
+            let s = discopt_core::bnb::spatial_solve::solve_spatial(&m, &opts).unwrap();
+            assert!(s.bound.is_some(), "{s:?}");
+            discopt_core::work::lu_tally() - before
+        };
+        let ask = AskedForEnd::new(|_| panic!("there is a bound"));
+        let without = work(None);
+        assert!(without > 0);
+        assert_eq!(work(Some(ask)), without);
     }
 
     /// Who judges the points may refuse all of them.

@@ -32,7 +32,9 @@ use crate::bnb::search_memory::{KeptTree, Record, SearchMemory, Shape};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
 };
-use crate::bnb::spatial_kernel::{attach_form_row_ranges, solve_spatial_node, SpatialKernelSpec};
+use crate::bnb::spatial_kernel::{
+    attach_form_row_ranges, relaxation_seems_to_fall, SpatialKernelSpec,
+};
 use crate::bnb::spatial_tree::{
     gap_closed, solve_spatial_tree_recorded, solve_spatial_tree_watched, FloorHook, FloorHookReply,
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
@@ -44,7 +46,7 @@ use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
-use crate::lp::simplex::{LpStatus, SimplexOptions};
+use crate::lp::simplex::SimplexOptions;
 use crate::presolve::extract_linear_rows;
 use crate::presolve::fbbt::{
     any_empty_beyond, fbbt_from_until, fbbt_until, nodes_visited, Interval,
@@ -2896,6 +2898,23 @@ fn tightening_time(deadline: Option<Instant>) -> Duration {
     }))
 }
 
+/// Most time for the question whether the relaxation has a bound, and its share of what is left.
+const ASKING_MAX: Duration = Duration::from_millis(500);
+const ASKING_SHARE: u32 = 20;
+
+fn asking_time(deadline: Option<Instant>) -> Duration {
+    budget(deadline.map_or(ASKING_MAX, |d| {
+        (d.saturating_duration_since(Instant::now()) / ASKING_SHARE).min(ASKING_MAX)
+    }))
+}
+
+/// Under `determine`, the work in place of [`asking_time`], as in [`tightening_work`].
+fn asking_work() -> u64 {
+    let share = |l: Duration| (l / ASKING_SHARE).min(ASKING_MAX);
+    let time = crate::clock::limit().map_or(ASKING_MAX, share);
+    (time.as_secs_f64() * SECOND as f64) as u64
+}
+
 /// Under `determine`, the work the root's tightening may take in place of
 /// [`tightening_time`]: its share of the caller's limit at [`SECOND`] units a second.
 /// Measured on pooling_foulds4stp, whose sweeps without it took 21 s of a 60 s limit
@@ -3261,19 +3280,19 @@ fn search_spatial(
     }
     // Before the local solves, which go further and further out on such a model.
     if let Some(ask) = &opts.no_end {
-        let unbounded = |spec: &SpatialKernelSpec| {
-            let root = solve_spatial_node(spec, &spec.global_lo, &spec.global_hi, false, &lp);
-            root.status != LpStatus::Infeasible && root.bound <= -1e20
-        };
+        let _part = within("whether the relaxation has a bound");
+        let limit = Some(Instant::now() + asking_time(deadline));
+        let work = is_deterministic().then(asking_work);
+        let falls = |spec: &SpatialKernelSpec| relaxation_seems_to_fall(spec, work, limit);
         let tightened = || {
-            let limit = Instant::now() + tightening_time(deadline);
-            let work = is_deterministic().then(tightening_work);
-            let (lo, hi, _) = tighten_root_within(&build.spec, None, &lp, Some(limit), work)?;
-            let mut build = build_spatial_spec(model, &lo, &hi, deadline).ok()?;
+            let (lo, hi, _) = tighten_root_within(&build.spec, None, &lp, limit, work)?;
+            let mut build = build_spatial_spec(model, &lo, &hi, limit).ok()?;
             attach_form_row_ranges(&mut build.spec);
             Some(build.spec)
         };
-        let no_bound = unbounded(&build.spec) && tightened().is_none_or(|spec| unbounded(&spec));
+        // Where the time is over after the first answer, that one counts.
+        let no_bound = falls(&build.spec) == Some(true)
+            && tightened().is_none_or(|spec| falls(&spec) != Some(false));
         if no_bound && ask.ask(When::Root) {
             return Ok(without_nodes(
                 SolveStatus::Unresolved,

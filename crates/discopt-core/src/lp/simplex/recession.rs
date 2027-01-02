@@ -17,6 +17,7 @@ use super::{LpSolve, LpStatus, SparseCols};
 use crate::bnb::milp_driver::lp_safe_bound;
 use crate::clock::{self, Instant};
 use crate::lp::basis::{Basis, AT_LOWER, BASIC};
+use crate::work;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
@@ -34,6 +35,9 @@ const MULTIPLIER: f64 = 1e6;
 const INF: f64 = 1e20;
 /// A reduced cost that is a smaller share of its terms may be 0 but for rounding.
 const TIE: f64 = 1e-9;
+/// By how much an objective with costs of 1 goes down along a direction with components of at most
+/// 1, for that to be more than the tolerance of the solve.
+const FALL: f64 = 1e-7;
 /// How often [`Program::confine`] goes over the rows. What it leaves only takes more time.
 const CONFINE_PASSES: usize = 20;
 
@@ -408,6 +412,37 @@ impl Program<'_> {
         })
     }
 
+    /// Whether the objective goes down along a direction that no row and no side stops, by a solve
+    /// in floating point: a hint, and no proof. `None` where `deadline` or the `most` work of the
+    /// factorizations ends it.
+    ///
+    /// It takes the columns with an open side alone, and where the signs of the rows shut all
+    /// that pay it takes no solve. In `min t` over `t >= f(x)` with a bounded `x` only `t` is
+    /// open, however many rows the relaxation of `f` has.
+    pub(crate) fn seems_to_fall(
+        &self,
+        most: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Option<bool> {
+        let mut ways: Vec<Ways> = (0..self.n)
+            .map(|j| (self.u[j] >= INF, self.l[j] <= -INF))
+            .collect();
+        self.confine(&mut ways);
+        if self.never_pays(&ways) {
+            return Some(false);
+        }
+        let _work = most.map(|units| {
+            work::Scope::new_solve(Some(work::Limit {
+                units,
+                weight: [0, 1, 0],
+            }))
+        });
+        let part = self.part(&ways);
+        let r = part.solved_in_the_unit_box(deadline);
+        let size = part.c.iter().fold(0.0f64, |m, c| m.max(c.abs()));
+        (r.status == LpStatus::Optimal).then(|| r.obj < -FALL * size)
+    }
+
     /// Close the ways that no direction takes: what goes up in a row needs something else that can
     /// go down in it.
     fn confine(&self, ways: &mut [Ways]) {
@@ -694,7 +729,7 @@ mod tests {
             state ^= state << 17;
             (state % n as u64) as usize
         };
-        let (mut bounded, mut proven, mut rays, mut nothing) = (0, 0, 0, 0);
+        let (mut bounded, mut proven, mut rays, mut nothing, mut seen) = (0, 0, 0, 0, 0);
         for _ in 0..3000 {
             let (m, n) = (1 + up_to(3), 2 + up_to(5));
             let numbers = [0.0, 0.0, 1.0, -1.0, 0.7, -0.3, 0.1, 3.0];
@@ -745,6 +780,7 @@ mod tests {
             match program.end(&slack_basis(n), None) {
                 End::Bounded => {
                     bounded += 1;
+                    assert_eq!(program.seems_to_fall(None, None), Some(false));
                     for ties in of_ties {
                         assert!(matches!(ties, None | Some(End::Bounded)), "{ties:?}");
                         nothing += usize::from(ties.is_none());
@@ -771,8 +807,14 @@ mod tests {
                         }
                         let cost: BigRational = (0..n).map(|j| q(c[j]) * &d[j]).sum();
                         assert!(cost.is_negative());
+                        let longest = d.iter().map(BigRational::abs).max().unwrap();
+                        (cost / longest).to_f64().unwrap()
                     };
-                    keeps_everything(ray);
+                    // By more than rounding, and then a solve in floating point sees it.
+                    if keeps_everything(ray) < -1e-3 {
+                        seen += 1;
+                        assert_eq!(program.seems_to_fall(None, None), Some(true));
+                    }
                     for ties in of_ties {
                         let Some(End::Ray(ray)) = ties else {
                             panic!("{ties:?}")
@@ -787,6 +829,42 @@ mod tests {
             }
         }
         assert!(rays > 500 && proven > 500 && nothing > 500);
+        assert!(seen > 150, "{seen}");
         assert!(100 * proven > 95 * bounded, "{proven} of {bounded}");
+    }
+
+    /// `t >= x_i + y_i` for many `i` with bounded `x` and `y`: only `t` is open, and the signs of
+    /// its rows say that it has an end. That takes no solve, and so no time.
+    #[test]
+    fn rows_that_hold_the_objective_take_no_solve() {
+        for (c, falls) in [(1.0, Some(false)), (-1.0, None)] {
+            let m = 500;
+            // `t`, then `x` and `y`, then the slacks: `t - x_i - y_i - s_i = 0`.
+            let mut row_idx: Vec<usize> = (0..m).collect();
+            let (mut col_ptr, mut vals) = (vec![0, m], vec![1.0; m]);
+            for j in 0..3 * m {
+                row_idx.push(j % m);
+                vals.push(-1.0);
+                col_ptr.push(row_idx.len());
+            }
+            let n = 1 + 3 * m;
+            let (mut l, mut u) = (vec![0.0; n], vec![1.0; n]);
+            (l[0], u[0]) = (-EDGE, EDGE);
+            u[1 + 2 * m..].fill(EDGE);
+            let mut costs = vec![0.0; n];
+            costs[0] = c;
+            let program = Program {
+                a: &SparseCols::from_csc(col_ptr, row_idx, vals),
+                m,
+                n,
+                c: &costs,
+                l: &l,
+                u: &u,
+                b: &vec![0.0; m],
+            };
+            let over = Some(Instant::now());
+            assert_eq!(program.seems_to_fall(None, over), falls);
+            assert_eq!(program.seems_to_fall(None, None), Some(c < 0.0));
+        }
     }
 }
