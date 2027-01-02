@@ -181,6 +181,8 @@ In this order, as each is cheaper than the next:
    from discopt import transformations as tf    # tf.available(), tf.check(NAME, model),
    copy = tf.create_using("integer.multilinear", model)    # tf.apply_to(NAME, model)
    ```
+   To substitute variables that equations define, there is `pip install discopt-aggregation`; how to
+   use it, and why it can loosen a global bound, is in `minlp-solver-expert`.
 3. **A start from simpler problems.** Relaxation, some variables fixed, smaller or coarser version,
    a parameter moved to its real value step by step. Each solution is the start of the
    next: `model.solve(initial_solution={v: value})`, with the variables themselves as keys.

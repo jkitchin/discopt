@@ -84,6 +84,41 @@ The Python routes in `solve_model` (`spatial-bb`, `nlp-bb`, `native-milp`, ...) 
 
 The Rust solver's answer is final: a model it leaves open is not searched again in Python. `solver="rust"` pins the Rust solver (route `rust: ...`), and ignores the options it does not know. `solver="bb"` keeps to the Python routes. Use these two to see whether a fault belongs to one engine.
 
+### Variable aggregation: the `discopt-aggregation` plugin
+
+[discopt-aggregation](https://github.com/jkitchin/discopt-aggregation) is a separate package. It substitutes variables that an equality defines (`y == f(x)`) into the rest of the model, solves the smaller model, and recovers the variables that it took out (Naik et al., arXiv:2502.13869). It installs into the `discopt.aggregation` namespace:
+
+```bash
+pip install discopt-aggregation                   # aggregate, solve, dual recovery, diagnostics
+pip install discopt-aggregation "discopt[jax]"    # also eliminate_implicit, callback_breakdown
+python -c "from discopt.aggregation import aggregate, solve"    # check
+uvx knowhow add jkitchin/discopt-aggregation --skill variable-aggregation   # its own skill: all methods and options
+```
+
+Use `aggregate` and solve the reduced model yourself, as this keeps the certificate:
+
+```python
+import discopt.modeling as dm
+from discopt.aggregation import aggregate
+
+m = dm.Model("example")
+x = m.continuous("x", lb=-5, ub=5)
+y = m.continuous("y", lb=-5, ub=5)
+m.subject_to(y == x + 1)  # y is defined by x
+m.minimize(x**2 + y**2)
+
+agg = aggregate(m, method="d2")
+print(agg.eliminated, agg.infeasible_eliminations)  # the second not empty: m is infeasible
+result = agg.reduced_model.solve(time_limit=60)
+print(result.status, result.objective, result.bound, result.gap_certified)
+x_full = agg.recover_full(result.x)  # values of all variables of m
+```
+
+- **The shortcut** `discopt.aggregation.solve(m, method="d2", time_limit=60)` does all steps, but its result has no `bound` or `gap_certified` in version 0.4.1. They are in `.reduced_result`, which is `None` if aggregation alone settled the model (discopt-aggregation#16). The objective is the same function in both models, so the bound of the reduced one holds for the original.
+- **Methods**: `ld1`, `ecd2` and `ld2` take linear definitions of at most two variables; `d2` (the default) also nonlinear ones; `gr` and `lm` take the most, and can make the expressions much larger (`order="min_fill"` and `max_def_nodes=` limit that). Integer variables stay unless `integer_aggregation=True`, which takes one only if the others imply that it is integral.
+- **When to try it**: local NLP solves that fail or converge badly on models with many defined intermediates, such as discretized DAEs, flowsheets and recycle loops. That is what the paper measures.
+- **When not to expect much**: a global solve. The presolve of the default solver has the linear rules already. Substituting a *nonlinear* definition repeats its variables in more terms, which can loosen the relaxation and the bound (`docs/dev/performance-plan.md` section 154). So compare bound and time with and without it at the same time limit, and keep it only if it wins.
+
 ## Context: Crucible Knowledge Base
 
 - `.crucible/wiki/concepts/minlp-survey.org` — problem classification, algorithmic landscape.
@@ -101,6 +136,7 @@ The Rust solver's answer is final: a model it leaves open is not searched again 
 - Duran, Grossmann, *An outer-approximation algorithm for a class of mixed-integer nonlinear programs*, Math. Prog. 36 (1986) — OA.
 - Fletcher, Leyffer, *Solving mixed integer nonlinear programs by outer approximation*, Math. Prog. 66 (1994).
 - Smith, Pantelides, *A symbolic reformulation/spatial branch-and-bound algorithm for the global optimisation of nonconvex MINLPs*, Comput. Chem. Eng. 23 (1999) — spatial B&B.
+- Naik, Biegler, Bent, Parker, *Variable aggregation for nonlinear optimization problems*, arXiv:2502.13869 (2025) — what `discopt-aggregation` implements.
 
 ## Common Questions You Handle
 
@@ -111,6 +147,7 @@ The Rust solver's answer is final: a model it leaves open is not searched again 
 - **"When is my model solved as convex?"** When the Rust solver can prove it convex; the route is then `rust-convex`. `m.convexity()` reports what discopt can prove and which constraint stops it. `skip_convex_check=True` does not force B&B: on a continuous model it runs one local solve and returns no bound.
 - **"POUNCE vs. Ipopt?"** POUNCE is the default for both node and single NLP solves - a pure-Rust Ipopt-family method, so there is no Python-binding invocation overhead per node. Ipopt remains available (`nlp_solver="ipopt"`) as an independent cross-check. For log-domain or wide-bounds NLPs, compare the two before trusting either. This is about the older routes; the Rust solver always uses POUNCE.
 - **"How do I add a lazy cut?"** Pass `lazy_constraints=callback` where `callback(ctx, model) -> list[CutResult]` (`discopt.callbacks`). It is called at each integer-feasible point; `ctx.x_relaxation` is the point, and an empty list accepts it. A cut is linear: `CutResult(terms=[(a, 1.0), (b, 1.0)], sense="<=", rhs=3.0)`.
+- **"Can I eliminate the variables that equations define?"** Yes, with the `discopt-aggregation` plugin (section above). It mostly helps local NLP solves; for a global one, measure the bound.
 - **"`initial_solution` was silently modified."** discopt clamps to bounds and rounds integer vars, emits `UserWarning`. Check for very wide bounds (>10¹⁵) which will trigger the bounds-warning regardless.
 
 ## When to Defer
