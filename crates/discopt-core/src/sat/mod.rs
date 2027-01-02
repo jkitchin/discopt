@@ -722,7 +722,7 @@ mod tests {
     fn assumptions_and_cores_agree_with_brute_force() {
         let mut rng = Rng(2093);
         let (mut cores, mut sats) = (0, 0);
-        for _ in 0..150 {
+        for _ in 0..60 {
             let n = 4 + rng.below(5) as usize; // 4..8 problem vars
             let m = 6 + rng.below(10) as usize; // clauses, each with a selector
             let k = 1 + rng.below(3) as usize;

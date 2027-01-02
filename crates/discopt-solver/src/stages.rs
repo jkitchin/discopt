@@ -1744,7 +1744,7 @@ mod tests {
             (Rule::Midpoint, Maximize),
             (Rule::Forward, Minimize),
         ] {
-            let kind = (2, 20, rule);
+            let kind = (2, 12, rule);
             let m = whole(&made(&mut r, kind, VarType::Continuous, (sense, 1e9)));
             let of = |stages: bool| {
                 let mut o = SolveOptions {

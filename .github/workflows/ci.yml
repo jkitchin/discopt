@@ -186,6 +186,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.code == 'true'
+    # A limit, so that the tests cannot grow to an hour again unseen.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -194,19 +196,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
-      - run: cargo build -p discopt-core
+      # Release with the checks of the `env:` block at the top: these steps ran at opt-level 0
+      # until the job took 87 min, 77 of them in the tests.
       # Default features include `parallel` (rayon node loop).
-      - run: cargo test -p discopt-core
-      # The serial path is the correctness reference; keep it building and green
-      # so it can't rot now that `parallel` is the default.
-      - run: cargo test -p discopt-core --no-default-features
+      - run: cargo test --release -p discopt-core
+      # The serial path is the correctness reference. Without `parallel` only the two batch
+      # loops and the pool of one thread differ, and no test is for that build alone, so the
+      # suite is not run a second time: clippy keeps the build, and the last step compares
+      # the two searches.
       - run: cargo clippy -p discopt-core -- -D warnings
       - run: cargo clippy -p discopt-core --no-default-features -- -D warnings
       # Not a default workspace member: it links POUNCE, which takes long to build.
-      - run: cargo test -p discopt-solver
+      - run: cargo test --release -p discopt-solver
       - run: cargo clippy -p discopt-solver -- -D warnings
       # The backend for the modeling library oximo, no default member either.
-      - run: cargo test -p oximo-discopt
+      - run: cargo test --release -p oximo-discopt
       - run: cargo clippy -p oximo-discopt --all-targets -- -D warnings
       # Random models through it, checked by points of an evaluator of its own. A few seeds, so
       # that the harness keeps building; without SCIP and HiGHS, which it can also ask.
@@ -217,7 +221,7 @@ jobs:
         run: |
           cp ../../../Cargo.lock .
           cargo clippy -- -D warnings
-          cargo run -- --seeds 1..4 --time 20 --budget 300 --hard-only
+          cargo run --release -- --seeds 1..4 --time 20 --budget 300 --hard-only
       # Their licenses ask for a notice in the wheel.
       - name: Every crate in the extension is in THIRD_PARTY_NOTICES.md
         run: python3 scripts/update_crate_notices.py --check
