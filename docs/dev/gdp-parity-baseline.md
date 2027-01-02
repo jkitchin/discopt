@@ -3,8 +3,8 @@
 This is the entry experiment for the spec §1.2 gate: the gap table and the per-family
 targets. The full 24-instance `gdp_parity` panel was run under 12 arms at 300 s per
 run, 288 runs in all. The raw rows are in
-[`data/gdp_baseline_g06.jsonl`](data/gdp_baseline_g06.jsonl), and the report is
-reproduced with:
+[`data/gdp_baseline_g06.jsonl`](https://github.com/jkitchin/discopt/blob/28cdb5736185d8512e18ef6c331eb952157b3492/docs/dev/data/gdp_baseline_g06.jsonl)
+(no longer in the tree; check it out from that commit), and the report is reproduced with:
 
 ```bash
 python discopt_benchmarks/scripts/gdp_baseline.py --out docs/dev/data/gdp_baseline_g06.jsonl --report

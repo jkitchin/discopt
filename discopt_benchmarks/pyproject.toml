@@ -42,6 +42,25 @@ gdplib = [
 [project.scripts]
 discopt-bench = "run_benchmarks:main"
 
+# Named, because setuptools refuses to guess among this many directories, and its guess skips
+# `benchmarks`, `scripts` and `utils` by name. Install it editable: the configuration
+# (`config/`) and the instance data (`data/`) are read from the checkout. `perf` is left out:
+# it is imported as `discopt_benchmarks.perf`, from the repository root.
+[tool.setuptools]
+py-modules = [
+    "bench_engine",
+    "bench_milp_sparse",
+    "category_runner",
+    "dashboard",
+    "report_html",
+    "run_benchmarks",
+    "run_category_benchmarks",
+]
+
+[tool.setuptools.packages.find]
+include = ["agents*", "benchmarks*", "scripts*", "utils*"]
+namespaces = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

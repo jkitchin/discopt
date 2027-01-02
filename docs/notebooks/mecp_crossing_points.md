@@ -376,4 +376,4 @@ they served.) That gap is open.
 
 The measurements behind every number on this page, and the gaps that remain,
 are in `docs/dev/mecp-readiness-2026-08-22.md`; the probe scripts are in
-`scratchpad/mecp/`.
+[`scratchpad/mecp/`](https://github.com/jkitchin/discopt/tree/28cdb5736185d8512e18ef6c331eb952157b3492/scratchpad/mecp).

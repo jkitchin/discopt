@@ -1,7 +1,7 @@
 """#2168 entry experiment at the kernel level: the captured cstr homog-hull kernel spec
 (``../2142-exact-hull/scip/cstr_homog_spec.npz``, the spec SCIP certifies in 7,470 nodes
 and whose SCIP-presolved translation discopt's tree certifies at 12,931), solved by the
-native kernel with the solver's own main-call options, ORIGINAL vs PRESOLVED
+native kernel with the solver's main-call options of that day, ORIGINAL vs PRESOLVED
 (``presolve_spec``). No pricer, primal hook or NLP seed (they need the Pyomo model, and
 gdplib's cstr is not installable in this container), the same in both arms.
 
@@ -12,7 +12,8 @@ commit 921b450 with ``presolve_spec(spec, multi_aggregate=True)``; stage 4 was r
 those arms (see ``README.md``), so the arm now refuses to run.
 
 ``scip`` is the positive control: SCIP's presolved model translated back to a kernel spec
-(``../2142-scip-presolved/cstr_homog_scippre_spec.npz``); its incumbent is not expanded
+(``../2142-scip-presolved/cstr_homog_scippre_spec.npz``, no longer in the tree: restore it
+with ``git checkout 28cdb5736 -- <path>``); its incumbent is not expanded
 (``translate.py`` owns that map), so only the oracle gates apply to it. ``seeded`` hands
 every arm ``initial_incumbent = 3.0620145766187727``, the value of the verified incumbent
 the full solve's NLP seed finds (``../2142-scip-presolved/arm_*_summary.log``): a real
@@ -24,14 +25,13 @@ executed-assertion count (section 6)."""
 import os, sys, time
 import numpy as np
 import discopt, discopt._rust as R
-import discopt.solver as S
 from discopt._relax.spatial_presolve import presolve_spec
 
-assert discopt.__file__.startswith("/home/user/discopt/python"), discopt.__file__
-assert hasattr(S, "_kernel_presolve_main"), "presolve marker absent: wrong tree"
-n_assert = 2
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "..", "..", "..", "python", "tests"))
+PYTHON = os.path.realpath(os.path.join(HERE, "..", "..", "..", "..", "python"))
+assert os.path.realpath(discopt.__file__).startswith(PYTHON + os.sep), discopt.__file__
+n_assert = 1
+sys.path.insert(0, os.path.join(PYTHON, "tests"))
 from test_kernel_presolve import residual  # noqa: E402
 
 arm, max_nodes = sys.argv[1], int(sys.argv[2])
@@ -40,29 +40,16 @@ src = ("2142-scip-presolved", "cstr_homog_scippre_spec.npz") if arm == "scip" el
 d = dict(np.load(os.path.join(HERE, "..", *src)))
 sign, off = float(d["meta_obj_sense_sign"]), float(d["meta_obj_offset"])
 spec = {k: (int(v) if v.ndim == 0 else v) for k, v in d.items() if not k.startswith("meta_")}
-# the main call's options, from the solver's own helpers (defaults, no env overrides)
-kw = dict(max_nodes=max_nodes, gap_tol=1e300, rel_gap_tol=1e-4, abs_gap_tol=S._DEFAULT_ABS_GAP_TOL,
-          obj_offset=off, time_limit_s=None, cold_dual_start=bool(S._tuning().lp_cold_dual_start))
-if S._scale_free_branching_enabled():
-    kw["scale_free_branching"] = True
-if S._kernel_pseudocost_branching_enabled():
-    kw["pseudocost_branching"] = True
-    kw["pseudocost_reliability"] = S._kernel_pseudocost_reliability()
-kw.update(S._kernel_spatial_branching_kwargs())
-wm = S._native_warm_start_mode()
-if wm >= 1:
-    kw["warm_start_children"] = True
-if wm >= 2:
-    kw["warm_flip_boxed"] = True
-cr = S._kernel_convex_cut_rounds()
-if cr is not None:
-    kw["cut_rounds_root"], kw["cut_rounds_node"] = cr
-if S._kernel_int_probe_enabled():
-    kw["int_fix_probe"] = True
-if S._kernel_undecided_retry_enabled():
-    kw["undecided_unpropagated_retry"] = True
-if S._kernel_dual_proof_enabled():
-    kw["dual_proof_propagation"] = True
+# The options of the solver's main kernel call when the entry was measured (2026-11-05), as
+# every recorded run printed them. They were read from helpers in ``solver.py`` that went with
+# the Python route to this kernel, so they are written out: the arms stay comparable.
+kw = dict(max_nodes=max_nodes, gap_tol=1e300, rel_gap_tol=1e-4, abs_gap_tol=1e-6,
+          obj_offset=off, time_limit_s=None, cold_dual_start=False,
+          pseudocost_branching=True, pseudocost_reliability=1,
+          spatial_score=True, spatial_pscost_weight=1.0, spatial_midpull=0.75,
+          warm_start_children=True, warm_flip_boxed=True,
+          cut_rounds_root=30, cut_rounds_node=3, int_fix_probe=True,
+          undecided_unpropagated_retry=True, dual_proof_propagation=True)
 if seeded:
     kw["initial_incumbent"] = 3.0620145766187727
 print("options:", {k: v for k, v in kw.items()}, flush=True)

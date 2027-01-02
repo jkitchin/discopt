@@ -123,30 +123,13 @@ Highs.log
 [0-9][0-9][0-9][a-z]/
 gamslice.dat
 
-# scratchpad run logs (keep the harnesses, drop the outputs)
-scratchpad/*_out*.txt
-scratchpad/*.log
-scratchpad/**/*_out*.txt
-scratchpad/**/*.log
-scratchpad/**/*.out
-# panel/probe result files are outputs too: the harness is tracked, the
-# numbers it produces belong in the plan doc that interprets them.
-scratchpad/**/*.json
-scratchpad/**/*.jsonl
-# Large result data a probe writes: numpy arrays, captured stdout, and the
-# .new/.bak/.zip leftovers of a run. (About 4 MB of .npz sat untracked across
-# the issue directories.)
-scratchpad/**/*.npz
-scratchpad/**/*.npy
-scratchpad/**/*.stdout
-scratchpad/**/*.new
-scratchpad/**/*.bak
-scratchpad/**/*.zip
-# per-cell worker scripts a probe WRITES at run time (same rule: keep the
-# harness, drop what it generates). The leading underscore is the convention —
-# a hand-written harness like ``issue966_neutral_worker.py`` has none and stays
-# tracked; ``_issue966_yield_fix_worker.py`` is re-emitted on every run.
-scratchpad/_*_worker.py
+# Probe scripts and their output. What a measurement showed goes in the PR, the issue
+# or the plan doc; a script worth keeping goes in `discopt_benchmarks/scripts/`.
+/scratchpad/
+
+# Panel output. `issue1526/` is the artifact two tests read.
+/discopt_benchmarks/results/*
+!/discopt_benchmarks/results/issue1526/
 
 # LLVM raw coverage profiles. `cargo llvm-cov`/`RUSTFLAGS=-Cinstrument-coverage`
 # drop these in whatever directory the binary ran from, so a Rust coverage run at
@@ -161,16 +144,6 @@ scratchpad/_*_worker.py
 # generates. `issue844_primal_quality_panel.py` defaults `--out` to a bare
 # filename, so a run from the repo root leaves one here.
 /*_quality_panel.json
-
-# #1180 raw profiler dumps (regenerate with issue1180_layer_split.py --pstats-dir)
-scratchpad/**/*.pstats
-
-# #1180 probe-chain completion sentinels
-scratchpad/**/*_stacks.txt
-
-# Completion sentinels dropped by the #1180 measurement runs (touch <name>_DONE
-# so a waiter can block on a long panel). They are run bookkeeping, never evidence.
-scratchpad/**/*_DONE
 
 # Artifacts written by docs/notebooks/cstr_fit_doe_optimize.ipynb when it runs:
 # the calibrated-model hand-off files and the assay for the run its design asked
