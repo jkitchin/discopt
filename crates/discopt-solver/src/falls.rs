@@ -11,10 +11,11 @@
 //! arithmetic ([`crate::linear`]). A search over boxes never does: with `y` free it has no bound
 //! in any box, and `min sin(3 x) + 2 y` ended at its time limit.
 
+use crate::curves::may_fall;
 use crate::moves::Moves;
 use crate::{no_integer_point, poly, remaining, search_nonlinear, solve, unstarted};
 use discopt_core::bnb::point_check::PointCheck;
-use discopt_core::bnb::spatial_solve::{check_nesting, Solution, SolveOptions, SolveStatus};
+use discopt_core::bnb::spatial_solve::{Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::{self, Instant};
 use discopt_core::debug::within;
 use discopt_core::expr::{ExprNode, ModelRepr};
@@ -59,7 +60,10 @@ pub(crate) fn no_end(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution>
         return None;
     }
     let time = clock::budget(opts.time_limit.map_or(MOST, |t| MOST.min(t / SHARE)));
-    check_nesting(model).ok()?;
+    // Which takes far less time to see than it takes to read all of the rows.
+    if !may_fall(model) {
+        return None;
+    }
     let directions = {
         let _reading = poly::until(started.checked_add(time));
         Moves::of(model)?.down()?

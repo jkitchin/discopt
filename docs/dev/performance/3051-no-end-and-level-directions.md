@@ -42,8 +42,28 @@ evaluating at a large number.
 1,412 random models with open sides, compared with the same model in boxes of 30, 300 and 3,000: no wrong `unbounded`.
 
 **When it is asked.** At first it ran before each nonconvex search and cost up to 0.57 s (`rsyn0805m`). Now the spatial search asks
-once it has no bound at the root, and again after 20 nodes without one (`SolveOptions::no_end`). A model whose root has a bound pays
-nothing. One whose root has none pays about 8 ms, and the whole look is limited to 1/20 of the time and 0.5 s.
+once it has no bound at the root, and again after 20 nodes without one (`SolveOptions::no_end`). The look at curves itself is
+limited to 1/20 of the time and 0.5 s.
+
+**Retracted: "a model whose root has a bound pays nothing".** That sentence stood here and was wrong. To see whether the root has a
+bound, the search solves the relaxation of the root once more. A model with an open objective variable, as in `min t` with
+`t >= f(x)`, pays for that LP. It had no deadline at first, and 32 of the 1,610 MINLPLib models ran on after a limit of 30 s. The
+panel below (186 small models, 2 s) could not show that: their root LPs are short. Since #3052 the LP has at most a tenth of the time
+that is left, and is not solved where the box alone bounds the objective.
+
+**What the looks before the search cost.** `level.rs` and `falls.rs` read all rows, each for up to 1 s, even if one column of 2,416
+can move (`faclay70`, 109,481 rows). Now what has no column that can move is not read, `level.rs` stops at once if no such column
+occurs nonlinearly or is an integer, `falls.rs` stops if the box bounds the objective, and a model with more than 20,000 open columns
+is not read for level directions at all. Before is `cd1a28cab`; release binary of the command, 4 cores:
+
+| | before | after |
+|---|---|---|
+| `dtoc5` (99,999 open columns), to `optimal`, 5 runs each in turn | 8.33 s (sd 0.07) | 6.33 s (sd 0.09) |
+| `faclay70`, stack samples in the two looks, 30 s | 8 of 90 | 0 of 90 |
+| `faclay60`, the same | 6 of 93 | 0 of 102 |
+
+700 random models with open sides (the generator of the curves, 2 s): the same status on both, 275 of them `unbounded`. The 186 models
+below: the same status, objective, bound and nodes wherever the limit is not reached.
 
 **Large models.** With 100,000 free columns and rows and a nonlinear objective the looks took 11 s of 15 s, as reading the model and
 writing the linear program of its directions did not obey their limit. They do now, and a program of more than 200,000 entries is

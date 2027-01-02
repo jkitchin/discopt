@@ -533,7 +533,7 @@ fn falls_in(model: &ModelRepr, open: &[Interval]) -> bool {
 
 /// Whether the objective may have no end: not if it is a sum of scalars that are bounded in the
 /// box of `model`.
-fn may_fall(model: &ModelRepr) -> bool {
+pub(crate) fn may_fall(model: &ModelRepr) -> bool {
     let scalars = model.variables.iter().all(|v| v.size == 1);
     let given = || model.variables.iter().map(|v| sides(v.lb[0], v.ub[0]));
     scalars && check_nesting(model).is_ok() && falls_in(model, &given().collect::<Vec<_>>())

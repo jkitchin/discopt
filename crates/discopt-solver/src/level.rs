@@ -26,7 +26,7 @@
 //! points.
 
 use crate::linear::INF;
-use crate::moves::{Line, Lines, Moves, Ways, SHUT};
+use crate::moves::{self, Line, Lines, Moves, Ways, SHUT};
 use crate::{poly, remaining};
 use discopt_core::bnb::point_check::{operands, PointCheck};
 use discopt_core::bnb::spatial_build::BuildRefusal;
@@ -56,6 +56,8 @@ const LARGEST: f64 = 1000.0;
 const GAIN: f64 = 1e-6;
 /// Most columns with an open side that are looked at.
 const MAX_OPEN: usize = 2000;
+/// The same before the rows are read, which shut some of them. That takes a second for 100,000.
+const MAX_TO_READ: usize = 10 * MAX_OPEN;
 
 /// The model without its level directions.
 pub(crate) struct Level {
@@ -230,7 +232,10 @@ impl Level {
                 || (model.variables[j].ub.iter().any(|u| *u >= INF))
         };
         let mut all = 0..model.variables.len();
-        if crate::linear::is_linear(model) && !all.any(|j| whole(&j) && side(j)) {
+        if all.clone().filter(|j| side(*j)).count() > MAX_TO_READ {
+            return None;
+        }
+        if !all.any(|j| whole(&j) && side(j)) && !moves::bends(model, side) {
             return None;
         }
         let time = clock::budget(opts.time_limit.map_or(MOST, |t| MOST.min(t / SHARE)));
