@@ -612,6 +612,10 @@ const CURVATURE: Extra = Extra {
     places: true,
     layers: true,
     orders: true,
+    strips: true,
+    assignments: true,
+    lists: true,
+    facilities: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

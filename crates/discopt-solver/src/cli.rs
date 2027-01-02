@@ -86,6 +86,16 @@ before discopt_options.
   pairs=1             0 tries no proof by one local solve where no product joins a third variable
   running_sums=1      0 makes no table over the sum that weighs the states, as in a hanging chain
   second_order=1      0 tries no proof by one local solve and a matrix of second derivatives
+  sphere=1            0 bounds no points on a sphere by polynomials that are positive on it
+  tanks=1             0 bounds no network of stirred tanks by the best row of as many
+  whole_rows=1        0 bounds no model in few variables with many terms row by row as a whole
+  places=1            0 puts no facilities with rectangular distances on a grid
+  layers=1            0 splits no inputs of a spline network, or the like, instead of its 0/1 variables
+  orders=1            0 bounds no layout in one row by a small matrix for each thing
+  strips=1            0 bounds no spins that meet only near ones by strips of their graph
+  assignments=1       0 bounds no quadratic assignment by a small assignment problem for each choice
+  lists=1             0 lists no points of nonlinear parts in whole numbers, such as cutting patterns
+  facilities=1        0 searches no facilities to open without the shares of their customers
   near_points=1       0 starts no local search from a point that is nearly feasible
   plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500

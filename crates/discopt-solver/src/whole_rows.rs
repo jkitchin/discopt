@@ -66,13 +66,24 @@ pub(crate) fn terms(model: &ModelRepr, root: ExprId) -> (Vec<(ExprId, f64)>, f64
     let (mut out, mut number, mut open) = (Vec::new(), 0.0, vec![(root, 1.0)]);
     while let Some((id, w)) = open.pop() {
         match model.arena.get(id) {
-            &ExprNode::BinaryOp { op, left, right } if op == BinOp::Add => {
+            &ExprNode::BinaryOp {
+                op: BinOp::Add,
+                left,
+                right,
+            } => {
                 open.extend([(right, w), (left, w)]);
             }
-            &ExprNode::BinaryOp { op, left, right } if op == BinOp::Sub => {
+            &ExprNode::BinaryOp {
+                op: BinOp::Sub,
+                left,
+                right,
+            } => {
                 open.extend([(right, -w), (left, w)]);
             }
-            &ExprNode::UnaryOp { op, operand } if op == UnOp::Neg => open.push((operand, -w)),
+            &ExprNode::UnaryOp {
+                op: UnOp::Neg,
+                operand,
+            } => open.push((operand, -w)),
             ExprNode::SumOver { terms } => open.extend(terms.iter().rev().map(|&t| (t, w))),
             ExprNode::Constant(v) => number += w * v,
             _ => out.push((id, w)),
@@ -85,7 +96,11 @@ pub(crate) fn terms(model: &ModelRepr, root: ExprId) -> (Vec<(ExprId, f64)>, f64
 pub(crate) fn line(model: &ModelRepr, (id, w): (ExprId, f64)) -> Option<(usize, f64)> {
     match model.arena.get(id) {
         ExprNode::Variable { index, .. } => Some((*index, w)),
-        &ExprNode::BinaryOp { op, left, right } if op == BinOp::Mul => {
+        &ExprNode::BinaryOp {
+            op: BinOp::Mul,
+            left,
+            right,
+        } => {
             let number = |id| match model.arena.get(id) {
                 ExprNode::Constant(v) => Some(*v),
                 _ => None,

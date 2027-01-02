@@ -67,19 +67,7 @@ pub(crate) fn solve_boolean(model: &ModelRepr, opts: &SolveOptions) -> Option<An
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let case = Case::of(model)?;
     let whole = integers(&case.objective);
-    // The model's point and its exact value.
-    let point = |one: &dyn Fn(usize) -> bool| {
-        let there = (case.objective.0.iter()).filter(|(of, _)| of.iter().all(|t| one(t.0)));
-        let value: BigRational = there.map(|(_, c)| c).sum();
-        let own = if case.maximize { -value } else { value };
-        let mut x: Vec<f64> = (case.ends.iter().enumerate())
-            .map(|(j, ends)| if one(j) { ends.1 } else { ends.0 })
-            .collect();
-        if let Some((tau, factor)) = &case.carrier {
-            x[*tau] = (&own / factor).to_f64()?;
-        }
-        Some((PointCheck::new(model).ok()?.check(&x).ok()?, own))
-    };
+    let point = |one: &dyn Fn(usize) -> bool| case.point(model, one);
     let found = (whole.as_ref()).and_then(|terms| least(terms, deadline, opts.tree_threads()));
     let Some(Least { choice, nodes, how }) = found else {
         // Decimal data may have no common scale. A point is as good for data nearby.
@@ -130,18 +118,36 @@ fn start_deadline(opts: &SolveOptions) -> Option<Instant> {
     Instant::now().checked_add(clock::budget(time))
 }
 
-struct Case {
+pub(crate) struct Case {
     /// To be minimised, over one 0/1 variable per column.
-    objective: Poly,
-    maximize: bool,
+    pub(crate) objective: Poly,
+    pub(crate) maximize: bool,
     /// The value of each column at 0 and at 1.
-    ends: Vec<(f64, f64)>,
+    pub(crate) ends: Vec<(f64, f64)>,
     /// The variable that carries the objective, and its factor there.
     carrier: Option<(usize, BigRational)>,
 }
 
 impl Case {
-    fn of(model: &ModelRepr) -> Option<Case> {
+    /// The model's point where the columns with `one` are 1, and its exact value.
+    pub(crate) fn point(
+        &self,
+        model: &ModelRepr,
+        one: &dyn Fn(usize) -> bool,
+    ) -> Option<(CheckedPoint, BigRational)> {
+        let there = (self.objective.0.iter()).filter(|(of, _)| of.iter().all(|t| one(t.0)));
+        let value: BigRational = there.map(|(_, c)| c).sum();
+        let own = if self.maximize { -value } else { value };
+        let mut x: Vec<f64> = (self.ends.iter().enumerate())
+            .map(|(j, ends)| if one(j) { ends.1 } else { ends.0 })
+            .collect();
+        if let Some((tau, factor)) = &self.carrier {
+            x[*tau] = (&own / factor).to_f64()?;
+        }
+        Some((PointCheck::new(model).ok()?.check(&x).ok()?, own))
+    }
+
+    pub(crate) fn of(model: &ModelRepr) -> Option<Case> {
         if model.constraints.len() > 1 || model.variables.iter().any(|v| v.size != 1) {
             return None;
         }
@@ -293,7 +299,7 @@ fn nearby(p: &Poly) -> Option<Terms> {
     })
 }
 
-fn gcd<T: Clone + Zero + std::ops::Rem<Output = T>>(mut a: T, mut b: T) -> T {
+pub(crate) fn gcd<T: Clone + Zero + std::ops::Rem<Output = T>>(mut a: T, mut b: T) -> T {
     while !b.is_zero() {
         (a, b) = (b.clone(), a % b);
     }

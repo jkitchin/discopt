@@ -566,7 +566,8 @@ impl Written {
         for axis in &candidates {
             let longer = |g: &Vec<Q>| {
                 let g = g.clone();
-                axis.iter().map(move |x| [&g[..], &[x.clone()]].concat())
+                axis.iter()
+                    .map(move |x| [&g[..], std::slice::from_ref(x)].concat())
             };
             grid = grid.iter().flat_map(longer).collect();
         }

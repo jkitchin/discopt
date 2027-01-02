@@ -779,23 +779,35 @@ pub struct Extra {
     /// crate. Off: it is being measured.
     pub two_sided: bool,
     /// Bound points on a sphere that keep apart or repel each other by a polynomial that is positive
-    /// on it. Read by the solver crate.
+    /// on it (`docs/dev/performance/3053-sphere.md`). Read by the solver crate.
     pub sphere: bool,
-    /// Bound a network of stirred tanks by the best that a row of as many could make. Read by the
-    /// solver crate.
+    /// Bound a network of stirred tanks by the best that a row of as many could make
+    /// (`docs/dev/performance/3053-tanks.md`). Read by the solver crate.
     pub tanks: bool,
     /// A model in few variables with many terms in a row by a tree that bounds each row by its
-    /// Taylor polynomial. Read by the solver crate.
+    /// Taylor polynomial (`docs/dev/performance/3053-whole-rows.md`). Read by the solver crate.
     pub whole_rows: bool,
     /// Facilities whose distance is a sum over the coordinates are on the grid of its kinks, which
-    /// leaves a linear program in integers (`places` in `discopt-solver`).
+    /// leaves a linear program in integers (`docs/dev/performance/3053-places.md`). Read by the solver crate.
     pub places: bool,
     /// A model of sums of functions of one variable in layers, with few inputs, such as a trained network of
-    /// splines, by a tree over the inputs (`layers` in `discopt-solver`).
+    /// splines, by a tree over the inputs (`docs/dev/performance/3053-layers.md`). Read by the solver crate.
     pub layers: bool,
     /// An order of things whose cost depends on what lies between what, such as a layout in one row, by one
-    /// small semidefinite matrix for each thing (`orders` in `discopt-solver`).
+    /// small semidefinite matrix for each thing (`docs/dev/performance/3053-orders.md`). Read by the solver crate.
     pub orders: bool,
+    /// Quadratic functions of 0/1 variables that meet only near ones, by overlapping strips of the
+    /// graph that are solved exactly (`docs/dev/performance/3053-strips.md`). Read by the solver crate.
+    pub strips: bool,
+    /// Quadratic assignment: things that each get a place of their own, by one small assignment problem for
+    /// each choice (`docs/dev/performance/3053-assignments.md`). Read by the solver crate.
+    pub assignments: bool,
+    /// Nonlinear parts in whole numbers that meet only in sums, such as cutting patterns and how often each
+    /// is run, by the list of their points (`docs/dev/performance/3053-lists.md`). Read by the solver crate.
+    pub lists: bool,
+    /// Facilities to open and customers who share out what they want among them at a cost that is a square, by
+    /// a tree over the facilities alone (`docs/dev/performance/3053-facilities.md`). Read by the solver crate.
+    pub facilities: bool,
 }
 
 impl Default for Extra {
@@ -829,13 +841,17 @@ impl Default for Extra {
             places: true,
             layers: true,
             orders: true,
+            strips: true,
+            assignments: true,
+            lists: true,
+            facilities: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 28] = [
+    pub const NAMES: [&'static str; 32] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -864,6 +880,10 @@ impl Extra {
         "places",
         "layers",
         "orders",
+        "strips",
+        "assignments",
+        "lists",
+        "facilities",
     ];
 
     /// The switch of the method called `name`.
@@ -897,6 +917,10 @@ impl Extra {
             "places" => Some(&mut self.places),
             "layers" => Some(&mut self.layers),
             "orders" => Some(&mut self.orders),
+            "strips" => Some(&mut self.strips),
+            "assignments" => Some(&mut self.assignments),
+            "lists" => Some(&mut self.lists),
+            "facilities" => Some(&mut self.facilities),
             _ => None,
         }
     }

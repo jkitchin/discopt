@@ -1813,6 +1813,16 @@ impl Model {
     /// | `pairs` | 1 | 0 tries no proof by one local solve on a continuous quadratic model in which no product joins more than two variables, such as an optimal control problem |
     /// | `running_sums` | 1 | 0 makes no table over one number for a model whose cost weighs a running sum by what one row adds up, such as the height of a chain by its length |
     /// | `second_order` | 1 | 0 tries no proof by one local solve and one matrix on a continuous model of at most 400 variables, such as one that is convex only in the few variables that the others follow from |
+    /// | `sphere` | 1 | 0 bounds points on a sphere that keep apart or repel each other by the search alone, without the polynomials that are positive on it |
+    /// | `tanks` | 1 | 0 does not bound a network of stirred tanks by the best that a row of as many tanks could make |
+    /// | `whole_rows` | 1 | 0 tries no tree over the at most 8 variables that the others of a model follow from, with each row of many terms bounded as a whole, such as a trained surrogate |
+    /// | `places` | 1 | 0 does not put facilities whose distance is a sum over the coordinates on the grid of its kinks |
+    /// | `layers` | 1 | 0 tries no tree over the few inputs of a model of sums of functions of one variable in layers, such as a trained network of splines |
+    /// | `orders` | 1 | 0 does not bound an order of things whose cost depends on what lies between what, such as a layout in one row, by one small semidefinite matrix for each thing |
+    /// | `strips` | 1 | 0 does not bound a quadratic function of 0/1 variables that each meet only near ones, such as spins on a grid, by strips of its graph |
+    /// | `assignments` | 1 | 0 does not bound a quadratic assignment problem by one small assignment problem for each choice, with a tree over the places |
+    /// | `lists` | 1 | 0 does not replace nonlinear parts in whole numbers that meet only in sums, such as cutting patterns and how often each is run, by the list of their points |
+    /// | `facilities` | 1 | 0 does not take the shares of the customers out of a model of facilities to open with costs that are squares of the shares |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

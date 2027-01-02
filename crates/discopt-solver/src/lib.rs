@@ -15,6 +15,7 @@
 
 mod again;
 mod arrays;
+mod assignments;
 mod benders;
 mod blocks;
 mod boolean;
@@ -39,6 +40,7 @@ mod eliminate;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
+mod facilities;
 mod falls;
 mod files;
 mod first_order;
@@ -56,6 +58,7 @@ mod level;
 mod lifted;
 mod linear;
 mod linked;
+mod lists;
 mod logic;
 mod logic_oa;
 mod lots;
@@ -103,6 +106,7 @@ mod shrink;
 mod sphere;
 mod spins;
 mod stages;
+mod strips;
 mod structure;
 mod surrogate;
 mod switched;
@@ -1028,6 +1032,39 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     let started = left.as_ref().map_or(began, |_| Instant::now());
     let opts = left.as_ref().unwrap_or(opts);
     // Before the products of its 0/1 variables are written out.
+    if let Some(first) = assignments::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.assignments = false;
+            search_methods(&with_bound(model, bound), &whole)
+        }));
+    }
+    if let Some(first) = facilities::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.facilities = false;
+            search_methods(&with_bound(model, bound), &whole)
+        }));
+    }
+    if let Some(first) = lists::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.lists = false;
+            search_methods(&with_bound(model, bound), &whole)
+        }));
+    }
     if let Some(first) = orders::solve(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -1044,10 +1081,37 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     if linear.is_none() && check_nesting(model).is_ok() {
         match boolean::solve_boolean(model, opts) {
             Some(boolean::Answer::Solved(answer)) => return Ok(answer),
-            Some(boolean::Answer::Start(point)) => found = Some(point),
+            Some(boolean::Answer::Start(point)) => {
+                let tree = |rest: &SolveOptions| {
+                    // Its start is not one that was given, but found.
+                    let check = PointCheck::new(model).ok().zip(rest.start.as_ref());
+                    let best = check.and_then(|(mut check, x)| check.check(x).ok());
+                    let mut whole = rest.clone();
+                    whole.start.clone_from(&opts.start);
+                    let found = best.unwrap_or_else(|| point.clone());
+                    by_methods(model, &whole, None, Some(found), Instant::now())
+                };
+                if let Some(answer) = strips::solve(model, &remaining(opts, started), &point, &tree)
+                {
+                    return Ok(answer);
+                }
+                found = Some(point);
+            }
             None => {}
         }
     }
+    by_methods(model, opts, linear, found, started)
+}
+
+/// What [`search_methods`] does from `linear`, the answer for a linear model, or `found`, a point of a
+/// function of 0/1 variables.
+fn by_methods(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    linear: Option<Result<Solution, BuildRefusal>>,
+    found: Option<CheckedPoint>,
+    started: Instant,
+) -> Result<Solution, BuildRefusal> {
     let with_start = found.as_ref().map(|point| SolveOptions {
         start: Some(better_start(model, opts, point)),
         ..opts.clone()

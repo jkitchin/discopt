@@ -1496,7 +1496,7 @@ impl<'n> Tree<'n> {
             return Look::Closed;
         }
         if !open.is_empty() {
-            judged = Some(open[b.depth as usize % open.len()]).filter(|_| b.depth % 2 == 1);
+            judged = (b.depth % 2 == 1).then(|| open[b.depth as usize % open.len()]);
         }
         let all = open.iter().map(|&r| Some(r)).chain([None]);
         for which in all.collect::<Vec<_>>() {
