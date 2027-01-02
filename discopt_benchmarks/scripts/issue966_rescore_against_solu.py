@@ -8,6 +8,9 @@ every arm's bound against ``minlplib.solu``.
 Prints the number of bound-vs-oracle comparisons actually executed and exits
 non-zero if that is zero (§6). Uncovered instances are reported, never counted
 as clean.
+
+The saved cells are no longer in the tree. Restore them first:
+``git checkout 28cdb5736 -- 'discopt_benchmarks/results/issue966_coupled_binding20_rep*.json'``.
 """
 
 from __future__ import annotations

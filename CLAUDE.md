@@ -203,14 +203,18 @@ was believed.
   measurements.
 - **Do not add run data to the repo** (owner, 2026-11-15). Panel `.json`/`.jsonl`,
   summaries, logs and probe output stay in the scratchpad; the measurement a change rests
-  on goes into the PR description, the issue, or the plan doc's prose (numbers, the
-  command that produced them, the commit measured). The script that regenerates it may be
+  on goes into the PR description, the issue, or the plan doc's prose (numbers, the command
+  that produced them, the commit measured). The script that regenerates it may be
   committed. A file a *test* reads is a fixture and belongs in `python/tests/data/`, kept
-  minimal. The existing `docs/dev/data/` files stay for now (25 test modules read from
-  it); add nothing new there. History: #2169 landed 174 MB of raw logs there, and #2220's
-  branch carried ~6 MB of panel output that was deleted before merge but stays in
-  history. `test_docs_dev_data_size.py` still fails on a tracked log over 100 kB or any
-  file over 2 MB.
+  minimal. `docs/dev/data/` holds the baselines and recorded panels that a test or a
+  benchmark script reads (its `README.md` lists them) and older written notes; add nothing
+  else there. Nothing new is tracked in `scratchpad/` or `discopt_benchmarks/results/`. The
+  old run data and probe scripts were deleted in January 2027: a path under one of these
+  directories that a document or docstring cites and that is not in the tree is at commit
+  `28cdb5736` (`git show 28cdb5736:scratchpad/i1013/panel.py`). History: #2169 landed 174
+  MB of raw logs there, and #2220's branch carried ~6 MB of panel output that was deleted
+  before merge but stays in history. `test_docs_dev_data_size.py` fails on a tracked log
+  over 100 kB, on any file over 2 MB, and on tracked run data in the other two directories.
 
 ### Working on an issue
 

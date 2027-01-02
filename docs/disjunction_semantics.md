@@ -180,7 +180,8 @@ Two rules follow, and both are load-bearing:
 Issue #1182 (deferred from RFC #1123) adds a third exact lowering beside big-M and
 hull, implemented in `discopt._relax.simplex_lowering`. It is **opt-in**, and the
 reasons it is opt-in are measurements, recorded in `docs/dev/performance-plan.md`
-§26 with the probes in `scratchpad/issue1182/`.
+§26 with the probes in
+[`scratchpad/issue1182/`](https://github.com/jkitchin/discopt/tree/28cdb5736185d8512e18ef6c331eb952157b3492/scratchpad/issue1182).
 
 ### What it emits
 
