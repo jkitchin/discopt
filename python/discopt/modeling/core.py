@@ -7935,7 +7935,11 @@ def _objective_at_point(model: "Model", x: dict) -> Optional[float]:
     flat = flat_values([x[n] for n in names])  # #2723: one fromiter for scalars
     try:
         from discopt._affine_evaluator import post_solve_evaluator
+        from discopt.solver import _exact_linear_objective
 
+        exact = _exact_linear_objective(model, flat)
+        if exact is not None:
+            return float(exact)
         ev = post_solve_evaluator(model)
         f = float(ev.evaluate_objective(flat))
     except Exception as exc:  # evaluator robustness: the caller then refuses or trusts
@@ -15351,6 +15355,12 @@ class Model:
             return
 
         f_declared = -f_internal if getattr(ev, "_negate", False) else f_internal
+        if (result.solver_stats or {}).get("certificate/objective_exact"):
+            # #3055: at 1e15 floating point gets 2.5 for 2.9154, past the proven bound.
+            from discopt.solver import _exact_linear_objective
+
+            exact = _exact_linear_objective(self, flat_x)
+            f_declared = f_declared if exact is None else float(exact)
         if not _np.isfinite(f_declared):
             _log.warning(
                 "objective reconciliation skipped: this model's objective at the "

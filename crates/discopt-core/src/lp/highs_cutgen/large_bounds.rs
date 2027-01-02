@@ -3,6 +3,9 @@
 //! HiGHS's `f64` right-hand sides a bound of `1e9` moves a cut by `1e-7` and more
 //! ([`super::cdouble::ROUNDING_DROPPED`]). Each run is made twice, first with HiGHS's arithmetic,
 //! which must cut points off (or the test measures nothing, CLAUDE.md §6).
+//!
+//! And cuts of rows over columns without bounds, at points as far out as 1e15 along a direction
+//! on which two coefficients balance but for their rounding (#3054).
 
 use super::cdouble::CDouble;
 use super::core::{CutGenCore, CutGenParams};
@@ -10,14 +13,17 @@ use super::domain::NoOpenNodes;
 use super::random::HighsRandom;
 use super::separators::{CutGenerator, CutSink, LpAggregator, PathSeparator, SepContext};
 use super::transformed_lp::{TlContext, TlSetup, TransformedLp, VarBound, VbEntry, HIGHS_DROPS};
+use crate::lp::basis::Basis;
+use crate::lp::simplex::primal::solve_lp_cols_scaled;
+use crate::lp::simplex::{LpStatus, SimplexOptions, SparseCols};
 
-struct Lp {
-    lb: Vec<f64>,
-    ub: Vec<f64>,
-    is_int: Vec<bool>,
-    rows: Vec<(Vec<i32>, Vec<f64>)>,
-    lo: Vec<f64>,
-    up: Vec<f64>,
+pub(crate) struct Lp {
+    pub lb: Vec<f64>,
+    pub ub: Vec<f64>,
+    pub is_int: Vec<bool>,
+    pub rows: Vec<(Vec<i32>, Vec<f64>)>,
+    pub lo: Vec<f64>,
+    pub up: Vec<f64>,
     x: Vec<f64>,
     act: Vec<f64>,
 }
@@ -115,7 +121,7 @@ impl CutSink for Cuts {
     }
 }
 
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -126,16 +132,16 @@ impl Rng {
         self.0 >> 20
     }
     /// An integer in `lo..=hi`.
-    fn int(&mut self, lo: i64, hi: i64) -> f64 {
+    pub fn int(&mut self, lo: i64, hi: i64) -> f64 {
         (lo + (self.next() % (hi - lo + 1) as u64) as i64) as f64
     }
-    fn one_in(&mut self, n: u64) -> bool {
+    pub fn one_in(&mut self, n: u64) -> bool {
         self.next().is_multiple_of(n)
     }
 }
 
 /// `sum v x - rhs`, exactly (integers and doubles, summed in twice the precision).
-fn excess(inds: &[i32], vals: &[f64], x: &[f64], rhs: f64) -> f64 {
+pub(crate) fn excess(inds: &[i32], vals: &[f64], x: &[f64], rhs: f64) -> f64 {
     let mut s = CDouble::new(-rhs);
     for (&j, &v) in inds.iter().zip(vals) {
         s += CDouble::new(v) * x[j as usize];
@@ -374,6 +380,201 @@ fn worst(maker: Maker, seeds: std::ops::Range<u64>, highs: bool) -> (f64, usize,
     }
     HIGHS_DROPS.with(|c| c.set(false));
     (most, cuts_made, checked, what)
+}
+
+/// Rows in tenths, sevenths or thirds over columns with one bound at most, mostly integer, and two
+/// integer points that keep them all: a small one and one that is far out where the first two
+/// columns of the first row balance as written, and not as stored.
+pub(crate) fn open_lp(r: &mut Rng) -> (Lp, Vec<f64>, Vec<f64>) {
+    let n = 3 + (r.next() % 3) as usize;
+    let p: Vec<f64> = (0..n).map(|_| r.int(-5, 5)).collect();
+    let den = [10.0, 7.0, 3.0][(r.next() % 3) as usize];
+    let m = 1 + (r.next() % 3) as usize;
+    let parts: Vec<Vec<f64>> = (0..m)
+        .map(|_| (0..n).map(|_| r.int(-13, 17)).collect())
+        .collect();
+    let far = 10f64.powi(12 + (r.next() % 4) as i32);
+    let mut d = vec![0.0; n];
+    (d[0], d[1]) = (parts[0][1], -parts[0][0]);
+    let y: Vec<f64> = (0..n).map(|j| p[j] + far * d[j]).collect();
+    let (mut lb, mut ub) = (vec![f64::NEG_INFINITY; n], vec![f64::INFINITY; n]);
+    for j in 0..n {
+        let near = r.int(0, 2);
+        match (d[j], r.next() % 8) {
+            (_, 0) => {} // no bounds
+            (d, _) if d > 0.0 => lb[j] = p[j] - near,
+            (d, _) if d < 0.0 => ub[j] = p[j] + near,
+            (_, 1..=3) => (lb[j], ub[j]) = (p[j] - near, p[j] + 2.0),
+            (_, 4..=5) => lb[j] = p[j] - near,
+            _ => ub[j] = p[j] + near,
+        }
+    }
+    let rows: Vec<(Vec<i32>, Vec<f64>)> = (parts.iter())
+        .map(|a| {
+            let kept = (0..n).filter(|&j| a[j] != 0.0);
+            kept.map(|j| (j as i32, a[j] / den)).unzip()
+        })
+        .collect();
+    let (lo, up): (Vec<f64>, Vec<f64>) = (rows.iter())
+        .map(|(ri, rv)| {
+            let (a, b) = (excess(ri, rv, &p, 0.0), excess(ri, rv, &y, 0.0));
+            match r.one_in(2) {
+                true => (a.min(b).next_down(), f64::INFINITY),
+                false => (f64::NEG_INFINITY, a.max(b).next_up()),
+            }
+        })
+        .unzip();
+    let x: Vec<f64> = (0..n)
+        .map(|j| (p[j] + r.int(-9, 9) / 7.0).clamp(lb[j], ub[j]))
+        .collect();
+    let act = (rows.iter())
+        .map(|(ri, rv)| excess(ri, rv, &x, 0.0))
+        .collect();
+    let is_int = (0..n).map(|j| j < 2 || !r.one_in(4)).collect();
+    let lp = Lp {
+        lb,
+        ub,
+        is_int,
+        rows,
+        lo,
+        up,
+        x,
+        act,
+    };
+    (lp, p, y)
+}
+
+/// An [`open_lp`] in the standard form `A (x, s) = b` of the in-house separators, one slack a row,
+/// with the vertex of a bounded objective.
+pub(crate) struct Far {
+    pub sp: SparseCols,
+    pub m: usize,
+    pub ns: usize,
+    pub n: usize,
+    pub b: Vec<f64>,
+    pub l: Vec<f64>,
+    pub u: Vec<f64>,
+    pub is_int: Vec<bool>,
+    pub x: Vec<f64>,
+    pub basis: Basis,
+    pub rows: Vec<Vec<(usize, f64)>>,
+    points: [Vec<f64>; 2],
+}
+
+impl Far {
+    /// The first of these seeds on that have a fractional vertex.
+    pub fn some(seeds: std::ops::Range<u64>) -> impl Iterator<Item = Far> {
+        seeds.filter_map(|seed| {
+            let r = &mut Rng(0x1234_5677 ^ (seed.wrapping_mul(0x5851_f42d_4c95_7f2d)));
+            let (lp, p, y) = open_lp(r);
+            let (m, ns) = (lp.rows.len(), p.len());
+            let n = ns + m;
+            let (mut l, mut u) = (lp.lb.clone(), lp.ub.clone());
+            let (mut a, mut b, mut c) = (vec![0.0; m * n], vec![0.0; m], vec![0.0; n]);
+            for (i, (ri, rv)) in lp.rows.iter().enumerate() {
+                let up = lp.up[i].is_finite();
+                b[i] = if up { lp.up[i] } else { lp.lo[i] };
+                l.push(if up { 0.0 } else { f64::NEG_INFINITY });
+                u.push(if up { f64::INFINITY } else { 0.0 });
+                let w = r.int(1, 9) * if up { -1.0 } else { 1.0 };
+                for (&j, &v) in ri.iter().zip(rv) {
+                    a[i * n + j as usize] = v;
+                    c[j as usize] += w * v;
+                }
+                a[i * n + ns + i] = 1.0;
+            }
+            let sp = SparseCols::from_dense(&a, m, n);
+            let sol =
+                solve_lp_cols_scaled(sp.clone(), m, n, &c, &l, &u, &b, &SimplexOptions::default());
+            let mut is_int = lp.is_int.clone();
+            is_int.resize(n, false);
+            let whole = (0..ns).all(|j| !is_int[j] || (sol.x[j] - sol.x[j].round()).abs() < 1e-6);
+            (sol.status == LpStatus::Optimal && !whole).then(|| Far {
+                sp,
+                m,
+                ns,
+                n,
+                b,
+                l,
+                u,
+                is_int,
+                x: sol.x,
+                basis: sol.basis,
+                rows: (lp.rows.iter())
+                    .map(|(i, v)| {
+                        i.iter()
+                            .map(|&j| j as usize)
+                            .zip(v.iter().copied())
+                            .collect()
+                    })
+                    .collect(),
+                points: [p, y],
+            })
+        })
+    }
+
+    /// How far the cut `coeffs (x, s) >= rhs`, over the structurals alone or not, is from
+    /// holding at the two points.
+    pub fn misses(&self, coeffs: &[f64], rhs: f64) -> f64 {
+        let at = |x: &Vec<f64>| {
+            let mut short = CDouble::new(rhs);
+            for (&c, &v) in coeffs.iter().zip(x) {
+                short -= CDouble::prod(c, v);
+            }
+            for (i, &d) in coeffs.iter().enumerate().skip(self.ns) {
+                let mut s = CDouble::new(self.b[i - self.ns]);
+                for &(j, v) in &self.rows[i - self.ns] {
+                    s -= CDouble::prod(v, x[j]);
+                }
+                short -= s * d;
+            }
+            short.to_f64()
+        };
+        at(&self.points[0]).max(at(&self.points[1]))
+    }
+}
+
+/// The largest excess of a cut of [`open_lp`] at its two points, and the number of cuts.
+fn worst_far(maker: Maker, highs: bool) -> (f64, usize, String) {
+    HIGHS_DROPS.with(|c| c.set(highs));
+    let (mut most, mut made, mut what) = (0.0f64, 0usize, String::new());
+    for seed in 0..6_000u64 {
+        let r = &mut Rng(0x1234_5677 ^ (seed.wrapping_mul(0x5851_f42d_4c95_7f2d)));
+        let (lp, p, y) = open_lp(r);
+        let cuts = cuts_of(maker, &lp, None, &p, r);
+        made += cuts.0.len();
+        for (ci, cv, rhs) in &cuts.0 {
+            for at in [&p, &y] {
+                let e = excess(ci, cv, at, *rhs);
+                if e > most {
+                    most = e;
+                    what = format!("seed {seed}: {ci:?} {cv:?} <= {rhs:?} at {at:?}");
+                }
+            }
+        }
+    }
+    HIGHS_DROPS.with(|c| c.set(false));
+    (most, made, what)
+}
+
+/// `1 / 3` is stored `1.9e-17` short, so a coefficient that is rounded to the nearest number is
+/// wrong by any amount you like where its column has no end.
+#[test]
+fn cuts_on_columns_without_bounds_keep_points_far_out() {
+    for maker in [Maker::Rows, Maker::Mixing] {
+        let (highs, ..) = worst_far(maker, true);
+        assert!(
+            highs > 1e-2,
+            "probe: {maker:?} cuts a point off by {highs:e}"
+        );
+        let (most, made, what) = worst_far(maker, false);
+        eprintln!("{maker:?}: HiGHS {highs:e}, here {most:e}; {made} cuts");
+        assert!(made > 300, "{maker:?}: {made}");
+        assert!(
+            most <= 1e-9,
+            "{maker:?}: a cut is {most:e} too strong: {what}"
+        );
+    }
 }
 
 fn check(maker: Maker) {

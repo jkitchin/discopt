@@ -25,6 +25,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Iterator, Mapping
+from fractions import Fraction
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -8128,6 +8129,25 @@ def _objective_evaluation_error(model: Model, x: Mapping[str, Any]) -> tuple[Opt
     return width, ""
 
 
+#: From this size of a value on, the terms of an objective can hide a gap of 1e-6 in their
+#: rounding: 2**30 * 2**-52 is 2e-7.
+_OBJECTIVE_LARGE_FROM = 2.0**30
+
+
+def _exact_linear_objective(model: Model, x_flat: np.ndarray) -> Optional[Fraction]:
+    """The exact value of the objective at ``x_flat``, where some value there is large.
+
+    ``0.3*x + 5*y - 2*z`` at ``(5.6e14, -1.4e14, -2.8e14)`` is 4.5, and floating point gets
+    it right to 0.6. Every number in it is a fraction, so there is no need to (#3055). ``None``
+    for a point of ordinary size and for an objective that is not evaluated in fractions.
+    """
+    from discopt.validation.exact import exact_row_residual
+
+    if x_flat.size == 0 or not float(np.max(np.abs(x_flat))) >= _OBJECTIVE_LARGE_FROM:
+        return None
+    return exact_row_residual(model, model._objective_expression(), x_flat)
+
+
 def _withhold_unresolved_objective_certificate(
     result: SolveResult, model: Model, gap_tolerance: float, abs_gap_tol: float
 ) -> None:
@@ -8168,6 +8188,11 @@ def _withhold_unresolved_objective_certificate(
     its number rather than publish a bound this guard has just declined to stand
     behind. The root bound is cleared for the same reason. Downgrade-only
     otherwise: never raises a certificate or a status.
+
+    The crate's MILP engine adds the objective up in fractions, and so does
+    :func:`_rust_result` where the values are large
+    (``solver_stats["certificate/objective_exact"]``). The error is then that of the
+    published number against the exact value, which is asked for once more here (#3055).
     """
     if not result.gap_certified or result.status != "optimal":
         return
@@ -8220,6 +8245,14 @@ def _withhold_unresolved_objective_certificate(
         return
     if _gap_criterion(hi + err, lo, gap_tolerance, abs_gap_tol) is not None:
         return
+    if stats.get("certificate/objective_exact"):
+        flat = [np.asarray(result.x[v.name], dtype=np.float64).ravel() for v in model._variables]
+        exact = _exact_linear_objective(model, np.concatenate(flat))
+        if exact is not None:
+            off = float(abs(exact - Fraction(o)))
+            if _gap_criterion(hi + off, lo, gap_tolerance, abs_gap_tol) is not None:
+                stats["certificate/objective_eval_error"] = off
+                return
     logger.warning(
         "Certificate withdrawn: the objective cannot be evaluated at the incumbent to "
         "better than %.3e (float64 rounding; an interval enclosure of the objective "
@@ -42208,6 +42241,10 @@ def _rust_result(
         # The point is feasible and an exactly verified ray leads from it.
         return SolveResult(status="unbounded", gap_certified=False, **common)
     objective = float(verdict.objective)  # type: ignore[arg-type]
+    exact = _exact_linear_objective(model, x) if linear else None
+    if exact is not None:
+        objective = float(exact)
+        stats["certificate/objective_exact"] = 1.0
     if bound is not None:
         assert model._objective is not None
         maximize = model._objective.sense == ObjectiveSense.MAXIMIZE

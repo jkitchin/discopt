@@ -19,9 +19,7 @@ use super::core::{CoreCut, CutGenCore, CutGenParams};
 use super::random::{pair_hash, HighsRandom};
 use super::sparse_vec::SparseVectorSum;
 use super::stdalgo::{pdqsort, pdqsort_branchless};
-use super::transformed_lp::{
-    drop_with_bound, highs_drops, relax_for_rest, TlContext, TransformedLp,
-};
+use super::transformed_lp::{drop_with_bound, highs_drops, rounded_on, TlContext, TransformedLp};
 
 const INF: f64 = f64::INFINITY;
 const K_HIGHS_TINY: f64 = 1e-14;
@@ -147,14 +145,18 @@ impl LpAggregator {
         let mut vals: Vec<f64> = inds
             .iter()
             .map(|&i| {
-                relax_for_rest(ctx, i, sign * self.vectorsum.rest(i), &mut rhs);
-                sign * self.vectorsum.value(i)
+                let (v, rest) = (
+                    sign * self.vectorsum.value(i),
+                    sign * self.vectorsum.rest(i),
+                );
+                // `TransformedLp::transform` takes no row with a column that has no bounds.
+                rounded_on(ctx, i, v, rest, &mut rhs).unwrap_or(v)
             })
             .collect();
         for &(col, val, rest) in &self.dropped {
-            relax_for_rest(ctx, col, sign * rest, &mut rhs);
-            let v = sign * val;
-            if !drop_with_bound(ctx, col, v, &mut rhs) {
+            let (v, rest) = (sign * val, sign * rest);
+            if !drop_with_bound(ctx, col, v, rest, &mut rhs) {
+                let v = rounded_on(ctx, col, v, rest, &mut rhs).unwrap_or(v);
                 match inds.iter().position(|&c| c == col) {
                     Some(k) => vals[k] += v,
                     None => {
@@ -333,6 +335,7 @@ impl CutGenerator {
             cut.rhs.handed_on(),
             false,
             self.core.coef_err(),
+            self.core.wide_err(),
         ) else {
             return false;
         };
@@ -953,7 +956,7 @@ impl PathSeparator {
                     cut_vals.truncate(num_inds);
                     inds.truncate(num_inds);
                     if let Some((ui, uv, ur)) =
-                        tl.untransform(ctx, &inds, &cut_vals, r, false, f64::EPSILON)
+                        tl.untransform(ctx, &inds, &cut_vals, r, false, f64::EPSILON, f64::EPSILON)
                     {
                         success |= cut_gen.finalize_and_add_cut(ctx, pool, ui, uv, ur);
                     }

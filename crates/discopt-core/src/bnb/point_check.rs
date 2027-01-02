@@ -49,6 +49,17 @@
 //! than `1e-6` and whose own objective is not known to `1e-4` is none
 //! ([`PointCheck::worth_nothing`]).
 //!
+//! What one row may miss by rounding, all rows may not always miss at once. `y / 3 + z = 6` and
+//! `y + 3 z >= 10.5` hold down to `y = -1.35e17`, where the `1.9e-17` that `1 / 3` as stored is
+//! short by has used up the room between 18 and 10.5. At `y = -1.9e17` the first is missed by 1,
+//! which it may be there, and the nearest point that keeps both is `5e16` away. Such a point is
+//! not refused: `0.1 x + 0.2 y = 3e13` and `0.3 x + 0.6 y = 9e13` are one row to whoever wrote
+//! them, and as stored they are two that meet somewhere. But what an answer claims must not hang
+//! on the rounding. It does where the objective gains by more than the gap once every row gives
+//! by what it may miss ([`PointCheck::stands`]), as `-0.7 y - 2 z` does above and no bounded cost
+//! of `x` and `y` does here (#3054). A search after one that ended so takes only points near one
+//! that keeps all rows ([`PointCheck::together`]).
+//!
 //! Each row is judged by itself, and near a pole that is not enough. `t = x + y + z` holds within
 //! the tolerance at `x = y = 0`, `z = 2e-15` and `t = 1e-15`, and `z / t >= 2` holds as well,
 //! where no point of the model has `z > t`. A point is therefore also held to what the misses of
@@ -72,9 +83,12 @@ use crate::bnb::spatial_build::{
     atom_range, iv_add, iv_call, iv_exp, iv_log, iv_mul, iv_power, var_leaf, Func, Iv, EVERYTHING,
 };
 use crate::expr::{
-    atan2, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp, VarType,
+    atan2, BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
+    ObjectiveSense, UnOp, VarType,
 };
 use crate::lp::roundoff::{two_prod, two_sum, Sum};
+use crate::lp::simplex::one_lp::{lp_options, solve_cold};
+use crate::lp::simplex::{LpStatus, SparseCols};
 use crate::presolve::fbbt::{
     atan2_interval, forward_propagate_counted, reduce_count_table, FwdScratch, Interval,
 };
@@ -104,6 +118,20 @@ const FUNC_ROUNDINGS: f64 = 8.0;
 const NEAR_POLE: f64 = 100.0 * DISTANCE_TOL;
 const LEFT_OPEN: f64 = 1e-4;
 
+/// Up to this size the rounding of `g x`, four times over, is less than the [`DISTANCE_TOL`] `g`
+/// that a move of `x` is allowed.
+const ROUNDING_COUNTS: f64 = 1e10;
+/// [`PointCheck::stands`]: how many times its own size a column may move, where its bounds let it.
+const FAR: f64 = 1e3;
+/// An integer of this size can move as if it were none.
+const LIKE_CONTINUOUS: f64 = 1e6;
+/// [`PointCheck::holds_together`]: how many times half the distance of the numbers round it a
+/// column may be away from a point that keeps all rows. The last digits of a vertex are those of
+/// its LP solve, not the nearest ones.
+const NUMBERS_AWAY: f64 = 4096.0;
+/// Most simplex pivots of the linear programs for both.
+const MOVE_PIVOTS: usize = 50_000;
+
 /// [`PointCheck::cleaned`]: most rows it solves for at once (a dense system), and steps.
 const CLEAN_ROWS: usize = 400;
 const CLEAN_STEPS: usize = 8;
@@ -120,6 +148,26 @@ pub struct CheckedPoint {
     pub objective: f64,
     /// The most by which it misses a row or a bound, within the tolerances.
     pub excess: f64,
+}
+
+/// By how much a row may be missed ([`PointCheck::allowance`]).
+#[derive(Clone, Copy, Debug)]
+struct Allowance {
+    /// What its slopes allow.
+    miss: f64,
+    /// That, whatever its slopes are.
+    always: f64,
+    /// What both may be more by: what its data leaves open, and the distance of the numbers
+    /// round its columns.
+    rounding: f64,
+}
+
+/// By how much a point misses a row that it keeps within the tolerances.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    excess: f64,
+    /// It is only kept because of what rounding leaves open.
+    by_rounding: bool,
 }
 
 /// See [`PointCheck::settled`].
@@ -218,6 +266,8 @@ pub struct PointCheck<'m> {
     switched: bool,
     /// By [`PointCheck::on_the_way`].
     on_the_way: bool,
+    /// By [`PointCheck::together`].
+    together: bool,
     /// The rows that do not count in [`PointCheck::undecided`]. Empty for none.
     off: Vec<bool>,
     /// By [`PointCheck::completed`].
@@ -513,6 +563,7 @@ impl<'m> PointCheck<'m> {
             is_int,
             switched: false,
             on_the_way: false,
+            together: false,
             off: Vec::new(),
             completion: None,
             order,
@@ -547,6 +598,13 @@ impl<'m> PointCheck<'m> {
     /// the distance and have no end, and the last is on the row to rounding.
     pub fn on_the_way(mut self, on: bool) -> Self {
         self.on_the_way = on;
+        self
+    }
+
+    /// With `on`, a point that misses a row by more than its slopes allow, and is let pass for
+    /// the rounding of large numbers, must be near one that keeps all rows.
+    pub fn together(mut self, on: bool) -> Self {
+        self.together = on;
         self
     }
 
@@ -957,9 +1015,7 @@ impl<'m> PointCheck<'m> {
 
     /// Largest violation row `r` may carry at `x`, given that its body must move in
     /// direction `-dir`.
-    ///
-    /// The second number is what it may carry whatever its slopes are.
-    fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> (f64, f64) {
+    fn allowance(&mut self, r: usize, x: &[f64], rhs: f64, dir: f64) -> Allowance {
         let mut rest = rhs;
         let cols = self.gradient(r);
         let (mut scale, mut plain, mut room_sum, mut spacing) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -967,7 +1023,12 @@ impl<'m> PointCheck<'m> {
         for j in cols {
             let g = self.grad[j];
             if !g.is_finite() {
-                return (0.0, 0.0);
+                let (miss, always, rounding) = (0.0, 0.0, 0.0);
+                return Allowance {
+                    miss,
+                    always,
+                    rounding,
+                };
             }
             largest = largest.max(g.abs());
             if self.switched && self.is_int[j] {
@@ -1002,8 +1063,11 @@ impl<'m> PointCheck<'m> {
         let miss = anchor
             .max(ABS_TOL * scale)
             .min(DISTANCE_TOL * room_sum.min(plain) + floor);
-        let data = spacing + self.unresolved(r, rhs);
-        (miss + data, anchor + data)
+        Allowance {
+            miss,
+            always: anchor,
+            rounding: spacing + self.unresolved(r, rhs),
+        }
     }
 
     /// Whether what the numbers at `x` leave open of the objective, as of a row in
@@ -1017,6 +1081,132 @@ impl<'m> PointCheck<'m> {
             }
         }
         open + self.unresolved(0, 0.0) > LEFT_OPEN * objective.abs().max(1.0)
+    }
+
+    /// Whether an answer that is proven to `gap` at `x`, a point that passed, stands for the model
+    /// with its numbers off by their rounding too.
+    ///
+    /// It does where no row is missed by more than its slopes allow, or a point near `x` keeps all
+    /// rows, or the objective gains no more than `gap` and a share of itself when every row gives
+    /// by what it may miss. The last is a linear program on the tangents at `x`, with the integers
+    /// where they are.
+    pub fn stands(&mut self, x: &[f64], gap: f64) -> bool {
+        if x.iter().all(|v| v.abs() < ROUNDING_COUNTS) {
+            return true;
+        }
+        let rounded = (0..self.model.constraints.len())
+            .any(|i| self.excess(i, x).is_ok_and(|kept| kept.by_rounding));
+        if !rounded {
+            return true;
+        }
+        let objective = self.value(0, x) + self.correct(0);
+        let share = LEFT_OPEN * objective.abs().max(1.0);
+        if self.holds_together(x, objective) {
+            return true;
+        }
+        let size = |v: f64| v.abs().max(1.0);
+        let reach: Vec<f64> = (x.iter().zip(&self.is_int))
+            .map(|(v, whole)| match whole & (v.abs() < LIKE_CONTINUOUS) {
+                true => 0.0,
+                false => size(*v),
+            })
+            .collect();
+        let gain = self.best_move(x, &reach, FAR, |may, _| may.miss + may.rounding);
+        gain.is_some_and(|v| -v <= gap + share)
+    }
+
+    /// Whether a point near `x` keeps all rows, and is not worse than `objective` by more than a
+    /// share of it. For an `x` that keeps some row only because of rounding.
+    ///
+    /// Near is [`NUMBERS_AWAY`] half distances of the numbers there, which is no move that a curved
+    /// row notices.
+    fn holds_together(&mut self, x: &[f64], objective: f64) -> bool {
+        let reach: Vec<f64> = (x.iter().zip(&self.is_int))
+            .map(|(v, &whole)| {
+                let half = (v.abs().next_up() - v.abs()) / 2.0;
+                match whole {
+                    true => 0.0,
+                    false => (NUMBERS_AWAY * half).max(ABS_TOL),
+                }
+            })
+            .collect();
+        // `0.4 x <= 2.4e14` with `x >= 6e14` is missed by the rounding of `0.4`, and no move
+        // repairs it: what one row may miss for lack of a better point, it may here.
+        let may = |may: Allowance, repaired: bool| match repaired {
+            true => may.miss,
+            false => may.miss + may.rounding,
+        };
+        let cost = self.best_move(x, &reach, 1.0, may);
+        cost.is_some_and(|v| v <= LEFT_OPEN * objective.abs().max(1.0))
+    }
+
+    /// The least that the objective, as it is minimized, changes by when column `j` moves by up
+    /// to `times reach_j` within its bounds and every row stays within what `may` says, by the
+    /// tangents at `x`. `may` hears whether a move of that length brings the row within what its
+    /// slopes allow. `None` where no move does, or none was found.
+    fn best_move(
+        &mut self,
+        x: &[f64],
+        reach: &[f64],
+        times: f64,
+        may: impl Fn(Allowance, bool) -> f64,
+    ) -> Option<f64> {
+        let (from, to): (Vec<f64>, Vec<f64>) = (0..x.len())
+            .map(|j| match reach[j] > 0.0 {
+                true => (
+                    ((self.lb[j] - x[j]) / reach[j]).clamp(-times, 0.0),
+                    ((self.ub[j] - x[j]) / reach[j]).clamp(0.0, times),
+                ),
+                false => (0.0, 0.0),
+            })
+            .unzip();
+        let mut rows: Vec<Held> = Vec::new();
+        for i in 0..self.model.constraints.len() {
+            let (sense, rhs) = {
+                let c = &self.model.constraints[i];
+                (c.sense, c.rhs)
+            };
+            let residual = self.residual(i, x)?;
+            let dir = match sense {
+                ConstraintSense::Le => 1.0,
+                ConstraintSense::Ge => -1.0,
+                ConstraintSense::Eq => 1f64.copysign(residual),
+            };
+            let allowed = self.allowance(i + 1, x, rhs, dir);
+            let entries: Vec<(usize, f64)> = (self.gradient(i + 1).into_iter())
+                .map(|j| (j, self.grad[j] * reach[j]))
+                .filter(|e| e.1 != 0.0)
+                .collect();
+            // A row with an edge here says nothing of the moves.
+            if entries.iter().any(|e| !e.1.is_finite()) {
+                continue;
+            }
+            let room: f64 = (entries.iter())
+                .map(|&(j, v)| -(v * from[j] * dir).min(v * to[j] * dir))
+                .sum();
+            let may = may(allowed, residual * dir - room <= allowed.miss);
+            rows.push(Held {
+                entries,
+                low: match sense {
+                    ConstraintSense::Le => f64::NEG_INFINITY,
+                    _ => -residual - may,
+                },
+                high: match sense {
+                    ConstraintSense::Ge => f64::INFINITY,
+                    _ => may - residual,
+                },
+            });
+        }
+        self.value(0, x);
+        let sign = match self.model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let mut cost = vec![0.0; x.len()];
+        for j in self.gradient(0) {
+            cost[j] = sign * self.grad[j] * reach[j];
+        }
+        least_cost(&rows, &cost, &from, &to)
     }
 
     /// Whether a small move of `x` takes row `i` from `violation` to `within`: every variable
@@ -1772,7 +1962,7 @@ impl<'m> PointCheck<'m> {
     }
 
     /// The amount by which `x` misses row `i`, where that is allowed.
-    fn excess(&mut self, i: usize, x: &[f64]) -> Result<f64, String> {
+    fn excess(&mut self, i: usize, x: &[f64]) -> Result<Kept, String> {
         let (sense, rhs) = {
             let c = &self.model.constraints[i];
             (c.sense, c.rhs)
@@ -1785,9 +1975,12 @@ impl<'m> PointCheck<'m> {
             ConstraintSense::Ge => -residual,
             ConstraintSense::Eq => residual.abs(),
         };
+        let mut by_rounding = false;
         if violation > 0.0 {
             let dir = residual.signum();
-            let (allowed, always) = self.allowance(i + 1, x, rhs, dir);
+            let may = self.allowance(i + 1, x, rhs, dir);
+            let (allowed, always) = (may.miss + may.rounding, may.always + may.rounding);
+            by_rounding = violation > may.miss;
             if violation > allowed {
                 return Err(format!(
                     "constraint {i} is violated by {violation:.3e} (allowed {allowed:.3e})"
@@ -1804,7 +1997,10 @@ impl<'m> PointCheck<'m> {
                 ));
             }
         }
-        Ok(violation.max(0.0))
+        Ok(Kept {
+            excess: violation.max(0.0),
+            by_rounding,
+        })
     }
 
     /// [`Self::check`] of `x` as it is.
@@ -1843,8 +2039,11 @@ impl<'m> PointCheck<'m> {
             }
             excess = excess.max(l - *v).max(*v - u);
         }
+        let mut by_rounding = false;
         for i in 0..self.model.constraints.len() {
-            excess = excess.max(self.excess(i, &x)?);
+            let kept = self.excess(i, &x)?;
+            excess = excess.max(kept.excess);
+            by_rounding |= kept.by_rounding;
         }
         let objective = self.value(0, &x) + self.correct(0);
         if !objective.is_finite() {
@@ -1853,12 +2052,108 @@ impl<'m> PointCheck<'m> {
         if excess > ABS_TOL && self.worth_nothing(&x, objective) {
             return Err("the objective is lost in the rounding of larger numbers".into());
         }
+        if by_rounding && self.together && !self.holds_together(&x, objective) {
+            return Err("no point near keeps all constraints at once".into());
+        }
         Ok(CheckedPoint {
             x,
             objective,
             excess,
         })
     }
+}
+
+/// A row `low <= sum_j a_j d_j <= high` on the moves of [`PointCheck::best_move`].
+struct Held {
+    entries: Vec<(usize, f64)>,
+    low: f64,
+    high: f64,
+}
+
+impl Held {
+    fn largest(&self) -> f64 {
+        self.entries.iter().fold(0.0, |w, e| e.1.abs().max(w))
+    }
+}
+
+/// The least `cost . d` over `from <= d <= to` and `rows`, by the simplex method, and `None`
+/// without an optimum that keeps them.
+fn least_cost(rows: &[Held], cost: &[f64], from: &[f64], to: &[f64]) -> Option<f64> {
+    /// What a row may miss by, as a share of its largest entry and the longest move: the LP is
+    /// good to `1e-9`.
+    const NOISE: f64 = 1e-8;
+    let moves = |j: usize| from[j].abs().max(to[j]);
+    let rows: Vec<&Held> = (rows.iter())
+        .filter(|row| {
+            let most: f64 = row.entries.iter().map(|&(j, v)| v.abs() * moves(j)).sum();
+            -most < row.low || most > row.high
+        })
+        .collect();
+    // The columns in those rows, or with a cost, by their place in the LP.
+    let mut place = vec![usize::MAX; cost.len()];
+    let mut used: Vec<usize> = Vec::new();
+    let priced = (0..cost.len()).filter(|&j| cost[j] != 0.0);
+    for j in (rows.iter().flat_map(|r| &r.entries))
+        .map(|e| e.0)
+        .chain(priced)
+    {
+        if place[j] == usize::MAX {
+            place[j] = used.len();
+            used.push(j);
+        }
+    }
+    let (m, k) = (rows.len(), used.len());
+    let mut columns: Vec<Vec<(usize, f64)>> = vec![Vec::new(); k];
+    let (mut lower, mut upper): (Vec<f64>, Vec<f64>) =
+        used.iter().map(|&j| (from[j], to[j])).unzip();
+    for (i, row) in rows.iter().enumerate() {
+        let largest = row.largest();
+        if largest == 0.0 {
+            return None; // it misses, and nothing moves it
+        }
+        for &(j, v) in &row.entries {
+            columns[place[j]].push((i, v / largest));
+        }
+        lower.push((row.low / largest).max(-LP_INF));
+        upper.push((row.high / largest).min(LP_INF));
+    }
+    // A column for the value of each row.
+    columns.extend((0..m).map(|i| vec![(i, -1.0)]));
+    let (mut starts, mut at, mut values) = (vec![0], Vec::new(), Vec::new());
+    for (i, v) in columns.iter().flatten() {
+        at.push(*i);
+        values.push(*v);
+    }
+    for column in &columns {
+        starts.push(starts[starts.len() - 1] + column.len());
+    }
+    let most = used.iter().fold(0.0f64, |w, &j| w.max(cost[j].abs()));
+    let unit = if most > 0.0 { most } else { 1.0 };
+    let mut price: Vec<f64> = used.iter().map(|&j| cost[j] / unit).collect();
+    price.resize(k + m, 0.0);
+    let best = solve_cold(
+        SparseCols::from_csc(starts, at, values),
+        m,
+        k + m,
+        &price,
+        &lower,
+        &upper,
+        &vec![0.0; m],
+        &lp_options(1e-9, MOVE_PIVOTS, None, false),
+    );
+    if best.status != LpStatus::Optimal {
+        return None;
+    }
+    let d: Vec<f64> = (used.iter().zip(&best.x))
+        .map(|(&j, v)| v.clamp(from[j], to[j]))
+        .collect();
+    let longest = used.iter().fold(1.0f64, |w, &j| w.max(moves(j)));
+    let kept = rows.iter().all(|row| {
+        let sum: f64 = row.entries.iter().map(|&(j, v)| v * d[place[j]]).sum();
+        let noise = NOISE * longest * row.largest();
+        sum >= row.low - noise && sum <= row.high + noise
+    });
+    kept.then(|| used.iter().zip(&d).map(|(&j, v)| cost[j] * v).sum())
 }
 
 /// The shortest `d` with `sum_j a_j d_j = r` for each row `(r, a)`, as column and value: `A' y`
@@ -2678,6 +2973,86 @@ mod tests {
         // Rounding is no matter where the objective is as large as its terms.
         let p = check(&row(0.5), [least.next_down(), y]).unwrap();
         assert!(p.excess > 1e3 && p.objective < -1e19, "{p:?}");
+    }
+
+    /// `min cost . (x, y)` with `a x + b y <sense> rhs` for two rows `(a, b, sense, rhs)`.
+    fn two_rows(
+        bounds: [(f64, f64); 2],
+        cost: [f64; 2],
+        rows: [(f64, f64, ConstraintSense, f64); 2],
+    ) -> ModelRepr {
+        let ids = std::cell::Cell::new(None);
+        let (_, _, sense, rhs) = rows[0];
+        let mut m = model(VarType::Continuous, bounds, sense, rhs, |a, x, y| {
+            ids.set(Some((x, y)));
+            bin(a, BinOp::Add, x, y)
+        });
+        let (x, y) = ids.get().unwrap();
+        let mut sum = |p: f64, q: f64| {
+            let arena = &mut m.arena;
+            let [p, q] = [p, q].map(|v| arena.add(ExprNode::Constant(v)));
+            let (p, q) = (bin(arena, BinOp::Mul, p, x), bin(arena, BinOp::Mul, q, y));
+            bin(arena, BinOp::Add, p, q)
+        };
+        let objective = sum(cost[0], cost[1]);
+        let constraints = rows.map(|(p, q, sense, rhs)| ConstraintRepr {
+            body: sum(p, q),
+            sense,
+            rhs,
+            name: None,
+        });
+        m.objective = objective;
+        m.constraints = constraints.to_vec();
+        m
+    }
+
+    /// `y / 3 + z = 6` and `y + 3 z >= 10.5` with `1 / 3` as stored end at `y = -1.35e17`, and
+    /// at -1.9e17 the first is missed by 1, far less than `1 / 3` is off by (#3054).
+    #[test]
+    fn a_value_that_hangs_on_rounding_is_no_proven_one() {
+        use ConstraintSense::{Eq, Ge};
+        let open = f64::INFINITY;
+        let rows = [(1.0 / 3.0, 1.0, Eq, 6.0), (1.0, 3.0, Ge, 10.5)];
+        // The cost falls along `(-3, 1)`.
+        let m = two_rows([(-open, open), (0.0, open)], [0.7, 2.0], rows);
+        let far = [-1.9e17, (10.5 + 1.9e17) / 3.0];
+        let mut check = PointCheck::new(&m).unwrap();
+        let p = check.check(&far).unwrap();
+        assert!(p.excess > 0.5, "{p:?}");
+        assert!(!check.stands(&p.x, 0.0));
+        let strict = || PointCheck::new(&m).unwrap().together(true);
+        assert!(strict().check(&far).is_err());
+        // Before the rows meet, as near to them as the numbers are.
+        let near = [-1.2e17, 6.0 + 1.2e17 * (1.0 / 3.0)];
+        let p = strict().check(&near).unwrap();
+        assert!(check.stands(&p.x, 0.0), "{p:?}");
+    }
+
+    /// `0.3 x + 0.6 y = 9e13` is three times `0.1 x + 0.2 y = 3e13` to its author and not as
+    /// stored: nothing near keeps both, and the optimum, where `y = 0`, does not hang on it.
+    #[test]
+    fn a_row_that_says_the_same_in_decimals_costs_no_proof() {
+        use ConstraintSense::Eq;
+        let rows = [(0.1, 0.2, Eq, 3e13), (0.3, 0.6, Eq, 9e13 + 0.0625)];
+        let m = two_rows([(0.0, 1e20), (0.0, 1e20)], [1.0, 3.0], rows);
+        let mut check = PointCheck::new(&m).unwrap();
+        let p = check.check(&[3e14, 0.0]).unwrap();
+        assert!(check.stands(&p.x, 0.0), "{p:?}");
+        // Where the cost falls along the rows it is no optimum.
+        let other = check.check(&[1e14, 1e14]).unwrap();
+        assert!(!check.stands(&other.x, 0.0), "{other:?}");
+    }
+
+    /// `0.4 x <= 2.4e14` with `x >= 6e14` is missed by the rounding of `0.4`, and no column can
+    /// repair it: a search for points that keep all rows takes it as any other does.
+    #[test]
+    fn a_row_that_no_move_repairs_may_miss_by_its_rounding() {
+        use ConstraintSense::{Ge, Le};
+        let rows = [(0.4, 0.0, Le, 2.4e14), (0.0, 1.0, Ge, 0.5)];
+        let m = two_rows([(6e14, 1e15), (0.0, 1.0)], [1.0, 1.0], rows);
+        let mut check = PointCheck::new(&m).unwrap().together(true);
+        let p = check.check(&[6e14, 0.5]).unwrap();
+        assert!(p.excess > 1e-3 && check.stands(&p.x, 0.0), "{p:?}");
     }
 
     /// `0.4` is a little more than it says, so `0.4 * 600000` is over 240000 by 1.3e-11.

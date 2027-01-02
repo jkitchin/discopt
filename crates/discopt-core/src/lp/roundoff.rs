@@ -188,6 +188,38 @@ pub(crate) fn finite_reach(l: f64, u: f64) -> Option<f64> {
     (r < 1e20).then_some(r)
 }
 
+/// A coefficient of a `≤` row that stands for one up to `err` away, on a column in `[l, u]`.
+///
+/// Where the column has two ends, `rhs` pays for the difference. Where it has one, the
+/// coefficient moves to the side on which the row stays valid however far the column is:
+/// `0.3333333333333333 x ≤ 1` for a third of `x` becomes `0.33333333333333326 x ≤ 1` for
+/// `x ≥ 0`, as at `x = 3e16` the first number is `0.55` off. `None` for a column without ends, on
+/// which no side is valid everywhere (#3054).
+pub(crate) fn within_err(v: f64, err: f64, (l, u): (f64, f64), rhs: &mut f64) -> Option<f64> {
+    if err == 0.0 {
+        return Some(v);
+    }
+    let (moved, end) = match (l > -1e20, u < 1e20) {
+        (true, true) => (v, l.abs().max(u.abs())),
+        (true, false) => ((v - err).next_down(), l.abs()),
+        (false, true) => ((v + err).next_up(), u.abs()),
+        (false, false) => return None,
+    };
+    let charge = (err + (moved - v).abs()) * end;
+    if charge > NEGLIGIBLE {
+        *rhs += charge;
+    }
+    Some(moved)
+}
+
+/// [`within_err`] for a `≥` row.
+pub(crate) fn within_err_ge(v: f64, err: f64, ends: (f64, f64), rhs: &mut f64) -> Option<f64> {
+    let mut le = -*rhs;
+    let v = -within_err(-v, err, ends, &mut le)?;
+    *rhs = -le;
+    Some(v)
+}
+
 /// How far an integer column's bound may lie from the integer it stands for.
 const WHOLE_TOL: f64 = 1e-6;
 

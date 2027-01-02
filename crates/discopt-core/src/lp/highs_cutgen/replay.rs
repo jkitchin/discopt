@@ -389,7 +389,9 @@ fn fixture_replays_bit_identically() {
     );
     let text = std::fs::read_to_string(path).expect("replay fixture");
     let mut s = ReplayStats::default();
+    super::transformed_lp::HIGHS_DROPS.with(|c| c.set(true));
     replay(&text, "fixture", &mut s);
+    super::transformed_lp::HIGHS_DROPS.with(|c| c.set(false));
     // §6: the replay must have exercised every stage it claims to check.
     assert!(s.records >= 200, "{s:?}");
     assert!(s.core_cuts >= 50 && s.pp_cuts >= 50, "{s:?}");

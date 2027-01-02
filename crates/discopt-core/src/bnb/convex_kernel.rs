@@ -35,7 +35,9 @@ use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::mir::separate_mir;
-use crate::lp::roundoff::{add_prod_err, finite_reach, two_prod, two_sum, NEGLIGIBLE};
+use crate::lp::roundoff::{
+    add_prod_err, finite_reach, two_prod, two_sum, within_err_ge, NEGLIGIBLE,
+};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
     primal::solve_lp_cols_scaled, solve_lp_warm_scaled_csc, LpStatus, SimplexOptions,
@@ -1123,8 +1125,9 @@ fn extend_basis(mut basis: Basis, n_total: usize) -> Basis {
 /// row entries near `1e10` the coefficients and the right-hand side round by `1e-6` of
 /// the cut's own scale, which excluded a feasible point. Once that error can exceed
 /// [`NEGLIGIBLE`] over the box, the right-hand side is relaxed by its bound. On a column
-/// with no finite bound a coefficient's error has no bound over the box either, so the
-/// cut is dropped once that coefficient is off by more than [`NEGLIGIBLE`].
+/// with no finite bound a coefficient's error has no bound over the box either: the
+/// coefficient covers it ([`within_err_ge`]), and the cut is dropped where it cannot, or
+/// where it is off by more than [`NEGLIGIBLE`].
 fn substitute_slacks(
     gc: &GomoryCut,
     rows: &[AsmRow],
@@ -1165,6 +1168,14 @@ fn substitute_slacks(
     if open_err.values().any(|&e| e > NEGLIGIBLE) {
         crate::profile::incr(crate::profile::Ctr::KernelSubstRoundingDropped);
         return None;
+    }
+    for (j, e) in open_err {
+        let v = acc.entry(j).or_insert(0.0);
+        let Some(kept) = within_err_ge(*v, e, (lo[j], hi[j]), &mut rhs_ge) else {
+            crate::profile::incr(crate::profile::Ctr::KernelSubstRoundingDropped);
+            return None;
+        };
+        *v = kept;
     }
     if n_sub > 0 {
         // The structural terms enter each coefficient's sum too.
@@ -4243,5 +4254,61 @@ mod tests {
         let (lo, mut hi) = (spec.lb.clone(), spec.ub.clone());
         assert!(!spec.tighten_dominated_columns(&lo, &mut hi));
         assert!(hi[1].is_infinite());
+    }
+
+    /// On a column without an end the coefficient of a cut covers its own rounding (#3054).
+    #[test]
+    fn cuts_keep_points_far_out() {
+        use crate::lp::highs_cutgen::large_bounds::Far;
+        let (mut gmi, mut mir, mut kept, mut worst) = (0usize, 0usize, 0usize, 0.0f64);
+        for f in Far::some(0..20_000) {
+            let cuts = separate_gomory_cols(
+                &f.sp, f.m, f.n, &f.l, &f.u, &f.b, &f.basis, &f.is_int, 1e-9, 1e7,
+            );
+            // `s <= 0` is the slack of a `>=` row, which this kernel states as a `<=` row.
+            let rows: Vec<AsmRow> = (f.rows.iter().zip(&f.b))
+                .map(|(row, &rhs)| AsmRow {
+                    cols: row.iter().map(|e| e.0).collect(),
+                    coeffs: row.iter().map(|e| e.1).collect(),
+                    rhs,
+                    is_eq: false,
+                })
+                .collect();
+            for c in &cuts {
+                gmi += 1;
+                worst = worst.max(f.misses(&c.coeffs, c.rhs));
+                if let Some(c) = substitute_slacks(c, &rows, f.ns, &f.l, &f.u) {
+                    kept += 1;
+                    let mut ge = vec![0.0; f.ns];
+                    for (&j, v) in c.cols.iter().zip(&c.coeffs) {
+                        ge[j] = -v;
+                    }
+                    worst = worst.max(f.misses(&ge, -c.rhs));
+                }
+            }
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for (i, row) in f.rows.iter().enumerate() {
+                let sign = if f.u[f.ns + i] > 0.0 { 1.0 } else { -1.0 };
+                let mut dense = vec![0.0; f.ns];
+                for &(j, v) in row {
+                    dense[j] = sign * v;
+                }
+                a.extend(dense);
+                b.push(sign * f.b[i]);
+            }
+            // As the kernel gives them, with the end that stands for none.
+            let end = |v: &[f64]| -> Vec<f64> {
+                v[..f.ns].iter().map(|v| v.clamp(-1e20, 1e20)).collect()
+            };
+            let (l, u) = (end(&f.l), end(&f.u));
+            for c in separate_mir(&a, &b, &l, &u, &f.is_int, &f.x, 1e-9, 1e7) {
+                mir += 1;
+                let ge: Vec<f64> = c.coeffs.iter().map(|v| -v).collect();
+                worst = worst.max(f.misses(&ge, -c.rhs));
+            }
+        }
+        eprintln!("{gmi} Gomory cuts, {kept} over structurals, {mir} MIR, worst {worst:e}");
+        assert!(gmi > 200 && kept > 200 && mir > 50, "{gmi} {kept} {mir}");
+        assert!(worst <= 1e-9, "a cut is {worst:e} too strong");
     }
 }

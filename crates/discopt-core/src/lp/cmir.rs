@@ -55,7 +55,7 @@
 use std::collections::BTreeMap;
 
 use super::gomory::GomoryCut;
-use super::roundoff::whole_bounds;
+use super::roundoff::{add_prod_err, finite_reach, whole_bounds, within_err};
 use super::simplex::sparse::SparseCols;
 
 /// The LP layer's unbounded sentinel; bounds are tested against it, never products.
@@ -225,6 +225,11 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Whether column `j` has no finite range.
+    fn is_open(&self, j: usize) -> bool {
+        finite_reach(self.l[j], self.u[j]).is_none()
+    }
+
     /// The closest bound of continuous `j` at the LP point: `(distance, substitution)`.
     /// Ties prefer a variable bound (it carries the integer information). `None` when
     /// the column has no finite bound of any kind.
@@ -351,6 +356,8 @@ struct Cut {
     coef: BTreeMap<usize, f64>,
     rhs: f64,
     efficacy: f64,
+    /// The most a coefficient moves when one of the row's moves by 1.
+    steep: f64,
 }
 
 /// One integer term of the substituted row: column, complemented?, coefficient on
@@ -364,7 +371,15 @@ struct IntTerm {
 }
 
 /// c-MIR on one aggregated row `sum coef_j z_j <= rhs`.
-fn cmir_row(ctx: &Ctx<'_>, coef: &BTreeMap<usize, f64>, rhs: f64) -> Option<Cut> {
+///
+/// `lost[j]` is by how much the coefficient of a column without a finite range may be off.
+fn cmir_row(
+    ctx: &Ctx<'_>,
+    coef: &BTreeMap<usize, f64>,
+    rhs: f64,
+    lost: &BTreeMap<usize, f64>,
+) -> Option<Cut> {
+    let mut lost = lost.clone();
     let (l, u, x) = (ctx.l, ctx.u, ctx.x);
     let mut icoef: BTreeMap<usize, f64> = BTreeMap::new();
     let mut conts: Vec<(usize, Sub, f64)> = Vec::new();
@@ -391,11 +406,17 @@ fn cmir_row(ctx: &Ctx<'_>, coef: &BTreeMap<usize, f64>, rhs: f64) -> Option<Cut>
             Sub::Vlb(vb) => {
                 rhs2 -= aj * vb.beta;
                 *icoef.entry(vb.k).or_insert(0.0) += aj * vb.m;
+                if ctx.is_open(vb.k) {
+                    *lost.entry(vb.k).or_insert(0.0) += 2.0 * f64::EPSILON * (aj * vb.m).abs();
+                }
                 conts.push((j, sub, aj));
             }
             Sub::Vub(vb) => {
                 rhs2 -= aj * vb.beta;
                 *icoef.entry(vb.k).or_insert(0.0) += aj * vb.m;
+                if ctx.is_open(vb.k) {
+                    *lost.entry(vb.k).or_insert(0.0) += 2.0 * f64::EPSILON * (aj * vb.m).abs();
+                }
                 conts.push((j, sub, -aj));
             }
         }
@@ -442,10 +463,24 @@ fn cmir_row(ctx: &Ctx<'_>, coef: &BTreeMap<usize, f64>, rhs: f64) -> Option<Cut>
     } else {
         cmir_row_legacy(ctx, &ints, &conts, rhs2)
     };
-    match (mir, lifted) {
+    let mut cut = match (mir, lifted) {
         (Some(a), Some(b)) => Some(if b.efficacy > a.efficacy { b } else { a }),
         (a, b) => a.or(b),
+    }?;
+    // The cut's own sums, on the columns where no right-hand side pays for them (#3054).
+    for &j in cut.coef.keys().filter(|&&j| ctx.is_open(j)) {
+        let row = coef.get(&j).map_or(0.0, |v| v.abs());
+        *lost.entry(j).or_insert(0.0) += 8.0 * f64::EPSILON * row;
     }
+    for (&j, &err) in &lost {
+        let v = cut.coef.get(&j).copied().unwrap_or(0.0);
+        let err = err * cut.steep + 8.0 * f64::EPSILON * v.abs();
+        let kept = within_err(v, err, (l[j], u[j]), &mut cut.rhs)?;
+        if kept != 0.0 {
+            cut.coef.insert(j, kept);
+        }
+    }
+    Some(cut)
 }
 
 /// The pre-W4 delta selection (the first `MAX_DELTAS` integer coefficients by index).
@@ -837,6 +872,7 @@ fn lifted_mic_cut(
         coef: out,
         rhs: rx,
         efficacy,
+        steep: f,
     })
 }
 
@@ -1082,10 +1118,12 @@ fn try_delta(
         return;
     }
     rx += RHS_SAFETY * (1.0 + mag);
+    let mut scale = 1.0;
     if highs_cmir_enabled() {
         // HiGHS scales every cut (`postprocessCut`); a power of two keeps it exact.
         let f = (2.0f64).powi(-(max_c.log2().round() as i32));
         if f.is_finite() && f > 0.0 {
+            scale = f;
             for v in out.values_mut() {
                 *v *= f;
             }
@@ -1100,6 +1138,7 @@ fn try_delta(
             coef: out,
             rhs: rx,
             efficacy,
+            steep: delta * scale / (1.0 - f0),
         });
     }
 }
@@ -1289,11 +1328,12 @@ pub fn separate_cmir_csc(
         }
         for sign in [1.0f64, -1.0] {
             let mut cur: BTreeMap<usize, f64> = nz.iter().map(|&(j, v)| (j, sign * v)).collect();
+            let mut lost: BTreeMap<usize, f64> = BTreeMap::new();
             let mut crhs = sign * b[i];
             let mut used = vec![i];
             let mut row_best: Option<Cut> = None;
             for level in 0..=max_aggr {
-                if let Some(c) = cmir_row(&ctx, &cur, crhs) {
+                if let Some(c) = cmir_row(&ctx, &cur, crhs, &lost) {
                     if row_best.as_ref().is_none_or(|b| c.efficacy > b.efficacy) {
                         row_best = Some(c);
                     }
@@ -1338,11 +1378,17 @@ pub fn separate_cmir_csc(
                 };
                 let Some((r2, lam)) = pick else { break };
                 for &(c, v) in &rows[r2] {
-                    *cur.entry(c).or_insert(0.0) += lam * v;
+                    let err = add_prod_err(cur.entry(c).or_insert(0.0), lam, v);
+                    if err != 0.0 && ctx.is_open(c) {
+                        *lost.entry(c).or_insert(0.0) += err;
+                    }
                 }
-                // The eliminated column cancels by construction; the other entries
-                // keep their exact (rounded) sums, zeros included only if exact.
-                cur.remove(&j);
+                // The eliminated column cancels by construction, but for its rounding; the
+                // other entries keep their exact (rounded) sums, zeros included only if exact.
+                let rest = cur.remove(&j).unwrap_or(0.0).abs();
+                if rest != 0.0 && ctx.is_open(j) {
+                    *lost.entry(j).or_insert(0.0) += rest;
+                }
                 cur.retain(|_, v| *v != 0.0);
                 crhs += lam * b[r2];
                 used.push(r2);
@@ -2149,11 +2195,18 @@ pub fn separate_tableau_cmir_csc(
             wfull[r] = wr;
         }
         let mut coef: BTreeMap<usize, f64> = BTreeMap::new();
+        let mut lost: BTreeMap<usize, f64> = BTreeMap::new();
         let (mut amax, mut amin) = (0.0f64, f64::INFINITY);
         for j in 0..n {
-            let mut s = 0.0;
+            let (mut s, mut err) = (0.0, 0.0);
             for idx in col_ptr[j]..col_ptr[j + 1] {
-                s += wfull[row_idx[idx]] * vals[idx];
+                err += add_prod_err(&mut s, wfull[row_idx[idx]], vals[idx]);
+            }
+            if s.abs() <= 1e-9 {
+                err += s.abs();
+            }
+            if err != 0.0 && ctx.is_open(j) {
+                lost.insert(j, err);
             }
             if s.abs() > 1e-9 {
                 coef.insert(j, s);
@@ -2168,7 +2221,7 @@ pub fn separate_tableau_cmir_csc(
         let before = found.len();
         for sign in [1.0f64, -1.0] {
             let cur: BTreeMap<usize, f64> = coef.iter().map(|(&j, &v)| (j, sign * v)).collect();
-            if let Some(c) = cmir_row(&ctx, &cur, sign * rhs) {
+            if let Some(c) = cmir_row(&ctx, &cur, sign * rhs, &lost) {
                 found.push(c);
             }
         }

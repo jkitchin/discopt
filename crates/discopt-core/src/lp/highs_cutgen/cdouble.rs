@@ -67,7 +67,43 @@ pub const ROUNDING_DROPPED: f64 = f64::EPSILON * EXACT_ABOVE;
 /// Below this magnitude an `f64`'s rounding is at most [`ROUNDING_DROPPED`].
 const EXACT_ABOVE: f64 = 4096.0;
 
+/// The share of a sum that its 106 bits do not hold.
+const SAME: f64 = 1e-30;
+
+/// A range from which on a coefficient is rounded to the side that keeps its `≤` row valid, and
+/// not to the nearest number with the error paid for by the right-hand side. Over a range without
+/// end nothing pays for it: `0.3333333333333333` for a third is short by `1.9e-17`, and that is 1
+/// where the column is at `5e16` (#3054).
+const WIDE: f64 = 1e9;
+
+/// Whether a column with this range is rounded by [`CDouble::at_most`].
+pub(super) fn is_wide(range: f64) -> bool {
+    !highs_drops() && range > WIDE
+}
+
 impl CDouble {
+    /// The largest `f64` up to this value: what stands for it as a coefficient of a `≤` row on a
+    /// column that is 0 or more. A difference in the last of the 106 bits is none.
+    pub(super) fn at_most(self) -> f64 {
+        let v = self.to_f64();
+        let over = -(self - v).to_f64();
+        if over > SAME * v.abs() {
+            v.next_down()
+        } else {
+            v
+        }
+    }
+
+    /// The largest whole number up to this value, by the same measure.
+    pub(super) fn whole_part(self) -> f64 {
+        let whole = self.to_f64().floor();
+        let over = -(self - whole).to_f64();
+        if over > SAME * whole.abs() {
+            whole - 1.0
+        } else {
+            whole
+        }
+    }
     /// `a * b`: exact where the product's rounding can matter, HiGHS's `f64` product below
     /// ([`EXACT_ABOVE`]), so the port's bits are HiGHS's wherever the difference is nil.
     #[inline(always)]

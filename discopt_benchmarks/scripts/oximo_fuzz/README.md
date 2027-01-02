@@ -46,6 +46,9 @@ The models have an evaluator of their own here, written apart from oximo's and d
 wrong objective, a bound beyond a feasible point's value, `Infeasible` for a model that has a
 point, `Optimal` with a gap, a panic, an error that is no refusal, a solve far past its limit.
 The points come from the generator, all solvers, sampling and a walk downhill from the best.
+They may miss a row by 1e-14 of its side. Where a row sets `x^2`, that is worth 1e-7 in `x`, so a
+point counts against a bound only if it is still better where small moves make the miss least. If
+it is not, the finding is soft.
 
 **Soft** findings need a look: another answer than SCIP or HiGHS has, no answer where they have one,
 a refusal by name, and multipliers that miss the first-order conditions by more than 1 %. The
@@ -98,3 +101,5 @@ and again.
 - The multiplier of a bound could be that of a column the solver adds for `|x|`: 92.7 for 0 in
   `min x |x|` at 0.
 - `Model::solve_pool` applied the time limit to each solution, not to all of them.
+- A bound of a box could be cut because of the last digit of a number in an equality, and the
+  optimum with it: -3.9088 was proved for a model whose optimum is -3.9390.

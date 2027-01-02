@@ -15,7 +15,7 @@
 //! Transformed column space: structural columns `0..num_cols`, then one slack per
 //! LP row at `num_cols + row`.
 
-use super::cdouble::{CDouble, ROUNDING_DROPPED};
+use super::cdouble::{is_wide, CDouble, ROUNDING_DROPPED};
 use super::integers::nearest_integer;
 use super::sparse_vec::SparseVectorSum;
 
@@ -145,45 +145,90 @@ pub struct TransformedLp {
 /// `postprocessCut` already relaxes by the bound for its drops; this applies the same
 /// rule to the three that did not. Under `cfg(test)`, [`HIGHS_DROPS`] restores HiGHS's
 /// behaviour so the bit-identical replays of HiGHS dumps keep checking everything else.
-pub(crate) fn drop_with_bound(ctx: &dyn TlContext, col: i32, val: f64, rhs: &mut CDouble) -> bool {
+///
+/// `rest` is what `val` leaves out of the coefficient.
+pub(crate) fn drop_with_bound(
+    ctx: &dyn TlContext,
+    col: i32,
+    val: f64,
+    rest: f64,
+    rhs: &mut CDouble,
+) -> bool {
     #[cfg(test)]
     if HIGHS_DROPS.with(|c| c.get()) {
         return true;
     }
-    let so = ctx.num_cols() as i32;
-    let (lb, ub) = if col < so {
-        (ctx.col_lower(col), ctx.col_upper(col))
-    } else {
-        (ctx.slack_lower(col - so), ctx.slack_upper(col - so))
-    };
+    let (lb, ub) = bounds_of(ctx, col);
     let bound = if val > 0.0 { lb } else { ub };
     // Infinite in either convention (`f64::INFINITY` or the engine's 1e20 sentinel).
     if !bound.is_finite() || bound.abs() >= 1e20 {
         return false;
     }
     *rhs -= CDouble::prod(val, bound);
+    relax_for_rest(rest, bound, rhs);
     true
 }
 
 /// Relax `rhs` of a `≤` row for the part `rest` of `col`'s coefficient that the row's `f64`
 /// leaves out, as [`drop_with_bound`] does for a dropped term, where that comes to more than
 /// [`ROUNDING_DROPPED`]. A large bound makes the last bit of a coefficient matter, and so does
-/// a big-M coefficient on a switch. Where the bound on its side is infinite nothing is done:
-/// `rest` is then a relative `1e-16` of a term that is itself unbounded.
-pub(crate) fn relax_for_rest(ctx: &dyn TlContext, col: i32, rest: f64, rhs: &mut CDouble) {
-    if rest == 0.0 || highs_drops() {
-        return;
-    }
-    let so = ctx.num_cols() as i32;
-    let bound = match (rest > 0.0, col < so) {
-        (true, true) => ctx.col_lower(col),
-        (true, false) => ctx.slack_lower(col - so),
-        (false, true) => ctx.col_upper(col),
-        (false, false) => ctx.slack_upper(col - so),
-    };
-    if bound.abs() < 1e20 && (rest * bound).abs() > ROUNDING_DROPPED {
+/// a big-M coefficient on a switch. Where the bound on its side is infinite the coefficient has
+/// to be another one ([`rounded_for`]).
+fn relax_for_rest(rest: f64, bound: f64, rhs: &mut CDouble) {
+    if (rest * bound).abs() > ROUNDING_DROPPED && !highs_drops() {
         *rhs -= rest * bound;
     }
+}
+
+/// The bounds of `col`, a structural column or a slack.
+fn bounds_of(ctx: &dyn TlContext, col: i32) -> (f64, f64) {
+    let so = ctx.num_cols() as i32;
+    if col < so {
+        (ctx.col_lower(col), ctx.col_upper(col))
+    } else {
+        (ctx.slack_lower(col - so), ctx.slack_upper(col - so))
+    }
+}
+
+/// The `f64` that stands for the coefficient `val + rest` of a column between `lb` and `ub` in a
+/// `≤` row, `val` being the nearest one.
+///
+/// What it is off by is paid for by `rhs`, by the bound on its side. Where that is infinite the
+/// next number on the other side stands there: `0.3 x` for `(0.3 - 1e-17) x` is too much for all
+/// `x` from some point on, and one rounding less is not. `None` for a column without bounds, on
+/// which either is too much somewhere (#3054; HiGHS takes `val` in all of these cases).
+fn rounded_for((lb, ub): (f64, f64), val: f64, rest: f64, rhs: &mut CDouble) -> Option<f64> {
+    if rest == 0.0 || highs_drops() {
+        return Some(val);
+    }
+    let finite = |b: f64| b.abs() < 1e20;
+    let side = |rest: f64| if rest > 0.0 { lb } else { ub };
+    if finite(side(rest)) {
+        relax_for_rest(rest, side(rest), rhs);
+        return Some(val);
+    }
+    let next = if rest > 0.0 {
+        val.next_up()
+    } else {
+        val.next_down()
+    };
+    let over = (val - next) + rest;
+    if over * rest > 0.0 || !finite(side(-rest)) {
+        return None;
+    }
+    relax_for_rest(over, side(-rest), rhs);
+    Some(next)
+}
+
+/// [`rounded_for`] with the bounds of `col`.
+pub(crate) fn rounded_on(
+    ctx: &dyn TlContext,
+    col: i32,
+    val: f64,
+    rest: f64,
+    rhs: &mut CDouble,
+) -> Option<f64> {
+    rounded_for(bounds_of(ctx, col), val, rest, rhs)
 }
 
 #[cfg(test)]
@@ -808,8 +853,7 @@ impl TransformedLp {
                 if v.abs() > smv {
                     return false;
                 }
-                if drop_with_bound(ctx, col, v, &mut tmp_rhs) {
-                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
+                if drop_with_bound(ctx, col, v, rest, &mut tmp_rhs) {
                     return true;
                 }
                 undroppable = true;
@@ -821,14 +865,21 @@ impl TransformedLp {
             }
             inds = self.vectorsum.nonzeros().to_vec();
             num_nz = inds.len();
-            vals = inds
+            let rounded: Option<Vec<f64>> = inds
                 .iter()
                 .map(|&k| {
-                    relax_for_rest(ctx, k, self.vectorsum.rest(k), &mut tmp_rhs);
-                    self.vectorsum.value(k)
+                    let (lb, ub) = (get_lb(k), get_ub(k));
+                    // A column over its variable bound stands there as the distance from it.
+                    let ends = match self.bound_types[k as usize] {
+                        BoundType::SimpleLb | BoundType::SimpleUb => (lb, ub),
+                        BoundType::VariableLb | BoundType::VariableUb => (0.0, ub - lb),
+                    };
+                    let (val, rest) = (self.vectorsum.value(k), self.vectorsum.rest(k));
+                    rounded_for(ends, val, rest, &mut tmp_rhs)
                 })
                 .collect();
             self.vectorsum.clear();
+            vals = rounded?;
         } else {
             vals.truncate(num_nz);
             inds.truncate(num_nz);
@@ -905,6 +956,9 @@ impl TransformedLp {
     /// `coef_err` bounds the relative error of `vals_in` (0 when they are exact). Shifting a
     /// column back by `s` turns it into an error `coef_err |val s|` of the right-hand side,
     /// which is relaxed by it where it can matter ([`ROUNDING_DROPPED`]; HiGHS leaves it).
+    /// On a column with a wide range ([`is_wide`]) the coefficient is taken to be less by it.
+    /// There `wide_err` bounds the error, and it is 0 where each is rounded to that side already.
+    #[allow(clippy::too_many_arguments)]
     pub fn untransform(
         &mut self,
         ctx: &dyn TlContext,
@@ -913,6 +967,7 @@ impl TransformedLp {
         rhs: CDouble,
         integral: bool,
         coef_err: f64,
+        wide_err: f64,
     ) -> Option<(Vec<i32>, Vec<f64>, CDouble)> {
         ctx.begin_call();
         let mut tmp_rhs = rhs;
@@ -926,6 +981,12 @@ impl TransformedLp {
             }
             let col = inds[i];
             let c = col as usize;
+            if wide_err > 0.0 {
+                let (lb, ub) = bounds_of(ctx, col);
+                if is_wide(ub - lb) {
+                    vals[i] = (vals[i] - 2.0 * wide_err * vals[i].abs()).next_down();
+                }
+            }
             match self.bound_types[c] {
                 BoundType::VariableLb => {
                     let (vc, vb) = self.best_vlb[c];
@@ -999,20 +1060,16 @@ impl TransformedLp {
                     // bound) carried 0.02 of activity and the cut cut off a verified
                     // feasible point. Relax by the bound like the band below, and keep
                     // the term when that bound is infinite.
-                    if !drop_with_bound(ctx, col, val, &mut tmp_rhs) {
-                        return false;
-                    }
-                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
-                    return true;
+                    return drop_with_bound(ctx, col, val, rest, &mut tmp_rhs);
                 }
                 if absval <= feastol {
-                    relax_for_rest(ctx, col, rest, &mut tmp_rhs);
                     if val > 0.0 {
                         let l = ctx.col_lower(col);
                         if l == -INF {
                             abort = true;
                         } else {
                             tmp_rhs -= CDouble::prod(val, l);
+                            relax_for_rest(rest, l, &mut tmp_rhs);
                         }
                     } else {
                         let u = ctx.col_upper(col);
@@ -1020,6 +1077,7 @@ impl TransformedLp {
                             abort = true;
                         } else {
                             tmp_rhs -= CDouble::prod(val, u);
+                            relax_for_rest(rest, u, &mut tmp_rhs);
                         }
                     }
                     return true;
@@ -1032,22 +1090,22 @@ impl TransformedLp {
             }
         }
         let out_inds = self.vectorsum.nonzeros().to_vec();
-        let out_vals: Vec<f64> = if integral {
+        let out_vals: Option<Vec<f64>> = if integral {
             out_inds
                 .iter()
-                .map(|&k| self.vectorsum.value(k).round())
+                .map(|&k| Some(self.vectorsum.value(k).round()))
                 .collect()
         } else {
             out_inds
                 .iter()
                 .map(|&k| {
-                    relax_for_rest(ctx, k, self.vectorsum.rest(k), &mut tmp_rhs);
-                    self.vectorsum.value(k)
+                    let (val, rest) = (self.vectorsum.value(k), self.vectorsum.rest(k));
+                    rounded_on(ctx, k, val, rest, &mut tmp_rhs)
                 })
                 .collect()
         };
         self.vectorsum.clear();
-        Some((out_inds, out_vals, tmp_rhs.handed_on()))
+        Some((out_inds, out_vals?, tmp_rhs.handed_on()))
     }
 }
 
@@ -1190,7 +1248,7 @@ mod drop_soundness {
             .transform(&m, 1e-9, vec![0, 1], vec![TINY, -1.0], -0.01, false, false)
             .expect("the row transforms");
         let (inds, vals, rhs) = tl
-            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0)
+            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0, 0.0)
             .expect("the row untransforms");
         (activity(&m, &inds, &vals), rhs.to_f64())
     }
@@ -1283,7 +1341,7 @@ mod narrow_column_soundness {
             .transform(&m, 1e-9, vec![0, 1], vec![coef, Y_COEF], rhs, false, false)
             .expect("the row transforms");
         let (inds, vals, rhs) = tl
-            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0)
+            .untransform(&m, &row.inds, &row.vals, row.rhs, false, 0.0, 0.0)
             .expect("the row untransforms");
         HIGHS_DROPS.with(|c| c.set(false));
         assert!(!inds.contains(&0), "the narrow column is substituted out");

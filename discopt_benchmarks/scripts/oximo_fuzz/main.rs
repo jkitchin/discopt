@@ -284,6 +284,42 @@ fn evidence(spec: &Spec, seen: &[Vec<f64>], seed: u64) -> Vec<Vec<f64>> {
     out
 }
 
+/// Whether `x` is still `better` where its rows are missed the least.
+///
+/// A miss within [`STRICT`] can be worth much. Where `x^2 = 5e-16` is what a row leaves, 2.2e-8 is
+/// right and 3e-7 misses the row by 9e-14, which is 9e-15 of a side of 10. A bound of -4e-8 on
+/// `-x` is not wrong then. So each variable in turn is the first to move, by 1e-6 at most, to
+/// where the miss is least. One of the ways that end at the least of all, or at a rounding, must
+/// keep what makes `x` better. A point that no move improves counts as it is.
+fn better_on_its_rows(spec: &Spec, x: &[f64], better: &dyn Fn(&[f64]) -> bool) -> bool {
+    let n = x.len();
+    let way = |first: usize| {
+        let (mut at, mut miss) = (x.to_vec(), spec.violation(x, true));
+        for k in (0..n).map(|j| (first + j) % n) {
+            if spec.vars[k].kind.is_whole() {
+                continue;
+            }
+            let mut step = 1e-6 * x[k].abs().max(1.0);
+            for _ in 0..45 {
+                for by in [step, -step] {
+                    let mut y = at.clone();
+                    y[k] += by;
+                    let v = spec.violation(&y, true);
+                    if v < miss {
+                        (at, miss) = (y, v);
+                    }
+                }
+                step *= 0.5;
+            }
+        }
+        (miss, at)
+    };
+    let ways: Vec<(f64, Vec<f64>)> = (0..n).map(way).collect();
+    let least = ways.iter().map(|w| w.0).fold(f64::INFINITY, f64::min);
+    let least = least.max(4.0 * f64::EPSILON);
+    ways.iter().any(|(miss, y)| *miss <= least && better(y))
+}
+
 /// Check what one solver claims.
 fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut Vec<Finding>) {
     let sign = if spec.maximize { -1.0 } else { 1.0 };
@@ -370,16 +406,19 @@ fn audit(spec: &Spec, c: &Claim, gaps: (f64, f64), proof: &[Vec<f64>], out: &mut
                 format!("{x:?} is feasible, off by {worst:e}"),
             );
         }
-        let best = proof
-            .iter()
-            .map(|x| sign * spec.objective.at(x))
-            .fold(f64::INFINITY, f64::min);
         if let Some(b) = c.bound {
-            if sign * b > best + 1e-7 * best.abs().max(1.0) {
-                hard(
-                    "false bound",
-                    format!("{b}, but a point has {}", sign * best),
-                );
+            let value = |x: &[f64]| sign * spec.objective.at(x);
+            let better = |x: &[f64]| sign * b > value(x) + 1e-7 * value(x).abs().max(1.0);
+            let mut beyond: Vec<&Vec<f64>> = proof.iter().filter(|x| better(x)).collect();
+            beyond.sort_by(|x, y| value(x).total_cmp(&value(y)));
+            let holds = beyond.iter().find(|x| better_on_its_rows(spec, x, &better));
+            let (weight, kind) = match holds {
+                Some(_) => (Weight::Hard, "false bound"),
+                None => (Weight::Soft, "bound beyond a point off its rows"),
+            };
+            if let Some(x) = holds.or(beyond.first()) {
+                let text = format!("{b}, but a point has {}", sign * value(x));
+                out.push((weight, kind.into(), text));
             }
         }
     }

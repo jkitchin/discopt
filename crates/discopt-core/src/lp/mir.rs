@@ -38,7 +38,7 @@
 //! of the scaling, the complementation choice, or the (interior) point it was
 //! separated at, so soundness is independent of the relaxation solver.
 
-use super::roundoff::{finite_reach, whole_bounds, Sum, NEGLIGIBLE};
+use super::roundoff::{finite_reach, whole_bounds, within_err, Sum, NEGLIGIBLE};
 
 /// A separated MIR cut `coeffs · x ≤ rhs` over the structural variables.
 pub struct MirCut {
@@ -199,6 +199,13 @@ fn mir_under_substitution(
             gmag += g[j].abs() * reach(j).max(at.abs());
         }
         rhs = s.hi + 4.0 * f64::EPSILON * gmag;
+    }
+
+    // The MIR function rises by at most `1 / (1 - f)` per unit of a scaled coefficient.
+    let steep = 1.0 / (1.0 - (b_ref * d - r));
+    for j in (0..n).filter(|&j| g[j] != 0.0 && finite_reach(l[j], u[j]).is_none()) {
+        let err = 4.0 * f64::EPSILON * (a_scaled[j].abs() * steep + g[j].abs());
+        coeffs[j] = within_err(coeffs[j], err, (l[j], u[j]), &mut rhs)?;
     }
 
     let max_c = coeffs.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));

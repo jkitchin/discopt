@@ -799,7 +799,7 @@ pub(crate) fn replay(text: &str, tag: &str, s: &mut TlStats) {
                 s.ut += 1;
                 let got =
                     lv.tl
-                        .untransform(&lv.ctx, &inds, &vals, CDouble::new(rhs), integral, 0.0);
+                        .untransform(&lv.ctx, &inds, &vals, CDouble::new(rhs), integral, 0.0, 0.0);
                 let mut bad = Vec::new();
                 if out[1] == "1" {
                     let w_rhs = hx(kv(&out, "rhs"));

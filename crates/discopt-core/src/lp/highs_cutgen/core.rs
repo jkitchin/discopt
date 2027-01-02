@@ -20,7 +20,7 @@
 //! here each buffer is an owned `Vec` truncated to `rowlen`, which is equivalent
 //! because HiGHS never reads past `rowlen`.
 
-use super::cdouble::{CDouble, ROUNDING_DROPPED};
+use super::cdouble::{is_wide, CDouble, ROUNDING_DROPPED};
 use super::domain::OpenNodeCounts;
 use super::integers::{frexp_exp, integral_scale, is_integral, nearest_integer};
 use super::random::{hash_pair_i32, HighsRandom};
@@ -118,6 +118,8 @@ pub struct CutGenCore {
     integral_coefficients: bool,
     /// See [`CutGenCore::coef_err`].
     coef_err: f64,
+    /// See [`CutGenCore::wide_err`].
+    wide_err: f64,
     rowlen: usize,
     initial_scale: f64,
     integerinds: Vec<usize>,
@@ -234,6 +236,7 @@ impl CutGenCore {
             integral_support: false,
             integral_coefficients: false,
             coef_err: 0.0,
+            wide_err: 0.0,
             rowlen: 0,
             initial_scale: 1.0,
             integerinds: Vec::new(),
@@ -270,6 +273,12 @@ impl CutGenCore {
     /// `1e-14` of an integer for that integer.
     pub fn coef_err(&self) -> f64 {
         self.coef_err
+    }
+
+    /// The same for the columns with a wide range ([`is_wide`]), by how much a coefficient may be
+    /// too large. `0` for c-MIR, which rounds those down.
+    pub fn wide_err(&self) -> f64 {
+        self.wide_err
     }
 
     // ---------------------------------------------------------------- helpers
@@ -1201,24 +1210,36 @@ impl CutGenCore {
         }
         let oneoveroneminusf0 = 1.0 / (1.0 - f0);
 
-        self.rhs = CDouble::prod(downrhs, bestdelta);
+        // The cut is one of whole numbers times `bestdelta`. Where a column has a wide range, a
+        // product that is rounded is no longer that one.
+        let times = match self.is_whole_mir(scale, f0) {
+            true => 1.0,
+            false => bestdelta,
+        };
+        self.rhs = CDouble::prod(downrhs, times);
         self.coef_err = f64::EPSILON;
+        self.wide_err = 0.0;
         self.integral_support = true;
         self.integral_coefficients = false;
         for j in 0..self.rowlen {
             if self.vals[j] == 0.0 {
                 continue;
             }
+            let wide = is_wide(self.upper[j]);
             if self.isintegral[j] == 0 {
                 if self.vals[j] > 0.0 {
                     self.vals[j] = 0.0;
                 } else {
-                    self.vals[j] = (self.vals[j] * oneoveroneminusf0).to_f64();
+                    let v = self.vals[j] * oneoveroneminusf0;
+                    self.vals[j] = if wide { v.at_most() } else { v.to_f64() };
                     self.integral_support = false;
                 }
             } else {
                 let scalaj = scale * self.vals[j];
-                let downaj = (scalaj + K_HIGHS_TINY).to_f64().floor();
+                let downaj = match wide {
+                    true => scalaj.whole_part(),
+                    false => (scalaj + K_HIGHS_TINY).to_f64().floor(),
+                };
                 let fj = scalaj - downaj;
                 let mut aj = CDouble::new(downaj);
                 if fj > f0 {
@@ -1228,10 +1249,29 @@ impl CutGenCore {
                     let over = (-fj * oneoveroneminusf0).to_f64() / downaj.abs().max(1.0);
                     self.coef_err = self.coef_err.max(over + f64::EPSILON);
                 }
-                self.vals[j] = (aj * bestdelta).to_f64();
+                let v = aj * times;
+                self.vals[j] = if wide { v.at_most() } else { v.to_f64() };
             }
         }
         true
+    }
+
+    /// Whether some column has a wide range and the c-MIR cut of the row at `scale`, with the
+    /// fraction `f0` of its side, has whole coefficients only.
+    fn is_whole_mir(&self, scale: CDouble, f0: CDouble) -> bool {
+        let kept = || (0..self.rowlen).filter(|&j| self.vals[j] != 0.0);
+        kept().any(|j| is_wide(self.upper[j]))
+            && kept().all(|j| {
+                if self.isintegral[j] == 0 {
+                    return self.vals[j] > 0.0;
+                }
+                let scaled = scale * self.vals[j];
+                let down = match is_wide(self.upper[j]) {
+                    true => scaled.whole_part(),
+                    false => (scaled + K_HIGHS_TINY).to_f64().floor(),
+                };
+                scaled - down <= f0
+            })
     }
 
     // ------------------------------------------------------------ try / main
@@ -1317,6 +1357,7 @@ impl CutGenCore {
             self.integral_support = save_integral_support;
             self.integral_coefficients = save_integral_coefficients;
             self.coef_err = save_coef_err;
+            self.wide_err = save_coef_err;
             true
         } else {
             false
@@ -1482,6 +1523,14 @@ impl CutGenCore {
             Some(nodes),
         ) {
             return None;
+        }
+        if self.wide_err > 0.0 {
+            for i in 0..self.rowlen {
+                if is_wide(self.upper[i]) {
+                    let v = self.vals[i];
+                    self.vals[i] = (v - 2.0 * self.wide_err * v.abs()).next_down();
+                }
+            }
         }
         if !self.complementation.is_empty() {
             // As in `TransformedLp::untransform`: the coefficients' error times the shifts.

@@ -122,7 +122,7 @@ fn solve_hooked(
     let told = debug::search("linear", model, false);
     told.values(milp.sign, 0.0);
     let answer = check.and_then(|check| {
-        let check = check.switched(opts.switched);
+        let check = check.switched(opts.switched).together(opts.together);
         // Nothing is cut off from a linear program but by its own rows.
         let caller = (Asking::of(model).filter(|_| !milp.integer.is_empty()))
             .map(|asking| ForCaller(asking.valued(milp.sign, 0.0)));
@@ -193,7 +193,7 @@ impl<'a> Judged<'a> {
             integer: &milp.integer,
             sign: milp.sign,
             kept: Mutex::new(Kept {
-                check: check.switched(opts.switched),
+                check: check.switched(opts.switched).together(opts.together),
                 best: None,
             }),
         })
@@ -580,6 +580,21 @@ struct Aim {
 const HOOK_ROUNDS: usize = 2;
 const HOOK_ROWS: usize = 500;
 
+/// `deadline`, or a twentieth of the time from now, for what has to be known of an answer.
+fn a_little_more(opts: &SolveOptions, deadline: Option<Instant>) -> Option<Instant> {
+    let more = opts.time_limit? / 20;
+    let more = Instant::now().checked_add(more.min(Duration::from_millis(500)));
+    deadline.max(more)
+}
+
+/// Whether the objective of `model`, a linear one, falls without end if the model has a point.
+/// This is decided in exact arithmetic, and `false` too where it is not.
+pub(crate) fn falls_without_end(model: &ModelRepr, opts: &SolveOptions) -> bool {
+    let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
+    let milp = Milp::new(model).and_then(Result::ok);
+    milp.is_some_and(|milp| matches!(milp.far(None, deadline), Far::Falls(_)))
+}
+
 fn left(deadline: Option<Instant>) -> Option<Duration> {
     deadline.map(|d| d.saturating_duration_since(Instant::now()))
 }
@@ -877,6 +892,9 @@ impl Milp {
                         let bound = program.exact_bound(&r.basis, deadline).ok()?;
                         closes(bound)
                     })?;
+                if !(answer.x.as_ref()).is_some_and(|x| check.stands(x, value - bound.min(value))) {
+                    return None; // the value hangs on rounding: `solve` has other points
+                }
                 answer.status = SolveStatus::Optimal;
                 answer.bound = Some(self.sign * bound.min(value));
                 answer.root_bound = answer.bound;
@@ -1147,6 +1165,16 @@ impl Milp {
                 }
                 Far::Unknown => answer.warning = Some(UNCHECKED_END),
                 Far::Ends => {}
+            }
+        } else if bound.is_finite() && !infeasible && hooks.points.is_none() {
+            // And so is one that a limit left on the way.
+            if let Far::Falls(_) = self.far(None, a_little_more(opts, deadline)) {
+                answer.status = match best {
+                    Some(_) => SolveStatus::Unbounded,
+                    None => SolveStatus::InfeasibleOrUnbounded,
+                };
+                bound = f64::NEG_INFINITY;
+                answer.root_bound = None;
             }
         }
         answer.objective = best.as_ref().map(|p| p.objective);
