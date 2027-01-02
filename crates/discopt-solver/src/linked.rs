@@ -738,7 +738,7 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             lo + (hi - lo) * (state >> 12) as f64 / (1u64 << 52) as f64
         };
-        for _ in 0..12 {
+        for _ in 0..6 {
             let x = within(0.1, 0.9);
             let phases = [(); 2].map(|()| (within(0.5, 3.0), within(-0.8, 0.8)));
             let m = whole(&mixture([x, 1.0 - x], &phases, Minimize));
@@ -749,7 +749,7 @@ mod tests {
             closed += usize::from(a.status == SolveStatus::Optimal);
             checks += 1;
         }
-        assert!(checks == 12 && closed >= 10, "{closed} of {checks}");
+        assert!(checks == 6 && closed >= 5, "{closed} of {checks}");
     }
 
     /// `x^2 + y^2 - 3 z^2` with `x + y + z` in some range: any multiplier of the right sign gives

@@ -5120,7 +5120,13 @@ mod tests {
             assert!(lines.lock().unwrap().iter().any(milp), "{name}");
 
             lines.lock().unwrap().clear();
-            opts.extra.relaxation_milp = false;
+            // Nor does it run where the search is not to depend on the clock: its time is a
+            // share of the tree's (tspn10 ended with two values under load).
+            (opts.deterministic, opts.time_limit) = (true, Some(Duration::from_secs(3)));
+            solve_spatial(&load(name), &opts).unwrap();
+            assert!(!lines.lock().unwrap().iter().any(milp), "{name}");
+
+            (opts.deterministic, opts.extra.relaxation_milp) = (false, false);
             opts.time_limit = Some(Duration::from_secs(1));
             solve_spatial(&load(name), &opts).unwrap();
             assert!(!lines.lock().unwrap().iter().any(milp), "{name}");

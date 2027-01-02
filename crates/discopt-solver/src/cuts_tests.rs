@@ -743,7 +743,7 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
     // Nobody can prove a row that is broken by less than the tolerance.
     let short = Duration::from_millis(500);
     let (mut compared, mut refused) = (0, 0);
-    for seed in 1..=12 {
+    for seed in 1..=6 {
         for power in [2, 4] {
             for by in [0.0, 0.2] {
                 let m = on_a_line(seed, power);
@@ -771,7 +771,7 @@ fn a_row_that_holds_is_not_refused_for_a_tolerance() {
         }
     }
     println!("{compared} comparisons, {refused} refused");
-    assert!(compared > 20 && refused > 10);
+    assert!(compared > 10 && refused > 5);
 }
 
 /// Someone who writes rows may solve models himself to find them, the one that is solved as

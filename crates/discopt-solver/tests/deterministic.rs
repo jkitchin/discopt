@@ -27,13 +27,25 @@ fn solve(
     (out.status, out.nodes, bits(out.objective), bits(out.bound))
 }
 
-/// The models of the tests below: three spatial ones, and a convex one with integer variables.
-/// Without `deterministic` a clock 40 times as slow changes the path of each (#2610,
-/// measured: clay0303hfsg 307 vs 335 nodes, nvs13 23 vs 15 with the hour's limit, tspn08's
-/// objective in its last bits); `fac2`, which no clock changed, was left out. tspn10 is the
-/// one whose path the MILP of the relaxation (#2894) changed under `deterministic` while it
-/// was still in: its objective in the last bits at 40 times as slow.
-const MODELS: [&str; 4] = ["nvs13", "tspn08", "clay0303hfsg", "tspn10"];
+/// A limit that no solve here meets, in seconds.
+const FAR: f64 = 1e9;
+
+/// The models of the test below, and whether each is solved with the limit that no solve meets
+/// and with an hour's. Each pair is there for a leak that it shows: with the leak put back, the
+/// others do not change, or take longer to (measured for all the pairs of these and of tspn10).
+/// - clay0303hfsg, far: the dives of the MILP engine that end after seconds of the clock.
+/// - tspn08, an hour: strong branching chosen by the time spent against the time left.
+/// - nvs13, both: a search near its best point that takes a share of the time spent. It takes a
+///   few hundredths of a second.
+///
+/// tspn10 was here for the MILP of the relaxation, which is left out under `deterministic`. It
+/// took three quarters of the time; `the_milp_of_the_relaxation_finds_points` in discopt-core
+/// now checks that the MILP does not run.
+const MODELS: [(&str, bool, bool); 3] = [
+    ("nvs13", true, true),
+    ("tspn08", false, true),
+    ("clay0303hfsg", true, false),
+];
 
 /// The time of a solve, in seconds of the wall clock, with what it ends with.
 fn timed(
@@ -46,8 +58,8 @@ fn timed(
     (begun.elapsed().as_secs_f64().max(1e-3), out)
 }
 
-/// Each model is solved four times with `deterministic`, and the slow solves must end exactly
-/// as the fast ones do (status, nodes, and the bits of value and bound).
+/// Each pair is a fast and a slow solve with `deterministic`, and the slow one must end exactly
+/// as the fast one does (status, nodes, and the bits of value and bound).
 ///
 /// With a limit no solve here meets (1e9 s), 1x and a clock slowed until the solve reads about
 /// two hours. Nothing can end on the deadline, so noise cannot fail this pair, and a stage
@@ -70,36 +82,35 @@ fn timed(
 /// the slow solve has as much time again as the fast one took, and at least 2 s more, before
 /// its deadline: half the limit for a solve of seconds, and for one of a few hundredths a
 /// margin that the noise of such a measurement cannot cross (on macOS CI nvs13 at 24658x had
-/// 0.07 s, and met the deadline). The limit is an hour, or 80 times the first solve where
-/// that is longer, so the factor is at least 40 on any machine; both solves of a pair have the
-/// same limit, so the comparison is exact whatever it is.
+/// 0.07 s, and met the deadline). Both solves of a pair have the same limit.
 #[test]
 fn a_slow_clock_leaves_a_deterministic_search_as_it_was() {
-    const FAR: f64 = 1e9;
     let mut compared = 0;
-    for name in MODELS {
-        let (wall, fast) = timed(name, 1.0, Some(FAR));
-        assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
-        let slower = 7200.0 / wall;
-        assert!(slower >= 10.0, "{name}: the fast solve took {wall:.0} s");
-        let slow = solve(name, true, slower, Some(FAR));
-        assert_eq!(slow, fast, "{name} at {slower:.0}x with {FAR:e} s");
-
-        let limit = 3600f64.max(80.0 * wall);
-        let (wall, fast) = timed(name, 1.0, Some(limit));
-        assert_eq!(fast.0, SolveStatus::Optimal, "{name} with {limit:.0} s");
-        let slower = limit / (wall + wall.max(2.0));
-        // A clock this slow is the test; one hardly slower than this one would not be. Only a
-        // solve four times as slow as the same solve with the far limit, a moment before,
-        // fails it (at least 900x below 2 s, and 40x above).
-        assert!(
-            slower >= 10.0,
-            "{name}: the fast solve took {wall:.0} s of {limit:.0} s"
-        );
-        let slow = solve(name, true, slower, Some(limit));
-        assert_eq!(slow.0, SolveStatus::Optimal, "{name} at {slower:.0}x");
-        assert_eq!(slow, fast, "{name} at {slower:.0}x with {limit:.0} s");
-        compared += 1;
+    for (name, far, hour) in MODELS {
+        if far {
+            let (wall, fast) = timed(name, 1.0, Some(FAR));
+            assert_eq!(fast.0, SolveStatus::Optimal, "{name}");
+            let slower = 7200.0 / wall;
+            assert!(slower >= 10.0, "{name}: the fast solve took {wall:.0} s");
+            let slow = solve(name, true, slower, Some(FAR));
+            assert_eq!(slow, fast, "{name} at {slower:.0}x with {FAR:e} s");
+            compared += 1;
+        }
+        if hour {
+            let limit = 3600.0;
+            let (wall, fast) = timed(name, 1.0, Some(limit));
+            assert_eq!(fast.0, SolveStatus::Optimal, "{name} with {limit:.0} s");
+            let slower = limit / (wall + wall.max(2.0));
+            // A clock this slow is the test; one hardly slower than this one would not be.
+            assert!(
+                slower >= 10.0,
+                "{name}: the fast solve took {wall:.0} s of {limit:.0} s"
+            );
+            let slow = solve(name, true, slower, Some(limit));
+            assert_eq!(slow.0, SolveStatus::Optimal, "{name} at {slower:.0}x");
+            assert_eq!(slow, fast, "{name} at {slower:.0}x with {limit:.0} s");
+            compared += 1;
+        }
     }
-    assert_eq!(compared, MODELS.len());
+    assert_eq!(compared, 4);
 }
