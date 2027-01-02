@@ -46,35 +46,24 @@ once it has no bound at the root, and again after 20 nodes without one (`SolveOp
 limited to 1/20 of the time and 0.5 s.
 
 **Retracted: "a model whose root has a bound pays nothing".** That sentence stood here and was wrong. To see whether the root has a
-bound, the first version solved the whole root relaxation once more, and that LP had no deadline. Every model with an open objective
-variable, as in `min t` with `t >= f(x)`, paid for a second root LP. Where one LP takes longer than the limit, the solve ran on
-after it. The panel of this pull request (186 small models, 2 s) could not show that: all of their root LPs are short.
-A run over MINLPLib found it: 23 models were killed at 60 s with a limit of 30 s (`arki0014`, `autocorr_bern50-50`, `55-41`, `55-55`,
-`60-45`, `60-60`, `eg_all_s`, `eg_disc_s`, `eg_disc2_s`, `eg_int_s`, `faclay60`, `70`, `75`, `80`, `gams03`, `hadamard_8`,
-`nuclear10a`, `nuclear10b`, `nuclear49a`, `parabol_p`, `parabol5_2_2`, `_3`, `_4`). None of them was solved before.
+bound, the search solves the relaxation of the root once more. A model with an open objective variable, as in `min t` with
+`t >= f(x)`, pays for that LP. It had no deadline at first, and 32 of the 1,610 MINLPLib models ran on after a limit of 30 s. The
+panel below (186 small models, 2 s) could not show that: their root LPs are short. Since #3052 the LP has at most a tenth of the time
+that is left, and is not solved where the box alone bounds the objective.
 
-The question is now whether the relaxation has a direction that the objective falls along, and takes only the columns with an open
-side. Most often the signs of the rows answer it without an LP (`Program::seems_to_fall`); else a small LP in the unit box does,
-with a deadline and a work limit. Wall time with a limit of 30 s, release binary, 4 cores, 2 or 3 at a time:
+**What the looks before the search cost.** `level.rs` and `falls.rs` read all rows, each for up to 1 s, even if one column of 2,416
+can move (`faclay70`, 109,481 rows). Now what has no column that can move is not read, `level.rs` stops at once if no such column
+occurs nonlinearly or is an integer, `falls.rs` stops if the box bounds the objective, and a model with more than 20,000 open columns
+is not read for level directions at all. Before is `cd1a28cab`; release binary of the command, 4 cores:
 
-| | before #3051 | with #3051 | now |
-|---|---|---|---|
-| the 23 models | 27.0 to 30.3 s | killed at 60 s | 26.8 to 30.2 s |
+| | before | after |
+|---|---|---|
+| `dtoc5` (99,999 open columns), to `optimal`, 5 runs each in turn | 8.33 s (sd 0.07) | 6.33 s (sd 0.09) |
+| `faclay70`, stack samples in the two looks, 30 s | 8 of 90 | 0 of 90 |
+| `faclay60`, the same | 6 of 93 | 0 of 102 |
 
-Status, objective, bound and nodes are those from before #3051 in all 23. The one exception is the point of `faclay70`, which comes
-in the last second: before #3051 it was there in some runs and not in others, and now in none with 30 s, but with 40 s. On this
-machine `faclay80` and `parabol5_2_2` stopped in time with #3051 too, as they did not reach the tree in 30 s. With 60 s, they and
-`parabol5_2_3` and `_4` were still running at 130 s, and now stop at 56.7 to 58.7 s.
-
-700 random models with open sides (the generator of the curves, 2 s): the same status on both, 251 of them `unbounded`. 118 large
-MINLPLib models with a limit of 10 s: none runs on. 19 take 12 s or more, for steps that do not ask for the time. 0.19.0 takes 10.6 s
-or more on each of these, and over 30 s on `watercontamination0202` and `0303`, as now. The largest increases are `optcdeg2`
-(12.3 to 15.2 s) and `cont6-qq` (11.3 to 12.5 s), and both came before #3051.
-
-**What the other looks cost.** `level.rs` and `falls.rs` read all rows, each for up to 1 s, even if one column of 2,416 can move
-(`faclay70`, 109,481 rows). What has no column that can move is no longer read, and `level.rs` stops at once if no such column
-occurs nonlinearly. More than 20,000 open columns are not read at all. `dtoc5` (99,999 open columns, 10 s) was `optimal` in 7.2 s
-before #3051, reached the limit with it, and is `optimal` in 7.4 s again. What is left costs `faclay70` about 0.4 s of 30 s.
+700 random models with open sides (the generator of the curves, 2 s): the same status on both, 275 of them `unbounded`. The 186 models
+below: the same status, objective, bound and nodes wherever the limit is not reached.
 
 **Large models.** With 100,000 free columns and rows and a nonlinear objective the looks took 11 s of 15 s, as reading the model and
 writing the linear program of its directions did not obey their limit. They do now, and a program of more than 200,000 entries is
