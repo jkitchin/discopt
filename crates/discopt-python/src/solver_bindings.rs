@@ -476,7 +476,7 @@ fn searched<'py, T: Send>(
 /// `upper`, the multipliers of the scalar constraints and of the bounds, for the objective as
 /// it is minimised; `at_domain_end`, a variable at the end of a function's domain, whose
 /// multiplier is of no bound of the model, or `None`; `kkt`, its residuals; and `report`,
-/// POUNCE's document of it as JSON.
+/// POUNCE's document of it as JSON. There are none of these where the objective has no end.
 /// `from_duals` is `(rows, lower, upper, barrier)` of an earlier solve, to begin with.
 /// `debug` is as for [`solve_if_convex_py`].
 #[pyfunction]
@@ -528,6 +528,9 @@ pub fn solve_convex_once_py<'py>(
     };
     let Some((out, (run, at_domain_end))) = answered(py, repr, opts, debug, alone(by))? else {
         return Ok(None);
+    };
+    let Some(run) = run else {
+        return Ok(Some(out)); // the objective has no end
     };
     let kkt = PyDict::new(py);
     let s = &run.stats;

@@ -131,6 +131,11 @@ _DOMAIN_SIGN = {
     "entropy": Sign.NONNEG,
 }
 
+#: Functions whose domain the sign of the argument does not settle, and how far the box may
+#: reach past its edge: an enclosure is rounded outwards.
+_DOMAIN_ASKED = frozenset({"asin", "acos", "atanh", "acosh"})
+_DOMAIN_SLACK = 1e-9
+
 # Deadline (a ``time.perf_counter()`` timestamp) and a shared mutable visit
 # counter, stashed in the classification ``cache`` by :func:`classify_model`.
 # Checking the deadline inside :func:`classify_expr_info` — not merely between
@@ -163,6 +168,31 @@ def _sign_on_domain(info: ExprInfo, sign: Sign, domain: Optional[Sign], cache: d
     if sign == Sign.UNKNOWN or (sign == Sign.NONNEG and domain == Sign.POS):
         return domain
     return sign
+
+
+def _has_a_value_on_the_box(expr: FunctionCall, info: ExprInfo, cache: dict) -> bool:
+    """Whether the argument of ``expr``, one of :data:`_DOMAIN_ASKED`, stays in the domain.
+
+    The profiles of these functions go by the sign of the argument, and ``asin`` is convex on
+    ``x >= 0`` only as far as 1. Its curvature past that would not be wrong, for no point is
+    there, but a convex model is solved once from the middle of its box. ``min asin(x)`` over
+    ``2 <= x <= 3`` started, and ended, where it is NaN. ``log`` and ``sqrt`` have the same
+    rule by their signs, and the spatial search cuts the box at the domain first.
+
+    With :data:`_ON_DOMAIN_KEY` the question is about the domain alone, a convex set for an
+    affine argument.
+    """
+    from discopt._relax.function_domains import CLOSED_DOMAINS
+
+    from .interval_eval import evaluate_interval
+
+    if cache.get(_ON_DOMAIN_KEY) and info.curvature == Curvature.AFFINE:
+        return True
+    ((lo, hi),) = CLOSED_DOMAINS[expr.func_name]
+    enclosure = evaluate_interval(expr.args[0], None)
+    return bool(
+        np.all(enclosure.lo >= lo - _DOMAIN_SLACK) and np.all(enclosure.hi <= hi + _DOMAIN_SLACK)
+    )
 
 
 def _nonzero_on_domain(info: ExprInfo, sign: Sign, cache: dict) -> Sign:
@@ -1760,6 +1790,8 @@ def _classify_function_call(expr: FunctionCall, model: Optional[Model], cache: d
         arg_sign = _refine_sign(expr.args[0], model, cache, arg_sign)
     arg_sign = _sign_on_domain(arg_info, arg_sign, _DOMAIN_SIGN.get(name), cache)
     profile: Optional[AtomProfile] = unary_atom_profile(name, arg_sign)
+    if profile is not None and name in _DOMAIN_ASKED:
+        profile = profile if _has_a_value_on_the_box(expr, arg_info, cache) else None
 
     # sqrt(x'Qx) with Q PSD is a norm — convex even though the inner
     # quadratic is convex (concave∘convex would fail DCP composition).

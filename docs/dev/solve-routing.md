@@ -33,6 +33,10 @@ switches. `_crate_class_of` picks the classes to ask, in this order:
 - `linear` (MILP): `rust-linear: discopt-solver MILP engine`
 - `convex` (with integers, proved convex): `rust-convex: discopt-solver LP/NLP branch and bound`
 - `continuous` (continuous, proved convex): `rust-convex: discopt-solver, one local solve proved by its multipliers`
+  Where that solve leaves the gap open, the search of `convex` is asked next, for a fifth of the time left
+  (`_CONVEX_SEARCH_SHARE`), and the Python routes go on only if it has no proof either.
+- either of these two, where the objective has no end along a line, convex or not, or along a curve such as `y = ln x` for a convex model:
+  `rust-unbounded: discopt-solver, a direction along which there is no end`
 - `geometric` (continuous geometric programs): `rust-geometric: discopt-solver, in the logarithms of the variables`
 - `logic` (indicators, either-or, SOS, formulas, complementarity): `rust-logic: discopt-solver, on the rows the logic stands for`
 - `spatial` (any other nonlinear model): `rust-spatial: discopt-solver`

@@ -28,6 +28,7 @@ use crate::lp::basis::Basis;
 use crate::lp::simplex::dual::solve_lp_dual_routes_csc;
 use crate::lp::simplex::farkas_exact::{farkas_exact_open_by, farkas_exact_open_enabled};
 use crate::lp::simplex::persistent::completed_start;
+use crate::lp::simplex::recession::{Program, SECOND_LOOK};
 use crate::lp::simplex::refine::{ns_safe_bound_csc, scaled_dual_for_open_columns_csc};
 use crate::lp::simplex::sparse::SparseCols;
 use crate::lp::simplex::{
@@ -1505,6 +1506,62 @@ pub(crate) fn ns_bound_with_repair(
         .unwrap_or(f64::NEG_INFINITY)
 }
 
+thread_local! {
+    /// The exact bounds of node LPs that were asked for in vain, since the last one that was not.
+    static VAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Ends what [`exact_ties`] began.
+#[must_use = "it holds only while this lives"]
+pub(crate) struct ExactTies(u32);
+
+impl Drop for ExactTies {
+    fn drop(&mut self) {
+        VAIN.set(self.0);
+    }
+}
+
+/// A search begins on this thread: whether [`exact_bound_of_a_tie`] is much work is asked anew,
+/// and the answer is its own.
+pub(crate) fn exact_ties() -> ExactTies {
+    ExactTies(VAIN.replace(0))
+}
+
+/// So many in a row, and the other nodes of the search are not asked.
+const VAIN_MOST: u32 = 3;
+/// The most work at a node, in the units of [`Program`]: some milliseconds.
+const TIE_WORK: u64 = SECOND_LOOK / 5;
+
+/// The bound of the node LP `sol` solved, by multipliers that are worked out exactly.
+///
+/// Where a cost ties with the rows on a column without a bound, its reduced cost is 0 but for
+/// rounding, and no multipliers in floating point prove a bound, for these costs or for others
+/// next to them. That is so in every box of the other columns: `min x - 0.2333333333333333 y +
+/// z^3 - z` over `3 x - 0.7 y >= 9.9` split `z` to the end of its time, and the local solves took
+/// what was left of 1e20 - 1e20 for an objective.
+fn exact_bound_of_a_tie(
+    sol: &crate::lp::simplex::LpSolve,
+    lp: &AssembledLp,
+    c: &[f64],
+    deadline: Option<crate::clock::Instant>,
+) -> Option<f64> {
+    if sol.status != LpStatus::Optimal || VAIN.get() >= VAIN_MOST {
+        return None;
+    }
+    let program = Program {
+        a: &lp.sp,
+        m: lp.m,
+        n: lp.n_total,
+        c,
+        l: &lp.l,
+        u: &lp.u,
+        b: &lp.b,
+    };
+    let bound = program.exact_bound_within(TIE_WORK, &sol.basis, deadline);
+    VAIN.set(bound.map_or(VAIN.get() + 1, |_| 0));
+    bound.ok()
+}
+
 /// [`node_lp_dual_retry_enabled`]'s re-solve: when the warm-started `sol` is optimal
 /// but its safe `bound` trails `sol.obj` by more than [`DUAL_RETRY_GAP_TOL`], solve
 /// the same LP cold and return whichever solve certifies the higher bound, with the
@@ -2204,7 +2261,9 @@ pub fn solve_spatial_node_blocks(
             &sol, &lp.sp, &c, lp.m, lp.n_total, &lp.b, &lp.l, &lp.u, opts,
         );
         n_lp_solves += solves;
-        nudged.unwrap_or(bound)
+        nudged
+            .or_else(|| exact_bound_of_a_tie(&sol, &lp, &c, opts.deadline))
+            .unwrap_or(bound)
     } else {
         bound
     };

@@ -173,11 +173,22 @@ def test_b07b_predict_objective_matches_finite_difference(sense, method):
 # --------------------------------------------------------------------------- A-20
 
 
-def test_a20_unbounded_inside_default_box_records_cause():
+def _a20():
     m = dm.Model("a20")
     x = m.continuous("x", lb=-5, ub=5)
     y = m.continuous("y")  # default box, not declared free
     m.minimize(x**2 - y)
+    return m
+
+
+def test_a20_is_unbounded():
+    r = _a20().solve()
+    assert r.status == "unbounded" and not r.error and r.bound is None
+
+
+@pytest.mark.usefixtures("python_routes")
+def test_a20_unbounded_inside_default_box_records_cause():
+    m = _a20()
     with pytest.warns(RuntimeWarning):
         r = m.solve()
     if r.status != "error":

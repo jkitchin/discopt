@@ -242,3 +242,43 @@ def test_rows_that_do_not_match_keep_the_extracted_numbers():
         shifted = np.array([3e-12, 4e-12])
         solver_mod._read_rows_at(rows, s, b, shifted, AS, np.array([1.0, -1.0]))
         assert shifted.tolist() == expected
+
+
+@pytest.mark.parametrize("at", [2.0, -2.0, 0.7])
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.usefixtures("python_routes", "no_presolve_apply")
+def test_the_curvature_of_a_fixed_variable_does_not_reach_the_engine(
+    at, sparse, monkeypatch, caplog
+):
+    """``max x**2 + y`` is linear where ``x`` is fixed, and the structured engine refused its
+    matrix: each node was solved again by the callback engine, after a warning that the model is
+    not convex."""
+    from discopt._relax import problem_classifier
+    from scipy.sparse import csr_matrix, issparse
+
+    m = dm.Model("still")
+    x = m.continuous("x", lb=at, ub=at)
+    y = m.integer("y", lb=-3, ub=3)
+    m.subject_to(y + x <= at + 1.5)
+    m.maximize(x**2 + y)
+    extract, seen = problem_classifier.extract_qp_data, []
+
+    def given(model):
+        qp = extract(model)
+        return qp._replace(Q=csr_matrix(np.asarray(qp.Q))) if sparse else qp
+
+    def spy(*args):
+        blocks = split(*args)
+        assert issparse(blocks.P_s) == sparse
+        seen.append(blocks.P_s.toarray() if sparse else np.asarray(blocks.P_s))
+        return blocks
+
+    split = solver_mod._miqp_blocks
+    monkeypatch.setattr(problem_classifier, "extract_qp_data", given)
+    monkeypatch.setattr(solver_mod, "_miqp_blocks", spy)
+    r = m.solve(time_limit=20)
+    assert r.status == "optimal" and "miqp-bb" in r.algorithm_route
+    assert r.objective == pytest.approx(at**2 + 1.0, abs=1e-5)
+    # The last one is that of the nodes.
+    assert seen and not seen[-1].any(), seen
+    assert "not positive semidefinite" not in caplog.text

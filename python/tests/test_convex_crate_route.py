@@ -6,6 +6,7 @@ from __future__ import annotations
 import inspect
 import logging
 import re
+import warnings
 from pathlib import Path
 
 import discopt.modeling as dm
@@ -337,3 +338,226 @@ def test_an_objective_past_its_resolution_is_not_certified(sense, crate, monkeyp
     assert r.objective is not None and not r.gap_certified and r.status != "optimal"
     if r.bound is not None:
         assert Fraction(r.bound) <= opt if sense == "min" else Fraction(r.bound) >= -opt
+
+
+@needs_crate
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize("open_side", [-np.inf, -9.999e19])
+@pytest.mark.parametrize("term", [dm.exp, lambda z: z**2 + dm.sin(z)])
+def test_an_objective_without_end_is_unbounded(whole, open_side, term):
+    """``y`` falls for ever, whatever the convex terms are. The local solve of a continuous one
+    stopped somewhere, and ``feasible`` came back with -1e23; an integer one went to the routes
+    behind the crate, which ended as ``feasible`` or ``unknown`` at the time limit. That
+    ``z**2 + sin(z)`` is convex only the package proves, and it kept the model from the crate."""
+    m = Model("no_end")
+    x = m.integer("x", lb=-3, ub=3) if whole else m.continuous("x", lb=-3, ub=3)
+    z = m.continuous("z", lb=-2, ub=2)
+    y = m.continuous("y", lb=open_side, ub=5)
+    m.subject_to(z**2 + y <= 4)
+    m.minimize(x**2 + term(z) + 2 * y)
+    r = m.solve(time_limit=20)
+    assert r.status == "unbounded", (r.status, r.objective, r.algorithm_route)
+    assert r.algorithm_route.startswith("rust-unbounded")
+    # A row that holds `y` up ends it.
+    m.subject_to(y + x >= -6)
+    r = m.solve(time_limit=20)
+    z = np.linspace(-2, 2, 40001)
+    least = np.min(np.exp(z) if term is dm.exp else z**2 + np.sin(z))
+    grid = [(v**2 + 2 * (-6 - v)) for v in (range(-3, 4) if whole else [1.0])]
+    assert r.status == "optimal"
+    assert r.objective == pytest.approx(min(grid) + least, abs=1e-4)
+
+
+@needs_crate
+def test_a_node_callback_does_not_hide_that_there_is_no_end():
+    """One local solve has no nodes, with the callback or without. With it the crate was not
+    asked, and the local solve of the other route came back as ``feasible`` with -1e23."""
+    m = Model("told")
+    x, y = m.continuous("x", lb=-3, ub=3), m.continuous("y")
+    m.subject_to(x + y <= 5)
+    m.minimize(x**2 + 2 * y)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # that it was not called
+        r = m.solve(time_limit=20, node_callback=lambda *args: None)
+        assert r.status == "unbounded", (r.status, r.objective, r.algorithm_route)
+        m.subject_to(y >= x - 1)
+        r = m.solve(time_limit=20, node_callback=lambda *args: None)
+    assert r.status == "optimal" and r.objective == pytest.approx(-3.0, abs=1e-6)
+
+
+@needs_crate
+def test_dependent_rows_do_not_leave_a_convex_model_open():
+    """An equation as two rows, or one more than there are variables, leaves the multipliers of
+    one local solve without a limit or its point off the rows. The routes behind it made one
+    local solve too, and the answer was ``feasible``."""
+    m = Model("two_rows")
+    x = m.continuous("x", shape=(2,), lb=-1, ub=4)
+    m.subject_to(x[0] - 3 * x[1] <= -3)
+    m.subject_to(x[0] - 3 * x[1] >= -3)
+    m.minimize(0.5 * (x[0] + x[1]) ** 2 + 0.5 * (x[1] + x[0]) ** 2)
+    r = m.solve(time_limit=20)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.0, abs=1e-6)
+    assert r.constraint_duals is not None
+
+    m = Model("three_equations")
+    x = m.continuous("x", shape=(2,), lb=0, ub=4)
+    for a, b, c in [(2, -3, 2), (-1, 2, -1), (-1, 3, -1)]:
+        m.subject_to(a * x[0] + b * x[1] == c)
+    m.maximize(3 * x[0] + x[1] - dm.sum((x - 1.5) ** 2))
+    r = m.solve(time_limit=20, gap_tolerance=1e-8)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(0.5, abs=1e-7)
+    assert r.bound == pytest.approx(0.5, abs=2e-6)
+    assert r.constraint_duals is not None
+
+
+def _no_end(name):
+    """A model whose objective has no end along a curve, and a row that gives it one with the
+    least value it then has."""
+    m = Model(name)
+    if name == "cube":
+        x = m.continuous("x")
+        m.minimize(x**3 + 2 * x)
+        return m, lambda: (x >= -2), -12.0
+    if name == "cube_of_integers":
+        x = m.integer("x", lb=-np.inf, ub=np.inf)
+        m.minimize(x**3 - x**2)
+        return m, lambda: (x >= -2.5), -12.0
+    if name == "logarithm":
+        x = m.continuous("x", lb=0)
+        m.minimize(-dm.log(x + 1))
+        return m, lambda: (x <= np.e - 1), -1.0
+    if name == "product":
+        x, y = m.continuous("x"), m.continuous("y", lb=-1, ub=1)
+        m.minimize(x * y)
+        return m, lambda: (x**2 <= 9), -3.0
+    assert name == "under_a_parabola"
+    x, y = m.continuous("x"), m.continuous("y")
+    m.subject_to(y <= x**2)
+    m.minimize(5 * x - y)
+    return m, lambda: (x**2 <= 4), -14.0
+
+
+@needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize(
+    "name", ["cube", "cube_of_integers", "logarithm", "product", "under_a_parabola"]
+)
+def test_an_objective_without_end_along_a_curve_is_unbounded(name, solver):
+    """No straight direction shows it. Each of these ended as ``feasible`` with a point near the
+    end of the box of the local solve, or at the time limit."""
+    options = {} if solver is None else {"solver": solver}
+    m, row, least = _no_end(name)
+    r = m.solve(time_limit=20, **options)
+    assert r.status == "unbounded", (r.status, r.objective, r.algorithm_route)
+    assert not r.gap_certified and r.bound is None
+    m.subject_to(row())
+    r = m.solve(time_limit=20, **options)
+    assert r.status == "optimal", (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(least, abs=1e-4)
+
+
+@needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+def test_a_line_of_optima_has_a_bound(solver):
+    """Along ``x = y`` nothing changes, and the box of both is open there: the search of the crate
+    split it for ever, with the bound of its root."""
+    options = {} if solver is None else {"solver": solver}
+    m = Model("line")
+    x, y = m.continuous("x"), m.continuous("y")
+    m.minimize((x - y) ** 2 + x - y)
+    r = m.solve(time_limit=20, **options)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(-0.25, abs=1e-6)
+    assert float(r.value(x) - r.value(y)) == pytest.approx(-0.5, abs=1e-3)
+
+    m = Model("wave")
+    x, y = m.continuous("x"), m.continuous("y")
+    k = m.integer("k", lb=-np.inf, ub=np.inf)
+    u = x - 2 * y + k
+    m.minimize(dm.sin(3 * u) + 0.25 * u**2)
+    r = m.solve(time_limit=20, **options)
+    grid = np.linspace(-10, 10, 2_000_001)
+    assert r.status == "optimal", (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(np.min(np.sin(3 * grid) + 0.25 * grid**2), abs=1e-5)
+
+
+@needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize(
+    "rows, sides, weights, least",
+    [
+        # `-9 x + 6 y` is a multiple of 3, so 3 is its least value from 1 on.
+        ([[-9, 6]], [1], [3], 9),
+        # `8 x + 2 y + 8 z` is even, so at least 4, and the other row is at least 10.
+        ([[8, 2, 8], [1, -3, -3]], [3, 10], [3, 2], 32),
+    ],
+)
+def test_integers_without_bounds_that_keep_a_relaxation_flat(rows, sides, weights, least, solver):
+    """The objective is a sum of the rows, so that it is the same along whole lines or planes of
+    the relaxation, and no split of one integer raises the bound. These two ended at the time
+    limit, after 86,943 and 72,273 nodes, with points worth 18 and 42."""
+    options = {} if solver is None else {"solver": solver}
+    rows = np.array(rows)
+    m = Model("flat")
+    x = m.integer("x", shape=(rows.shape[1],), lb=-np.inf, ub=np.inf)
+    for row, side in zip(rows, sides):
+        m.subject_to(dm.sum(row * x) >= side)
+    m.minimize(dm.sum((np.array(weights) @ rows) * x))
+    r = m.solve(time_limit=20, **options)
+    assert r.status == "optimal" and r.gap_certified, (r.status, r.objective, r.bound)
+    assert r.objective == pytest.approx(least, abs=1e-6)
+    point = np.asarray(r.value(x))
+    assert np.array_equal(point, np.round(point))
+    assert np.all(rows @ point >= sides) and weights @ rows @ point == least
+
+
+@needs_crate
+@pytest.mark.parametrize("solver", [None, "rust"])
+@pytest.mark.parametrize("whole", [False, True])
+@pytest.mark.parametrize(
+    "f, end",
+    [
+        (lambda t: dm.sqrt(t), 10.0),
+        (lambda t: dm.log(t), 10.0),
+        (lambda t: dm.log1p(t), 11.0),
+        (lambda t: t * dm.log(t), 10.0),
+        (lambda t: t**1.5, 10.0),
+        (lambda t: t**-0.5, 10.0),
+        (lambda t: dm.asin(1 - t), 10.0),
+        (lambda t: dm.acos(1 - t), 10.0),
+        (lambda t: dm.atanh(1 - t), 10.0),
+        (lambda t: dm.acosh(1 + t), 10.0),
+    ],
+    ids=["sqrt", "log", "log1p", "xlogx", "power", "root", "asin", "acos", "atanh", "acosh"],
+)
+def test_a_row_without_a_side_is_still_a_domain(f, end, whole, solver):
+    """``f(10 - z) + x <= 0`` holds for some free ``x`` wherever ``f`` has a value, and only there.
+
+    The reduction of directions along which a model stays the same dropped such a row, and the
+    objective was called unbounded.
+    """
+    m = Model("domain")
+    z, u, v = m.continuous("z"), m.continuous("u"), m.continuous("v")
+    x = m.integer("x", lb=-np.inf, ub=np.inf) if whole else m.continuous("x")
+    m.subject_to(f(10 - z) + x <= 0)
+    m.maximize(z + dm.sin(u - v))
+    r = m.solve(time_limit=60, **({} if solver is None else {"solver": solver}))
+    assert r.status == "optimal", r
+    assert r.objective == pytest.approx(end + 1, abs=1e-3)
+    assert r.bound >= end + 1 - 1e-6
+
+
+def test_a_bound_past_the_largest_number_is_no_bound():
+    """``log(1 + exp(x))`` falls below every number as ``x`` does. The box of the model came out
+    of the tightening with an upper bound of ``-inf``, and the local solve refused it with a
+    ``ValueError``. No point meets the row exactly, and many do within its tolerance, so that
+    either answer is right."""
+    m = Model("deep")
+    x, y = m.continuous("x", ub=3), m.continuous("y")
+    m.subject_to(2 * dm.log(1 + dm.exp(x)) + 2 * y**2 <= 0)
+    m.minimize(y)
+    r = m.solve(time_limit=5)
+    assert r.status in ("optimal", "feasible", "infeasible", "unknown", "time_limit"), r.status
+    assert r.objective is None or abs(r.objective) <= 1e-3

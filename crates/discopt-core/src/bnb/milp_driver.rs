@@ -40,7 +40,7 @@ use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
 use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
 use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
-use crate::lp::simplex::recession::{NoBound, Program};
+use crate::lp::simplex::recession::{self, NoBound, Program};
 use crate::lp::simplex::refine::{
     ns_proved_bound_csc, ns_safe_bound_csc, scaled_dual_for_open_columns_csc,
 };
@@ -8287,10 +8287,8 @@ fn node_ns_bound(ctx: &NodeCtx, y: &[f64], l: &[f64], u: &[f64], basis: &Basis) 
             u,
             b: ctx.b_w,
         };
-        if !ctx.exact_bounds {
-            return None;
-        }
-        let bound = program.exact_bound(basis, ctx.simplex.deadline);
+        let most = ctx.exact_bounds?;
+        let bound = program.exact_bound_within(most, basis, ctx.simplex.deadline);
         if bound == Err(NoBound::TooMuchWork) {
             ctx.exact_is_too_much.store(true, Relaxed);
         }
@@ -9470,22 +9468,10 @@ fn infeasible_result(ns: usize, reduced_nodes: usize, lp_iters: usize) -> MilpRe
 /// confirm it. The search could not: `x - 3 y + 4 z = 1/2` has a fractional LP optimum in
 /// every box, and branching on columns without bounds never ends.
 fn has_indivisible_row(rf: &crate::bnb::milp_presolve::RowForm) -> bool {
-    use crate::bnb::obj_integral::{exact_rational, rat_gcd};
+    use crate::bnb::obj_integral::no_multiple_within;
     rf.rows.iter().enumerate().any(|(r, (cols, coefs))| {
-        let (lo, up) = (rf.lo[r], rf.up[r]);
-        if !(lo.is_finite() && up.is_finite() && cols.iter().all(|&j| rf.is_int[j])) {
-            return false;
-        }
-        let gcd = coefs
-            .iter()
-            .try_fold((0, 1), |g, &a| rat_gcd(g, exact_rational(a)?));
-        let Some((p, q)) = gcd.filter(|g| g.0 > 0) else {
-            return false;
-        };
-        let g = p as f64 / q as f64;
-        // Wider than any tolerance a point is accepted with.
-        let slack = 1e-5 * lo.abs().max(up.abs()).max(1.0);
-        ((lo - slack) / g).ceil() * g > up + slack
+        cols.iter().all(|&j| rf.is_int[j])
+            && no_multiple_within(coefs.iter().copied(), (rf.lo[r], rf.up[r]))
     })
 }
 
@@ -15508,8 +15494,9 @@ fn solve_milp_node_search(
                 simplex: &node_simplex,
                 sb_active,
                 // All nodes of a batch do the same, in whatever order they end.
-                exact_bounds: asked_without_bound() == WithoutBound::Prove
-                    && !exact_is_too_much.load(Relaxed),
+                exact_bounds: (asked_without_bound() == WithoutBound::Prove
+                    && !exact_is_too_much.load(Relaxed))
+                .then_some(recession::WORK),
                 exact_is_too_much: &exact_is_too_much,
                 inc_snapshot: tm.incumbent().map(|(_, inc)| inc),
                 prune_above: None,
@@ -15860,7 +15847,9 @@ fn solve_milp_node_search(
                     highs_env::set_lurking(Some(lk));
                 }
                 let ctx = NodeCtx {
-                    exact_bounds: ctx.exact_bounds && !exact_is_too_much.load(Relaxed),
+                    exact_bounds: ctx
+                        .exact_bounds
+                        .filter(|_| !exact_is_too_much.load(Relaxed)),
                     ..ctx
                 };
                 highs_outcome = highs_env::run(
@@ -17361,8 +17350,9 @@ struct NodeCtx<'a> {
     /// so a single dense, degenerate relaxation cannot overrun the time budget.
     simplex: &'a SimplexOptions,
     sb_active: bool,
-    /// [`WithoutBound::Prove`].
-    exact_bounds: bool,
+    /// The most work for a bound in exact arithmetic where floating point proves none:
+    /// [`WithoutBound::Prove`], or a search that gets few others ([`HighsEval::proving`]).
+    exact_bounds: Option<u64>,
     /// That was too much work at a node. It is so at the others, which have the same rows.
     exact_is_too_much: &'a AtomicBool,
     /// Incumbent value at batch start (for the strong-branch prunable check).

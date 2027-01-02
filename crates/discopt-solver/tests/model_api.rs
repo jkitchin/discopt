@@ -470,6 +470,121 @@ fn unbounded_over_decimal_data() {
     }
 }
 
+/// A direction along columns that occur only linearly leads away from every point, whatever the
+/// nonlinear terms are. The search over boxes has no bound in any of them, and the first two
+/// ended at their time limit.
+#[test]
+fn unbounded_along_the_linear_columns_of_a_nonlinear_model() {
+    let model = |sense, goal: &dyn Fn(Var, Var, Var) -> Expr, most_z: f64| {
+        let mut m = Model::new();
+        let a = m.add_var(Continuous, -2.0, 2.0).unwrap();
+        let y = m.add_var(Continuous, -INF, INF).unwrap();
+        let z = m.add_var(Integer, 0.0, most_z).unwrap();
+        m.add_constraint(-INF, y - 0.3 * z - a.pow(3.0), 4.0)
+            .unwrap();
+        m.set_objective(sense, goal(a, y, z)).unwrap();
+        m.set_option("time_limit", 20).unwrap();
+        (m, a)
+    };
+    let unbounded = |m: &Model| {
+        let s = m.solve().unwrap();
+        assert_eq!(s.status, SolveStatus::Unbounded, "{s:?}");
+        assert!(s.bound.is_none() && s.objective.is_some());
+        assert!(s.nodes < 100, "{}", s.nodes);
+    };
+    unbounded(&model(Minimize, &|a, y, _| (3.0 * a).sin() + 2.0 * y, INF).0);
+    // `y` goes up only with `z`, a whole number.
+    unbounded(&model(Maximize, &|a, y, z| (3.0 * a).sin() + y - 0.2 * z, INF).0);
+    // Written otherwise, and with a term of the objective that has no value at every point.
+    let written = model(
+        Minimize,
+        &|a, y, _| 0.5 * ((a + 1.9).log() + 4.0 * y) / 3.0,
+        INF,
+    );
+    unbounded(&written.0);
+    // `z` costs more than `y` brings, or has an end: these have an optimum.
+    let s = model(Maximize, &|a, y, z| a.pow(3.0) + y - 0.31 * z, INF);
+    optimal(&s.0, 20.0);
+    let s = model(Maximize, &|a, y, z| a.pow(3.0) + y - 0.2 * z, 5.0);
+    optimal(&s.0, 20.5);
+    // A direction and no point.
+    let (mut m, a) = model(Minimize, &|a, y, _| a.exp() + y, INF);
+    m.add_constraint(3.0, a.pow(2.0) + a.sin(), INF).unwrap();
+    unbounded(&m);
+    m.add_constraint(-INF, a, 1.0).unwrap();
+    m.add_constraint(-1.0, a, INF).unwrap();
+    assert_eq!(m.solve().unwrap().status, SolveStatus::Infeasible);
+    // A product with `y` is no linear column: `x y` has an end for `x = 0`.
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, 0.0, 1.0).unwrap();
+    let y = m.add_var(Continuous, 0.0, INF).unwrap();
+    m.add_constraint(-INF, x * y, 3.0).unwrap();
+    m.add_constraint(1.0, x, INF).unwrap();
+    m.set_objective(Maximize, y + x.sin()).unwrap();
+    optimal(&m, 3.0 + 1f64.sin());
+}
+
+/// The square of a difference, written out. Its matrix is singular, which a factorisation in
+/// floating point proves but for a multiple of the squared widths. Over these boxes that is no
+/// small number, and the search over boxes ended at its limit or had no bound at all.
+#[test]
+fn a_singular_square_is_convex_over_any_box() {
+    for wide in [10.0, 1e6, INF] {
+        let mut m = Model::new();
+        let [x, y] = [(); 2].map(|()| m.add_var(Continuous, -wide, wide).unwrap());
+        m.set_option("time_limit", 20).unwrap();
+        let square = || x.pow(2.0) - 2.0 * x * y + y.pow(2.0);
+        m.set_objective(Minimize, square()).unwrap();
+        assert!(optimal(&m, 0.0).nodes < 10);
+        if wide < INF {
+            // Else the multipliers leave a rounding for the whole width.
+            m.set_objective(Minimize, square() + x - y).unwrap();
+            assert!(optimal(&m, -0.25).nodes < 10);
+        }
+        m.set_objective(Maximize, 12.0 * x * y - 4.0 * x.pow(2.0) - 9.0 * y.pow(2.0))
+            .unwrap();
+        m.add_constraint(1.0, x + y, 2.0).unwrap();
+        assert!(optimal(&m, 0.0).nodes < 10);
+    }
+}
+
+/// A cost that ties with a row on a column without a bound: `-0.2333333333333333 y` against a
+/// third of `-0.7 y`. Its reduced cost is a rounding, and no multipliers in floating point prove
+/// a bound in any box of the other columns. The searches split these to the end of their time
+/// (100 and 80000 nodes of them proved nothing), and the first one came back with a point at
+/// 1e20 and what the rounding left of its objective.
+#[test]
+fn a_tie_on_an_open_column_is_bounded_in_every_box() {
+    let mut m = Model::new();
+    let x = m.add_var(Continuous, -INF, INF).unwrap();
+    let y = m.add_var(Continuous, -4.0, INF).unwrap();
+    let z = m.add_var(Continuous, -2.0, 2.0).unwrap();
+    m.add_constraint(9.9, 3.0 * x - 0.7 * y, INF).unwrap();
+    let goal = x - 0.2333333333333333 * y + z.pow(3.0) - z;
+    m.set_objective(Minimize, goal).unwrap();
+    m.set_option("time_limit", 20).unwrap();
+    let s = optimal(&m, -2.7);
+    assert!(s.nodes < 100 && s.value(x).unwrap().abs() < 1e12, "{s:?}");
+
+    let mut m = Model::new();
+    let whole = m.add_var(Integer, -3.0, INF).unwrap();
+    let [p, q] = [(); 2].map(|()| m.add_var(Continuous, -INF, INF).unwrap());
+    let r = m.add_var(Continuous, -4.0, INF).unwrap();
+    let rows = [
+        (0.3 * whole - p - r + 0.3333333333333333 * q, -1.9),
+        (3.0 * whole - p - 3.0 * r + q, -0.5),
+        (-3.0 * p - r + 0.1 * q, -3.0),
+    ];
+    for (row, low) in rows {
+        m.add_constraint(low, row, INF).unwrap();
+    }
+    m.set_objective(Minimize, 2.0 * whole - 3.0 * p + 0.3 * r + q)
+        .unwrap();
+    m.set_option("time_limit", 20).unwrap();
+    let s = optimal(&m, -17.8);
+    assert!(s.nodes < 2000, "{s:?}");
+}
+
 #[test]
 fn infeasible_and_unbounded() {
     let mut m = Model::new();
@@ -1789,6 +1904,22 @@ fn a_reciprocal_past_the_lp_infinity_is_no_refusal() {
         let s = m.solve().unwrap_or_else(|e| panic!("{k}: {e:?}"));
         assert!(s.objective.is_none(), "{k}: {s:?}");
     }
+}
+
+/// `x >= 3 + 2 exp(x)` for no `x`, and each round of tightening puts `x` further up, in the end
+/// past the LP infinity. That was refused, as a box that is given like that is.
+#[test]
+fn a_variable_past_the_lp_infinity_by_its_rows_is_no_refusal() {
+    let mut m = Model::new();
+    let [x, y] = [(); 2].map(|()| m.add_var(Continuous, -1.0, INF).unwrap());
+    m.add_constraint(3.0, x - 2.0 * x.exp(), INF).unwrap();
+    m.set_objective(Maximize, x - y + 0.5 * (1.0 + x.exp()).log())
+        .unwrap();
+    m.set_option("max_nodes", 100).unwrap();
+    let s = m.solve().unwrap();
+    assert!(s.objective.is_none() && s.bound.is_none(), "{s:?}");
+    let undecided = [SolveStatus::Infeasible, SolveStatus::NodeLimit];
+    assert!(undecided.contains(&s.status), "{s:?}");
 }
 
 /// A lifted column past the infinity of the LP is held just short of it, at 9.99e19, and the

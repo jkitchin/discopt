@@ -33571,7 +33571,14 @@ def _solve_continuous(
     ):
         from discopt.validation.feasibility import verify_point
 
-        _vr = verify_point(model, np.asarray(nlp_result.x, dtype=np.float64), evaluator=evaluator)
+        # With the objective: a point where it has no value is none of the model, and no row
+        # says so (``min asin(x)``, ``2 <= x <= 3``, was "feasible" at NaN).
+        _vr = verify_point(
+            model,
+            np.asarray(nlp_result.x, dtype=np.float64),
+            evaluator=evaluator,
+            with_objective=True,
+        )
         if not _vr.ok:
             logger.warning(
                 "continuous NLP stopped without converging (status=%s) at a point the "
@@ -40709,8 +40716,8 @@ _CRATE_CLASSES = {
         entry="solve_if_convex_py",
         route="rust-convex: discopt-solver LP/NLP branch and bound",
     ),
-    # Continuous models that it proves convex, where one local solve and its multipliers
-    # close the gap. Any other goes on to ``spatial``.
+    # Continuous models that it proves convex. Where one local solve and its multipliers do not
+    # close the gap, its search for convex models is asked next (:data:`_CONVEX_SEARCH_SHARE`).
     "continuous": _CrateClass(
         entry="solve_convex_once_py",
         route="rust-convex: discopt-solver, one local solve proved by its multipliers",
@@ -40732,6 +40739,10 @@ _CRATE_CLASSES = {
         route="rust-spatial: discopt-solver",
     ),
 }
+
+#: The route of a model whose objective has no end, along a line or a curve such as ``y = x**3``,
+#: when an entry for convex models found it.
+_CRATE_NO_END_ROUTE = "rust-unbounded: discopt-solver, a direction along which there is no end"
 
 #: The model whose ``Model.solve`` has asked the crate already, so that ``solve_model``,
 #: which asks it for its direct callers, does not ask it twice.
@@ -40952,6 +40963,12 @@ _CRATE_PROOF_MAX_S = 2.0
 #: The same for the ``continuous`` class, which has little left to do once it is proven.
 _CONVEX_LOOK_SHARE = 0.15
 _CONVEX_LOOK_MAX_S = 5.0
+#: The part of the time left for the crate's convex search on a ``continuous`` model that one
+#: local solve did not prove. The routes behind it make one local solve too, and where rows
+#: that depend on each other leave its multipliers without a limit they end as it did: 94 of
+#: 6285 random convex models of 2 to 5 variables. The search proved all of them, in 0.17 s at
+#: most.
+_CONVEX_SEARCH_SHARE = 0.2
 #: The part of a solve's limit after which the early point is looked for before the spatial
 #: search, and not by it. The pass takes 25 ms on the median model and at most a tenth of the
 #: limit, but the search asks for it last: on 24 of MINLPLib's models that this pass has a
@@ -41189,7 +41206,10 @@ def _solve_by_crate(
         if _highs_engine_named(which):
             continue  # the caller asked for HiGHS, an engine the crate does not have
         if (node_callback is not None or judged) and which not in _CRATE_TREES:
-            continue  # one LP or one local solve: no nodes or points for the callbacks
+            # One LP or one local solve: no nodes or points for the callbacks. But a convex
+            # model has one local solve on the routes behind this too, and no node there either.
+            if judged or which != "continuous":
+                continue
         # A ``cut_callback`` has no node to be asked at there either; the crate solves such a
         # model as it would without one and says that it was not called (as the routes of
         # these classes in Python did, a geometric program's among them).
@@ -41236,26 +41256,42 @@ def _solve_by_crate(
                 return None
         held = 0.0 if debug is None else debug.held
         before = time.perf_counter() - t0
-        with _refusing_after_a_callback():
-            result = _ask_crate(
-                model,
-                which,
-                left,
-                float(gap_tolerance),
-                abs_gap_tol,
-                max_nodes,
-                start,
-                None if find is None or which != "spatial" else lambda: _flat_point(find()),
-                warm_start,
-                debug,
-                asked_threads,
-                gdp_method or "big-m",
-                None if node_callback is None else on_node,
-                on_point if judged else None,
-                lazy_constraints is not None,
-                None if cut_callback is None or which not in _CRATE_TREES else on_cut,
-                deterministic,
-            )
+
+        def ask(
+            which: str, left: Callable[[], float], start: Optional[np.ndarray]
+        ) -> Optional[SolveResult]:
+            with _refusing_after_a_callback():
+                return _ask_crate(
+                    model,
+                    which,
+                    left,
+                    float(gap_tolerance),
+                    abs_gap_tol,
+                    max_nodes,
+                    start,
+                    None if find is None or which != "spatial" else lambda: _flat_point(find()),
+                    warm_start,
+                    debug,
+                    asked_threads,
+                    gdp_method or "big-m",
+                    None if node_callback is None or which not in _CRATE_TREES else on_node,
+                    on_point if judged else None,
+                    lazy_constraints is not None,
+                    None if cut_callback is None or which not in _CRATE_TREES else on_cut,
+                    deterministic,
+                )
+
+        result = ask(which, left, start)
+        single: Optional[SolveResult] = None
+        if which == "continuous" and result is not None and _crate_left_open(result):
+            share = left() if deterministic else _CONVEX_SEARCH_SHARE * left()
+            until = time.perf_counter() + share
+            point = start
+            if result.x:
+                point = np.concatenate([np.ravel(result.x[v.name]) for v in model._variables])
+            proved = ask("convex", lambda: max(0.0, until - time.perf_counter()), point)
+            if proved is not None and proved.status in ("optimal", "infeasible", "unbounded"):
+                which, result, single = "convex", proved, result
         if debug is not None:
             t0 += debug.held - held  # nobody pays for a pause
         if result is None:
@@ -41272,6 +41308,11 @@ def _solve_by_crate(
             if not (result.solver_stats or {}).get("rust/refused_points"):
                 # Else the point is no optimum of the declared rows, and has no multipliers there.
                 _crate_multipliers(model, which, result, x_flat, left())
+                if single is not None and result.constraint_duals is None:
+                    # Those of the local solve, as if it had closed the gap: with more equations
+                    # than variables in a row the recovery finds none.
+                    for name in ("constraint_duals", "bound_duals_lower", "bound_duals_upper"):
+                        setattr(result, name, getattr(single, name))
         # What a default solve says about the declared model (#1059), whichever route ran.
         raw_lb, raw_ub = flat_variable_bounds(model)
         if _format_bad_bound_entries(model, raw_lb, raw_ub):
@@ -41505,6 +41546,9 @@ def _ask_crate(
     if ledger is not None and result.x is not None and raw.get("first_point_s") is not None:
         ledger.mark_feasible(asked + raw["first_point_s"])
     result.algorithm_route = kind.route
+    if which in ("convex", "continuous") and result.status == "unbounded":
+        # Said before any look for convexity, and the model may be none.
+        result.algorithm_route = _CRATE_NO_END_ROUTE
     result.solver_stats = {**(result.solver_stats or {}), "rust/class": which}
     if on_cut is not None:
         _report_cuts(result, raw["cuts"])
@@ -41521,7 +41565,7 @@ def _ask_crate(
     if result.bound is not None:
         result.bound_source = "bnb_tree"
     _crate_root(model, raw, result, asked - began)
-    if which == "continuous" and not _crate_single_solve(model, raw, result):
+    if which == "continuous" and "rows" in raw and not _crate_single_solve(model, raw, result):
         return None
     if which == "lp" and not _crate_vertex(model, raw, result):
         return None
@@ -44575,6 +44619,10 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
     ub_s = np.asarray(ub, dtype=np.float64)[:n_orig]
     s = np.round(np.clip(0.0, lb_s, ub_s))
     s[~np.isfinite(s)] = 0.0
+    # A column of a single value sits at the origin, whole or not (see
+    # ``_drop_still_columns``).
+    still = np.isfinite(lb_s) & (lb_s == ub_s)
+    s[still] = lb_s[still]
     S = np.flatnonzero(s)
     if S.size == 0:
         return None
@@ -44659,6 +44707,30 @@ def _miqp_origin_shift(qp_data, lb: np.ndarray, ub: np.ndarray, n_orig: int, mod
             c_new[:n_orig] = g_s
             _read_rows_at(ev, s, b, b_new, AS, qp_data.row_sense)
     return s, qp_data._replace(c=c_new, b_eq=b_new, obj_const=float(const_new))
+
+
+def _drop_still_columns(Q, still: np.ndarray):  # noqa: N803
+    """``Q`` without the rows and columns ``still``, whose variables are all 0.
+
+    Exact, as each dropped term has a factor 0. A model is convex on its box although
+    ``Q`` is indefinite when the negative curvature is that of a fixed variable
+    (``max y - 3 x**2`` with ``x`` fixed). The structured engine refuses such a ``Q``, so
+    each node was solved by the slower callback engine after a warning that says "P is not
+    positive semidefinite" of a convex model.
+    """
+    if _sp_issparse(Q):
+        import scipy.sparse as _sp
+
+        keep = np.ones(Q.shape[0])
+        keep[still] = 0.0
+        D = _sp.diags(keep)  # noqa: N806
+        out = (D @ Q @ D).asformat(Q.format)
+        out.eliminate_zeros()
+        return out
+    out = np.array(Q, dtype=np.float64)
+    out[still, :] = 0.0
+    out[:, still] = 0.0
+    return out
 
 
 def _read_rows_at(ev, s: np.ndarray, b: np.ndarray, b_new: np.ndarray, AS, row_sense) -> None:
@@ -49366,9 +49438,14 @@ def _solve_miqp_bb(
             int(np.count_nonzero(_s)),
             n_orig,
         )
+    _still = np.flatnonzero((lb == ub) & (lb == _s))
+    _still = _still[_still < n_orig]
+    if _still.size and _matrix_abs(_matrix_operand(_qp_q.Q)[_still, :]).sum() > 0.0:
+        _qp_q = _qp_q._replace(Q=_drop_still_columns(_qp_q.Q, _still))
     _const_q = float(_qp_q.obj_const)
     _c_q = np.asarray(_qp_q.c[:n_orig], dtype=np.float64)
-    _blocks_q = _blocks_m if _origin_shift is None else _miqp_blocks(_qp_q, n_orig)
+    _blocks_q = _blocks_m if _qp_q is qp_data else _miqp_blocks(_qp_q, n_orig)
+    _Q_q = _blocks_q.P_s
     _A_ub_q, _b_ub_q, _A_eq_q, _b_eq_q = (
         _blocks_q.A_ub,
         _blocks_q.b_ub,
@@ -49458,7 +49535,7 @@ def _solve_miqp_bb(
             _b_eq_q,
             t_start,
             time_limit,
-            Q=_Q_m,
+            Q=_Q_q,
         )
         how = "snapped"
         snapped_value = None if inc is None else float(inc[0])
@@ -49479,7 +49556,7 @@ def _solve_miqp_bb(
                 _b_eq_q,
                 t_start,
                 time_limit,
-                _Q_m,
+                _Q_q,
                 _round,
                 enabled=_tuning().round_fix_resolve,
                 has_incumbent=tree.incumbent() is not None,
@@ -49573,7 +49650,7 @@ def _solve_miqp_bb(
                 _b_eq_q,
                 t_start,
                 time_limit,
-                Q=_Q_m,
+                Q=_Q_q,
             )
             if (
                 rec is not None
@@ -49610,7 +49687,7 @@ def _solve_miqp_bb(
             _b_eq_q,
             t_start,
             time_limit,
-            Q=_Q_m,
+            Q=_Q_q,
         )
         if rec is not None and rec[0] == "optimal":
             if _recovered_point_passes_exit_gate(
@@ -49938,7 +50015,7 @@ def _solve_miqp_bb(
                 b_eq=_b_eq_q,
                 t_start=t_start,
                 time_limit=time_limit,
-                Q=_Q_m,
+                Q=_Q_q,
                 arbiter=lambda _p: _miqp_arbiter(np.asarray(_p, dtype=np.float64) + _s),
             )
             if _point is not None:
@@ -50060,7 +50137,7 @@ def _solve_miqp_bb(
         # actually returned -- ``objective`` claims that ``x`` achieves it.
         # #1543: evaluated in the shifted frame, where the expanded quadratic
         # does not cancel catastrophically (same function, exactly re-centred).
-        _obj_at_point = _objective_at_reported_point(_x_check - _s[:n_orig], _c_q, _const_q, Q=_Q_m)
+        _obj_at_point = _objective_at_reported_point(_x_check - _s[:n_orig], _c_q, _const_q, Q=_Q_q)
         # Worse (higher, in the internal minimisation sense) means the tree
         # fathomed and converged against a value no point attains, so its own
         # stopping test cannot be taken at face value; it is re-run below
