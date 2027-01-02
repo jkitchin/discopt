@@ -54,6 +54,8 @@ specific features:
 
 A feature that needs a missing extra raises an `ImportError` naming the extra
 to install. Design of experiments is a separate package: `pip install discopt-doe`.
+So is the elimination of variables that equations define:
+`pip install discopt-aggregation`.
 
 ## Build a model
 

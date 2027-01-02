@@ -98,6 +98,7 @@ tight = run_obbt(m, total_time_limit=5)  # LPs over the linear rows: .tightened_
 - **"Which convex relaxation is built for this term?"** → `convex-relaxation-expert`.
 - **"OA / RLT cut generation strategy"** → `convex-relaxation-expert`.
 - **"MINLP solve path selection"** → `minlp-solver-expert`.
+- **"Substitute variables defined by *nonlinear* equations"** (the `discopt-aggregation` plugin) → `minlp-solver-expert`.
 - **"Primal heuristic to find a starting incumbent"** → `heuristics-expert`.
 - **"HiGHS presolve internals"** → `highs-expert`.
 - **"SCIP presolve plugins"** → `scip-expert`.
