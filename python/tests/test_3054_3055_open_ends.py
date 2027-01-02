@@ -53,14 +53,18 @@ def test_a_point_that_misses_its_rows_proves_no_value(bend):
         assert 5 - 1e-4 <= own <= 7 + 1e-4
 
 
-def test_a_cut_on_variables_without_bounds_gives_no_false_bound():
-    """Cuts with coefficients 3e-15 off gave a bound of 3.0197. The point here is better."""
+@pytest.mark.parametrize("order", [(2, 0, 1, 3), (0, 1, 2, 3)])
+def test_a_cut_on_variables_without_bounds_gives_no_false_bound(order):
+    """Cuts with coefficients 3e-15 off gave a bound of 3.0197 in the first order, that of the
+    issue. The point here is better."""
     c = [0.9333333333333333, 0.3111111111111111, 1.2666666666666666, 0.09999999999999999]
     rows = [[1, THIRD, 2, 0.3], [0.3, 0.1, 0.3, 0]]
     b = [5.566666666666666, 0.5999999999999999]
     far = [-3002399000980393, 9007197002941173, 3.7222222916666667, 1]
     assert all(value(a, far) >= Fraction(rhs) for a, rhs in zip(rows, b))
-    m = milp(c, rows, b, [-INF, -3, -3, -3], [4, INF, 4, 5], [1, 1, 0, 1])
+    lo, hi, whole = [-INF, -3, -3, -3], [4, INF, 4, 5], [1, 1, 0, 1]
+    c, lo, hi, whole, far, *rows = ([v[j] for j in order] for v in (c, lo, hi, whole, far, *rows))
+    m = milp(c, rows, b, lo, hi, whole)
     r = m.solve(time_limit=3)
     assert r.bound <= float(value(c, far)) + 1e-9
     assert r.objective >= r.bound - 1e-6
