@@ -93,6 +93,7 @@ mod second_order;
 mod separate;
 mod shares;
 mod shrink;
+mod sphere;
 mod spins;
 mod stages;
 mod structure;
@@ -1297,6 +1298,17 @@ fn corner(model: &ModelRepr) -> Option<CheckedPoint> {
 
 fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
+    if let Some(first) = sphere::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let sense = model.objective_sense;
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.sphere = false;
+            search_nonlinear(model, &whole)
+        }));
+    }
     // Before anything that reads all of a large model again.
     if let Some(first) = pairs::solve(model, opts) {
         if first.status != SolveStatus::Unresolved {

@@ -746,6 +746,9 @@ pub struct Extra {
     /// Look for points by LPs where the products of a model have two sides. Read by the solver
     /// crate. Off: it is being measured.
     pub two_sided: bool,
+    /// Bound points on a sphere that keep apart or repel each other by a polynomial that is positive
+    /// on it. Read by the solver crate.
+    pub sphere: bool,
 }
 
 impl Default for Extra {
@@ -774,13 +777,14 @@ impl Default for Extra {
             few_shared: false,
             mixing: false,
             two_sided: false,
+            sphere: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 23] = [
+    pub const NAMES: [&'static str; 24] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -804,6 +808,7 @@ impl Extra {
         "few_shared",
         "mixing",
         "two_sided",
+        "sphere",
     ];
 
     /// The switch of the method called `name`.
@@ -832,6 +837,7 @@ impl Extra {
             "few_shared" => Some(&mut self.few_shared),
             "mixing" => Some(&mut self.mixing),
             "two_sided" => Some(&mut self.two_sided),
+            "sphere" => Some(&mut self.sphere),
             _ => None,
         }
     }
