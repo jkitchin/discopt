@@ -104,6 +104,7 @@ mod tableau;
 mod tables;
 mod tanks;
 mod tasks;
+mod taylor;
 mod thin;
 mod through;
 mod timestep;
@@ -113,6 +114,7 @@ mod valid;
 mod verdict;
 #[cfg(test)]
 mod verdict_tests;
+mod whole_rows;
 
 /// The README's example is a test.
 #[doc = include_str!("../README.md")]
@@ -1315,6 +1317,17 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         return Ok(then_search(first, opts, started, sense, |rest| {
             let mut whole = rest.clone();
             whole.extra.tanks = false;
+            search_nonlinear(&with_bound(model, bound), &whole)
+        }));
+    }
+    if let Some(first) = whole_rows::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.whole_rows = false;
             search_nonlinear(&with_bound(model, bound), &whole)
         }));
     }

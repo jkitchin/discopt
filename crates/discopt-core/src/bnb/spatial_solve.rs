@@ -752,6 +752,9 @@ pub struct Extra {
     /// Bound a network of stirred tanks by the best that a row of as many could make. Read by the
     /// solver crate.
     pub tanks: bool,
+    /// A model in few variables with many terms in a row by a tree that bounds each row by its
+    /// Taylor polynomial. Read by the solver crate.
+    pub whole_rows: bool,
 }
 
 impl Default for Extra {
@@ -782,13 +785,14 @@ impl Default for Extra {
             two_sided: false,
             sphere: true,
             tanks: true,
+            whole_rows: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 25] = [
+    pub const NAMES: [&'static str; 26] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -814,6 +818,7 @@ impl Extra {
         "two_sided",
         "sphere",
         "tanks",
+        "whole_rows",
     ];
 
     /// The switch of the method called `name`.
@@ -844,6 +849,7 @@ impl Extra {
             "two_sided" => Some(&mut self.two_sided),
             "sphere" => Some(&mut self.sphere),
             "tanks" => Some(&mut self.tanks),
+            "whole_rows" => Some(&mut self.whole_rows),
             _ => None,
         }
     }
