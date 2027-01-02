@@ -429,7 +429,24 @@ def cmd_import_scip_csv(a: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 
 
+#: Minima that are known better than in ``minlplib.solu``: the ``=best=`` there, and the
+#: ends between which the minimum is proved to lie. The published points meet
+#: ``|v|^2 <= t^2`` within 1e-8 to 1e-10, which lets ``t`` be up to 1e-4 short, so their
+#: values are below the minimum. The ends are from ``issue2893_emfl_exact_optimum.py``: a
+#: dual vector and a feasible point, both checked in rational arithmetic. An entry needs a
+#: proof like that, which trusts no solver; that a solver disagrees is no reason for one.
+PROVED_MINIMA: dict[str, tuple[float, float, float]] = {
+    "emfl050_3_3": (10.40173793, 10.401752120, 10.401752132),
+    "emfl050_5_5": (18.91165289, 18.913632936, 18.913632956),
+    "emfl100_3_3": (18.13236088, 18.132653104, 18.132653124),
+    "emfl100_5_5": (32.63818348, 32.638190298, 32.638190355),
+}
+
+
 def load_reference(solu: Path) -> dict[str, dict[str, Any]]:
+    """The rows of ``minlplib.solu``, with ``PROVED_MINIMA`` in the place of values that they
+    show to be too low. It applies to every solver, and only while the file still has the
+    value that was corrected."""
     ref: dict[str, dict[str, Any]] = collections.defaultdict(dict)
     for ln in solu.read_text().splitlines():
         p = ln.split()
@@ -437,6 +454,10 @@ def load_reference(solu: Path) -> dict[str, dict[str, Any]]:
             ref[p[1]][p[0].strip("=")] = float(p[2]) if len(p) > 2 else True
     if not ref:
         raise SystemExit(f"no oracle rows in {solu}")
+    for name, (published, _, high) in PROVED_MINIMA.items():
+        if name in ref and ref[name].get("best") == published:
+            ref[name] = {"opt": high}
+            print(f"{name}: scored against its proved minimum {high}, not {published}")
     return ref
 
 

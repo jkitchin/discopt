@@ -354,13 +354,16 @@ Drawing the figures:
   `--solu $M/minlplib.solu --meta <instancedata.csv> --versions "<text>"`.
   It also prints every `wrong` row with the size of its miss. Copy those into
   `comparison.md`: none is dropped, and the scoring is not loosened to clear one.
+  A reference is replaced only where exact arithmetic proves it wrong, for every solver at
+  once (`PROVED_MINIMA` in `scip_parity_panel.py`, so far the four `emfl` models).
 
 Measured 2026-12-30 at 30 s on `7dab128ec` (0.19.0), the run the docs show:
 - **Load.** Four workers, 3.4 h, with a load average of 8.3 at the start and 6.3 at the end.
-- **discopt-solver**: 912 solved, 1 scored wrong (`emfl050_5_5`, explained in
-  `comparison.md`), median solve time 0.15 s; none killed.
-- **SCIP 10.0.2**: 836 solved, 10 wrong, median 0.34 s; 6 killed at the grace and 2 at the
+- **discopt-solver**: 913 solved, 0 wrong, median solve time 0.15 s; none killed.
+- **SCIP 10.0.2**: 837 solved, 9 wrong, median 0.34 s; 6 killed at the grace and 2 at the
   memory cap.
+- **Scored again** in January 2027: both counts were one lower, and one wrong higher, when
+  `emfl050_5_5` was compared with MINLPLib's value.
 - **BARON**: the rows of 2026-12-26, reused.
 - **Cores.** `threads=1` does not limit the sparse factorization in discopt-solver;
   `RAYON_NUM_THREADS=1` does. On the 189 instances proved in 2 s or more, rerun at the same

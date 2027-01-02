@@ -335,12 +335,18 @@ How the three were run, and why it is set up this way:
   `scip_parity_panel.classify`. A proof that disagrees with the reference counts as
   wrong, however small the miss. The wrong rows are listed below with the size of the
   miss, so a miss at the tolerance can be told from a real error.
+- **Four references are corrected**, for every solver: those of the `emfl` models. The
+  points MINLPLib has for them miss their constraints by up to 1e-8, and their values are
+  below the true minimum for it. That minimum is known from a proof in exact arithmetic that
+  relies on no solver (`discopt_benchmarks/scripts/issue2893_emfl_exact_optimum.py`), and is
+  used instead. For `emfl050_5_5` it lies between 18.913632936 and 18.913632956, where
+  MINLPLib has 18.911653.
 
 Solved, of 1,610 (30 s):
 
-- **discopt-solver**: 912, with 1 scored wrong (explained below). Median solve time over
-  the solved instances was 0.15 s.
-- **SCIP**: 836, with 10 wrong. Median 0.34 s.
+- **discopt-solver**: 913, with no wrong answer. Median solve time over the solved
+  instances was 0.15 s.
+- **SCIP**: 837, with 9 wrong. Median 0.34 s.
 - **BARON**: 795, with 10 wrong. Median 0.19 s.
 
 A median over solved instances favours a solver that gives up on the slow ones, so here
@@ -352,12 +358,7 @@ are the sums over all 1,610, with an unsolved or wrong instance charged the full
 
 The wrong answers:
 
-- **discopt-solver**
-  - `emfl050_5_5`: claimed optimal at 18.91363 against the reference 18.91165, relative
-    1e-4. The reference point uses the library's feasibility tolerance. With its distance
-    variables raised until every constraint holds exactly, that point is worth 18.91457,
-    and the best of the six published points 18.91369, both above discopt's value. So we
-    do not think a better feasible point was missed, but the row stays counted as wrong.
+- **discopt-solver**: none.
 - **SCIP**
   - `glider50`, `glider100`, `glider200`, `glider400`: claimed infeasible, but they
     have a known optimum.
@@ -365,7 +366,6 @@ The wrong answers:
   - `ex1252a`: stopped at the gap limit at 131453 against 128894, a 1.9% miss.
   - `ex8_5_4`, `ex8_5_3`, `st_qpc-m3b`: misses of 1e-6 to 5e-6 absolute, at or
     just past the tolerance.
-  - `emfl050_5_5`: claimed optimal at 18.91358 against 18.91165, as above.
 - **BARON**
   - `hda`: claimed infeasible, but it has a known optimum.
   - `ex1252`, `ex7_3_5`, `nvs05`: misses of 42%, 39% and 7%. SCIP run through GAMS on
@@ -373,7 +373,12 @@ The wrong answers:
     not the cause.
   - `ibs2`, `gasnet`, `maxmineig2`, `ex8_5_3`, `gear2`: misses of 2e-6 to 6e-4
     relative.
-  - `emfl050_5_5`: a bound that crosses the reference at the time limit.
+  - `emfl050_5_5`: a bound that crosses MINLPLib's value at the time limit. This row was
+    not scored again with the corrected reference.
+
+Until January 2027 this page counted `emfl050_5_5` as wrong for discopt-solver (18.91363)
+and SCIP (18.91358), by MINLPLib's value. Both are right. The figures below are from before
+that correction: each of the two solves one more than they show.
 
 "One thread" is what each solver was asked for, not a limit the machine enforced. In
 discopt-solver the linear algebra of the interior-point solver could still use more cores
@@ -389,7 +394,7 @@ Which instances each solves:
 
 ![Instances each solver solves](_static/benchmarks/minlplib_venn.png)
 
-All three solve 677 instances, and together they solve 1,001. discopt-solver alone solves
+All three solve 677 instances, and together they solve 1,002. discopt-solver alone solves
 70, SCIP alone 30 and BARON alone 36. Many of those are whole model families:
 `autocorr_bern`, `rsyn` and `sssd` for discopt, `squfl`, `p_ball` and `gastrans` for SCIP,
 `crudeoil_lee` and `arki` for BARON.
@@ -435,12 +440,12 @@ Solved, of 1,610 (60 s):
 
 - **discopt-solver**: 912, with no wrong answer. Median solve time over the solved
   instances was 0.18 s.
-- **SCIP**: 877, with 10 wrong. Median 0.44 s.
+- **SCIP**: 878, with 9 wrong. Median 0.44 s.
 - **BARON**: 828, with 13 wrong. Median 0.21 s.
 
 The wrong answers are those of the 30 s run, plus three of BARON's:
 
-- **SCIP**: the same ten.
+- **SCIP**: the same nine.
 - **BARON**: the same ten, and `product` (claimed optimal, relative miss 1.7e-3),
   `qspp_0_12_0_1_10_1` and `qspp_0_14_0_1_10_1` (the bound reported at the time
   limit crosses the reference by 15–18%).

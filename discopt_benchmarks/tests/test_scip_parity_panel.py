@@ -48,6 +48,46 @@ def test_classify(row, ref, maximize, want):
     assert panel.classify(row, ref, maximize) == want
 
 
+def _solu(tmp_path, *lines):
+    path = tmp_path / "minlplib.solu"
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+def test_a_proved_minimum_replaces_a_published_value_below_it(tmp_path):
+    """``emfl050_5_5``: the published point misses its rows by 1e-8, and its value is 1.05e-4
+    below the minimum. The right answers of two solvers were scored wrong for it."""
+    solu = _solu(
+        tmp_path,
+        "=best= emfl050_5_5 18.9116528900",
+        "=bestdual= emfl050_5_5 18.9055091500",
+        "=opt= ex1221 7.66718007",
+    )
+    ref = panel.load_reference(solu)
+    assert ref["ex1221"] == {"opt": OPT}
+
+    def score(objective, bound, status="optimal"):
+        row = {"status": status, "objective": objective, "bound": bound}
+        return panel.classify(row, ref["emfl050_5_5"], False)
+
+    assert score(18.91363529626712, 18.913632595056704) == "solved"  # discopt
+    assert score(18.91358, 18.9135) == "solved"  # SCIP
+    # It is still a reference: both sides of it are wrong.
+    assert score(18.9100, 18.9100) == "wrong"
+    assert score(18.9170, 18.9170) == "wrong"
+    assert score(18.9300, 18.9170, "time_limit") == "wrong"
+
+
+def test_a_published_value_that_has_changed_is_kept(tmp_path):
+    solu = _solu(tmp_path, "=best= emfl050_5_5 18.9136329500")
+    assert panel.load_reference(solu)["emfl050_5_5"] == {"best": 18.91363295}
+
+
+def test_the_ends_of_a_proved_minimum_agree():
+    for published, low, high in panel.PROVED_MINIMA.values():
+        assert published < low <= high <= low + 1e-7
+
+
 def test_bucket():
     ref = {"opt": OPT}
     assert panel.bucket({"objective": None}, ref, False) == "A"
