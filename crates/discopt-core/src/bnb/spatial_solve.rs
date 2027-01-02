@@ -741,7 +741,8 @@ pub struct Extra {
     /// 311). Read by the solver crate.
     pub faces: bool,
     /// A quadratic model that is given in polar coordinates, or has parts that 0/1 variables
-    /// switch on, is tried with semidefinite relaxations (`docs/dev/performance-plan.md`,
+    /// switch on, is tried with semidefinite relaxations, and a continuous one that is not solved soon
+    /// with one (`docs/dev/performance/3053-relaxation-amid.md`, `docs/dev/performance-plan.md`,
     /// section 312). Read by the solver crate.
     pub semidefinite: bool,
     /// A model with equations that only one side of is convex, the side that the objective
@@ -808,6 +809,9 @@ pub struct Extra {
     /// Facilities to open and customers who share out what they want among them at a cost that is a square, by
     /// a tree over the facilities alone (`docs/dev/performance/3053-facilities.md`). Read by the solver crate.
     pub facilities: bool,
+    /// A dense convex square part as a sum of squares with a column each, in a model with integers
+    /// (`docs/dev/performance/3053-dense-squares.md`). Read by the solver crate.
+    pub dense_squares: bool,
 }
 
 impl Default for Extra {
@@ -845,13 +849,14 @@ impl Default for Extra {
             assignments: true,
             lists: true,
             facilities: true,
+            dense_squares: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 32] = [
+    pub const NAMES: [&'static str; 33] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -884,6 +889,7 @@ impl Extra {
         "assignments",
         "lists",
         "facilities",
+        "dense_squares",
     ];
 
     /// The switch of the method called `name`.
@@ -921,6 +927,7 @@ impl Extra {
             "assignments" => Some(&mut self.assignments),
             "lists" => Some(&mut self.lists),
             "facilities" => Some(&mut self.facilities),
+            "dense_squares" => Some(&mut self.dense_squares),
             _ => None,
         }
     }

@@ -96,6 +96,7 @@ before discopt_options.
   assignments=1       0 bounds no quadratic assignment by a small assignment problem for each choice
   lists=1             0 lists no points of nonlinear parts in whole numbers, such as cutting patterns
   facilities=1        0 searches no facilities to open without the shares of their customers
+  dense_squares=1     0 writes no dense convex square part as a sum of squares
   near_points=1       0 starts no local search from a point that is nearly feasible
   plunge=0            1 goes on with a child of the last node while the gap is wide
   nlp.NAME            the option NAME of the NLP solver POUNCE, such as nlp.max_iter=500

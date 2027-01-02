@@ -63,6 +63,13 @@ const SLIGHT: f64 = 1e-4;
 /// Most time of one local solve, and share of a limit for a relaxation before a search.
 const LOCAL_MAX: Duration = Duration::from_secs(10);
 const SHARE: u32 = 4;
+/// Parts of the time limit for a search before the relaxation in [`amid`], and for that one.
+const BEFORE: u32 = 40;
+const AMID: u32 = 20;
+/// The limit that stands for none there.
+const NO_LIMIT: Duration = Duration::from_secs(120);
+/// A caller who allows no more nodes than this wants no second search.
+const FEW_NODES: usize = 1000;
 /// A multiplier below this part of the largest one does not keep a row.
 const KEPT: f64 = 1e-6;
 
@@ -253,6 +260,66 @@ pub(crate) fn solve_after(
         }
     }
     Ok(both)
+}
+
+/// `search` of a continuous quadratic model that is not convex, with one Shor relaxation on the way:
+/// where the search is not done in a short time the relaxation gets a little more, and where that
+/// does not settle the model either the search starts again with the better point and bound.
+///
+/// The relaxation is tight for most power networks and for few other models, and one look at it says so.
+pub(crate) fn amid(
+    model: &ModelRepr,
+    opts: &SolveOptions,
+    search: impl Fn(&SolveOptions) -> Result<Solution, BuildRefusal>,
+) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
+    let limit = opts.time_limit.unwrap_or(NO_LIMIT);
+    let hooked = opts.judge.is_some() || opts.completion.is_some() || opts.switched;
+    let plain = |v: &discopt_core::expr::VarInfo| v.size == 1 && v.var_type == VarType::Continuous;
+    let fits = opts.extra.semidefinite
+        && !hooked
+        // A part of the time says nothing there.
+        && !clock::is_deterministic()
+        && opts.max_nodes > FEW_NODES
+        && model.n_vars.max(model.constraints.len()) <= MAX_SIZE
+        && model.variables.iter().all(plain)
+        && (model.constraints.iter().map(|c| c.body))
+            .chain([model.objective])
+            .all(|body| model.arena.is_quadratic(body));
+    if !fits || is_linear(model) || is_convex(model, started.checked_add(limit / AMID)) {
+        return search(opts);
+    }
+    let mut short = opts.clone();
+    short.time_limit = Some(limit / BEFORE);
+    let mut first = match search(&short) {
+        // It was not even begun in that time.
+        Err(why) if why.kind == RefusalKind::Deadline => crate::unstarted(model, opts),
+        answer => answer?,
+    };
+    if !matches!(
+        first.status,
+        SolveStatus::TimeLimit | SolveStatus::Unresolved
+    ) {
+        return Ok(first);
+    }
+    first.status = SolveStatus::Unresolved;
+    let sense = model.objective_sense;
+    let both = crate::then_search(first, opts, started, sense, |rest| {
+        let mut own = rest.clone();
+        own.time_limit = Some(limit / AMID);
+        let mut found = settled(model, &own, &RelaxationOptions::default(), true)?.0;
+        if found.status == SolveStatus::TimeLimit {
+            found.status = SolveStatus::Unresolved;
+        }
+        if let (Some(log), SolveStatus::Unresolved) = (&opts.log, found.status) {
+            log.line("the semidefinite relaxation does not close it");
+        }
+        Ok(found)
+    });
+    if both.status != SolveStatus::Unresolved {
+        return Ok(both);
+    }
+    Ok(crate::then_search(both, opts, started, sense, search))
 }
 
 /// `model` with `rows` too, which its points keep.
@@ -1010,4 +1077,102 @@ fn relaxed(
         followed(&rows[..count], &squares, start, lo, hi);
     }
     out
+}
+
+#[cfg(test)]
+mod amid_tests {
+    use super::*;
+    use crate::nodes_tests::whole;
+    use crate::{Model, ObjectiveSense as Sense};
+    use discopt_core::expr::VarType::{Continuous, Integer};
+    use std::cell::Cell;
+
+    /// The point of `x y = 1` next to the origin, which the relaxation finds.
+    fn hyperbola() -> ModelRepr {
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -4.0, 4.0).unwrap();
+        let y = m.add_var(Continuous, -4.0, 4.0).unwrap();
+        m.add_constraint(1.0, x * y, 1.0).unwrap();
+        m.set_objective(Sense::Minimize, x * x + y * y).unwrap();
+        whole(&m)
+    }
+
+    /// Three signs, two of which are the same: -1, and -3/2 in the relaxation.
+    fn triangle(kind: VarType) -> ModelRepr {
+        let mut m = Model::new();
+        let [x, y, z] = [(); 3].map(|_| m.add_var(kind, -1.0, 1.0).unwrap());
+        m.set_objective(Sense::Minimize, x * y + y * z + z * x)
+            .unwrap();
+        whole(&m)
+    }
+
+    #[test]
+    fn the_relaxation_closes_what_the_search_has_not() {
+        for begun in [true, false] {
+            let m = hyperbola();
+            let calls = Cell::new(0);
+            let found = amid(&m, &SolveOptions::default(), |opts| {
+                calls.set(calls.get() + 1);
+                let kind = RefusalKind::Deadline;
+                let detail = String::new();
+                match begun {
+                    true => Ok(crate::unstarted(&m, opts)),
+                    false => Err(BuildRefusal { kind, detail }),
+                }
+            });
+            let found = found.unwrap();
+            assert_eq!((found.status, calls.get()), (SolveStatus::Optimal, 1));
+            assert!((found.objective.unwrap() - 2.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn the_search_goes_on_where_the_relaxation_is_open() {
+        let m = triangle(Continuous);
+        let limit = Duration::from_secs(40);
+        let opts = SolveOptions {
+            time_limit: Some(limit),
+            ..Default::default()
+        };
+        let times = std::cell::RefCell::new(Vec::new());
+        let found = amid(&m, &opts, |opts| {
+            times.borrow_mut().push(opts.time_limit.unwrap());
+            Ok(crate::unstarted(&m, opts))
+        });
+        assert_ne!(found.unwrap().status, SolveStatus::Optimal);
+        let times = times.into_inner();
+        assert_eq!((times.len(), times[0]), (2, limit / BEFORE));
+        // The second has the rest, and all three together what the caller allows.
+        assert!(times[1] < limit && times[1] > limit / 2);
+    }
+
+    #[test]
+    fn other_models_are_searched_once() {
+        let once = |m: &ModelRepr, opts: &SolveOptions| {
+            let calls = Cell::new(0);
+            amid(m, opts, |opts| {
+                calls.set(calls.get() + 1);
+                Ok(crate::unstarted(m, opts))
+            })
+            .unwrap();
+            calls.get()
+        };
+        let open = triangle(Continuous);
+        let given = SolveOptions::default();
+        assert_eq!(once(&open, &given), 2);
+        assert_eq!(once(&triangle(Integer), &given), 1);
+        let few = SolveOptions {
+            max_nodes: 100,
+            ..given.clone()
+        };
+        assert_eq!(once(&open, &few), 1);
+        let mut off = given.clone();
+        off.extra.semidefinite = false;
+        assert_eq!(once(&open, &off), 1);
+        // Convex.
+        let mut m = Model::new();
+        let x = m.add_var(Continuous, -4.0, 4.0).unwrap();
+        m.set_objective(Sense::Minimize, x * x - x).unwrap();
+        assert_eq!(once(&whole(&m), &given), 1);
+    }
 }

@@ -33,6 +33,7 @@ mod cuts;
 mod cuts_tests;
 #[cfg(test)]
 mod debug_tests;
+mod dense_squares;
 mod direct;
 mod disjunct;
 mod dyadic;
@@ -1031,6 +1032,37 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     }
     let started = left.as_ref().map_or(began, |_| Instant::now());
     let opts = left.as_ref().unwrap_or(opts);
+    let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
+    if let Some(own) = dense_squares::Squares::of(model, opts, deadline) {
+        if let Some(log) = &opts.log {
+            log.line(&format!(
+                "{} products as {} squares, {:.1e} off the bound",
+                own.products,
+                own.count(),
+                own.off
+            ));
+        }
+        let _part = within("dense squares");
+        let mut inner = own.with_points(remaining(opts, started));
+        inner.extra.dense_squares = false;
+        let _form = stands_as_it_is(own.lowered.model(), model);
+        let found = search_methods(own.lowered.model(), &inner)?;
+        let found = own.lowered.judge(found, opts, deadline);
+        if found.status != SolveStatus::Unresolved {
+            return Ok(found);
+        }
+        return Ok(then_search(
+            found,
+            opts,
+            started,
+            model.objective_sense,
+            |rest| {
+                let mut whole = rest.clone();
+                whole.extra.dense_squares = false;
+                search_methods(model, &whole)
+            },
+        ));
+    }
     // Before the products of its 0/1 variables are written out.
     if let Some(first) = assignments::solve(model, opts) {
         if first.status != SolveStatus::Unresolved {
@@ -1131,7 +1163,7 @@ fn by_methods(
                 return match first {
                     Some(answer) => Ok(answer),
                     None => curves::watched(model, &remaining(opts, started), |opts| {
-                        search_nonlinear(model, opts)
+                        relaxation::amid(model, opts, |opts| search_nonlinear(model, opts))
                     }),
                 };
             }

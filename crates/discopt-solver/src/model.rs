@@ -1805,7 +1805,7 @@ impl Model {
     /// | `lp_dive` | 1 | 0 leaves out the dive through the relaxation's linear programs, for a model with integers that has no point after the first look for one |
     /// | `relaxation_milp` | 1 | 0 leaves out the MILP of the relaxation, which a search with integers and an objective solves beside its tree for a bound and points |
     /// | `faces` | 1 | 0 searches the box of a nonconvex model with at most 8 continuous variables also where all of it grows with a power of a factor on them, and so the faces of the box would do |
-    /// | `semidefinite` | 1 | 0 tries no semidefinite relaxations on a quadratic model that is given in polar coordinates, as `v w cos(s - t)`, or has quadratic parts that 0/1 variables switch on |
+    /// | `semidefinite` | 1 | 0 tries no semidefinite relaxations on a quadratic model that is given in polar coordinates, as `v w cos(s - t)`, or has quadratic parts that 0/1 variables switch on, and none amid the search of a continuous one |
     /// | `one_sided` | 1 | 0 tries no bound from the convex sides of the rows alone, at the multipliers of the best point, on a model whose equations have one each |
     /// | `timestep` | 1 | 0 does not divide out a variable that only sets the scale of others, such as the step in a model of the least time |
     /// | `stages` | 1 | 0 tries no dynamic programming on a model of stages whose states are linear for a given control, such as a reactor with a choice of catalyst along its length |
@@ -1823,6 +1823,7 @@ impl Model {
     /// | `assignments` | 1 | 0 does not bound a quadratic assignment problem by one small assignment problem for each choice, with a tree over the places |
     /// | `lists` | 1 | 0 does not replace nonlinear parts in whole numbers that meet only in sums, such as cutting patterns and how often each is run, by the list of their points |
     /// | `facilities` | 1 | 0 does not take the shares of the customers out of a model of facilities to open with costs that are squares of the shares |
+    /// | `dense_squares` | 1 | 0 does not write a dense convex square part as a sum of squares with a column each |
     /// | `relaxation` | `off` | what a nonconvex model is tried with before the search, see below |
     /// | `nlp.NAME` | POUNCE's | the option `NAME` of the NLP solver, a number or a word |
     ///

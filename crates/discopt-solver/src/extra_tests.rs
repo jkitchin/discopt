@@ -616,6 +616,7 @@ const CURVATURE: Extra = Extra {
     assignments: true,
     lists: true,
     facilities: true,
+    dense_squares: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the
@@ -787,6 +788,8 @@ fn tangents_of_products_of_binaries_keep_the_listed_optimum() {
         let up = case % 3 != 0 && up;
         let best = if up { best } else { -best };
         m.set_option("keep_search", 0.0).unwrap();
+        // That step would solve most of these without a column per product.
+        m.set_option("dense_squares", 0.0).unwrap();
         for option in [0.0, 1.0] {
             m.set_option("root_cuts", option).unwrap();
             let lines = counted(&mut m, " rows over products");
