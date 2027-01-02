@@ -74,6 +74,7 @@ mod nodes_tests;
 mod objectives;
 mod once;
 mod one_sided;
+mod orders;
 mod outer;
 mod outer_point;
 mod pairs;
@@ -1026,6 +1027,18 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
     }
     let started = left.as_ref().map_or(began, |_| Instant::now());
     let opts = left.as_ref().unwrap_or(opts);
+    // Before the products of its 0/1 variables are written out.
+    if let Some(first) = orders::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.orders = false;
+            search_methods(&with_bound(model, bound), &whole)
+        }));
+    }
     let linear = linear::solve_linear(model, opts);
     let mut found = None;
     if linear.is_none() && check_nesting(model).is_ok() {

@@ -145,7 +145,7 @@ impl Block {
 }
 
 /// A `d` for which `a + d I` is proven positive semidefinite, close to the least one.
-fn shortfall(a: &[f64], k: usize, size: f64) -> Option<f64> {
+pub(crate) fn shortfall(a: &[f64], k: usize, size: f64) -> Option<f64> {
     if !size.is_finite() {
         return None;
     }

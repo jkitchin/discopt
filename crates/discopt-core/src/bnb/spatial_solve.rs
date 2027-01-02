@@ -793,6 +793,9 @@ pub struct Extra {
     /// A model of sums of functions of one variable in layers, with few inputs, such as a trained network of
     /// splines, by a tree over the inputs (`layers` in `discopt-solver`).
     pub layers: bool,
+    /// An order of things whose cost depends on what lies between what, such as a layout in one row, by one
+    /// small semidefinite matrix for each thing (`orders` in `discopt-solver`).
+    pub orders: bool,
 }
 
 impl Default for Extra {
@@ -825,13 +828,14 @@ impl Default for Extra {
             whole_rows: true,
             places: true,
             layers: true,
+            orders: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 27] = [
+    pub const NAMES: [&'static str; 28] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -859,6 +863,7 @@ impl Extra {
         "whole_rows",
         "places",
         "layers",
+        "orders",
     ];
 
     /// The switch of the method called `name`.
@@ -891,6 +896,7 @@ impl Extra {
             "whole_rows" => Some(&mut self.whole_rows),
             "places" => Some(&mut self.places),
             "layers" => Some(&mut self.layers),
+            "orders" => Some(&mut self.orders),
             _ => None,
         }
     }
