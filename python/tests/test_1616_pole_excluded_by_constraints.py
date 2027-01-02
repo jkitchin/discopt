@@ -112,6 +112,15 @@ def test_the_model_as_written_certifies(caplog):
     assert not _pole_warnings(caplog)
 
 
+def test_genuine_pole_is_unbounded(caplog):
+    """The default route follows ``x -> 0-``. It had no bound and no proof that there is none."""
+    with caplog.at_level(logging.WARNING, logger="discopt.solver"):
+        r = _genuine_pole().solve(time_limit=30)
+    assert r.status == "unbounded" and r.bound is None and not r.gap_certified
+    assert not _pole_warnings(caplog)
+
+
+@pytest.mark.usefixtures("python_routes")
 def test_genuine_pole_keeps_the_pole_warning(caplog):
     with caplog.at_level(logging.WARNING, logger="discopt.solver"):
         r = _genuine_pole().solve(time_limit=30)

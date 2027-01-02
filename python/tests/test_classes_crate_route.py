@@ -515,10 +515,13 @@ def test_a_refuted_proof_of_infeasibility_is_told(caplog):
     assert "called the model infeasible" in caplog.text
 
 
-def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch):
+@pytest.mark.parametrize("share", [S._CONVEX_SEARCH_SHARE, 0.0])
+def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch, share):
     """Three points in the plane, one of them the best place: the norm there has no slope, so
-    the multipliers prove little, and the other route goes on from the point."""
+    the multipliers prove little. The search for convex models goes on from the point, and
+    without time for that the other route does."""
     monkeypatch.setenv("DISCOPT_PRESOLVE_APPLY", "0")
+    monkeypatch.setattr(S, "_CONVEX_SEARCH_SHARE", share)
     m = Model("median")
     x = m.continuous("x", shape=(2,), lb=-1e3, ub=1e3)
     d = m.continuous("d", shape=(3,), lb=0, ub=1e4)
@@ -526,7 +529,8 @@ def test_the_point_of_an_open_local_solve_is_kept(crate, monkeypatch):
         m.subject_to((x[0] - a) ** 2 + (x[1] - b) ** 2 <= d[k] ** 2)
     m.minimize(10 * d[0] + d[1] + d[2])
     r = m.solve(time_limit=30)
-    assert crate == [("continuous", "feasible")]
+    assert crate == [("continuous", "feasible")] + [("convex", "optimal")] * (share > 0)
+    assert r.algorithm_route.startswith("rust-convex" if share else "convex-nlp")
     assert r.gap_certified and r.objective == pytest.approx(7.0, abs=1e-3) and r.bound <= 7 + 1e-9
 
 

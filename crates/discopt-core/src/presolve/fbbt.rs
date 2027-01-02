@@ -2199,6 +2199,11 @@ impl WalkBox<'_> {
     fn hold(&mut self, v: usize, to: &Interval) {
         let old = self.bounds[v];
         let new = old.intersect(to);
+        if new.lo == new.hi && new.lo.is_infinite() {
+            // No number is in it, and no one reads it as empty: `log(1 + exp(x)) <= 0` holds
+            // from `x = -37` on in floating point, and asks for `x <= log(0)`.
+            return;
+        }
         if new.lo != old.lo || new.hi != old.hi {
             self.before.push((v, old));
             self.bounds[v] = new;
@@ -4110,6 +4115,32 @@ mod tests {
     use crate::expr::*;
 
     // -- Interval arithmetic tests --
+
+    /// The interval of `x` was `[-inf, -inf]`, which a reduced model had as its bounds, and what
+    /// was built on that model raised.
+    #[test]
+    fn a_bound_is_a_number() {
+        let mut arena = ExprArena::new();
+        let x = arena.add(ExprNode::Variable {
+            name: "x".into(),
+            index: 0,
+            size: 1,
+            shape: vec![],
+        });
+        let exp = |arena: &mut ExprArena, arg| {
+            let args = vec![arg];
+            arena.add(ExprNode::FunctionCall {
+                func: MathFunc::Exp,
+                args,
+            })
+        };
+        let body = exp(&mut arena, x);
+        let node_bounds = forward_propagate(&arena, body, &[Interval::new(f64::NEG_INFINITY, 4.0)]);
+        let mut bounds = [Interval::new(f64::NEG_INFINITY, 4.0)];
+        let most = Interval::new(f64::NEG_INFINITY, 0.0);
+        backward_propagate(&arena, body, most, &node_bounds, &mut bounds);
+        assert!(bounds[0].hi > f64::NEG_INFINITY, "{:?}", bounds[0]);
+    }
 
     #[test]
     fn test_interval_add() {

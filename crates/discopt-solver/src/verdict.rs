@@ -12,6 +12,7 @@
 //! caller who writes rows is searched that way from the start: there the rows go into the tree.
 
 use crate::cuts;
+use crate::falls;
 use crate::nodes::{watch, Now};
 use crate::separate::breaks;
 use crate::{
@@ -371,6 +372,7 @@ pub fn solve_judged(
         let found = {
             let _form = stands_as_it_is(&current, given);
             let _stoppable = clock::stoppable();
+            let _asking = falls::asks_on_the_way();
             match asks_first {
                 true => crate::solve(&current, &own).map(Some),
                 false => by(&current, &own),

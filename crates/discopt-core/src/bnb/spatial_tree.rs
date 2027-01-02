@@ -29,9 +29,9 @@ use crate::bnb::minor_cuts::{collect_minor_blocks, separate_minors, MinorBlock};
 use crate::bnb::obj_floor::box_floor;
 use crate::bnb::search_memory::Record;
 use crate::bnb::spatial_kernel::{
-    assemble_node_lp_with_cuts, farkas_robust_all_nodes_enabled, solve_spatial_node_tol,
-    solve_spatial_node_with_cuts, AssembledLp, EnvTerm, FixedRow, SpatialKernelSpec,
-    SpatialNodeResult, UniTerm,
+    assemble_node_lp_with_cuts, exact_ties, farkas_robust_all_nodes_enabled,
+    solve_spatial_node_tol, solve_spatial_node_with_cuts, AssembledLp, EnvTerm, FixedRow,
+    SpatialKernelSpec, SpatialNodeResult, UniTerm,
 };
 use crate::bnb::spatial_propagate::{
     order_crossed_box, propagate_spec_fixpoint, propagate_spec_fixpoint_with_proofs, ProofRows,
@@ -1627,6 +1627,7 @@ fn solve_tree(
     mut region: Option<&mut RegionFn<'_>>,
     asking: Option<&Asking>,
 ) -> SpatialTreeResult {
+    let _ties = exact_ties();
     let mut n_lns_hook_calls = 0usize;
     let mut n_lns_hook_improvements = 0usize;
     let mut n_primal_hook_calls = 0usize;

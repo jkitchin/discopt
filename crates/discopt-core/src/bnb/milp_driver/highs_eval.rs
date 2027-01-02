@@ -58,6 +58,9 @@ impl EvalStats {
     }
 }
 
+/// Nodes without a proven bound, if half of all are, before exact arithmetic is asked for one.
+const UNPROVEN_NODES: usize = 100;
+
 /// The search's node evaluation over the local domain.
 #[derive(Clone)]
 pub(super) struct HighsEval {
@@ -144,6 +147,11 @@ pub(super) struct HighsEval {
     pub terms: Option<std::sync::Arc<crate::bnb::convex_terms::ConvexTerms>>,
     pub term_points: Vec<(Vec<f64>, f64)>,
     pub held: bool,
+    /// Optimal node LPs, and those of them whose bound was not proven.
+    pub bounds: (usize, usize),
+    /// Whether the bounds of the nodes are proven in exact arithmetic where floating point does
+    /// not do it ([`Self::proving`]).
+    pub exact: bool,
     /// `DISCOPT_MILP_CONFLICT`: keep the verified Farkas ray of an LP-infeasible
     /// node (solve coordinates) in [`Self::ray`] for its dual proof.
     pub keep_ray: bool,
@@ -221,7 +229,31 @@ impl HighsEval {
             terms: ctx.opts.convex_terms.clone(),
             term_points: Vec::new(),
             held: false,
+            bounds: (0, 0),
+            exact: false,
         })
+    }
+
+    /// `ctx` for the LP of a node. Where a cost ties with the rows on a column without a bound,
+    /// its reduced cost is 0 but for rounding, and multipliers in floating point prove nothing.
+    /// A node without a bound of its own is as good as its parent for ever: a model with one
+    /// integer column, `-3 <= x`, took 59000 nodes and was no closer. Once most nodes are like
+    /// that, their bounds are proven in exact arithmetic, or not at all if that is much work.
+    pub fn proving<'x>(&self, ctx: &NodeCtx<'x>) -> NodeCtx<'x> {
+        let much = || ctx.exact_is_too_much.load(Relaxed);
+        NodeCtx {
+            exact_bounds: (ctx.exact_bounds)
+                .or((self.exact && !much()).then_some(recession::SECOND_LOOK)),
+            ..*ctx
+        }
+    }
+
+    /// Count the bound of a node's optimal LP, proven or not.
+    fn note_bound(&mut self, proven: bool) {
+        self.bounds.0 += 1;
+        self.bounds.1 += usize::from(!proven);
+        let (all, without) = self.bounds;
+        self.exact |= without >= UNPROVEN_NODES && 2 * without >= all && !in_sub_mip();
     }
 
     /// Install a box on the local domain as branching changes from its global
@@ -377,6 +409,7 @@ impl HighsEval {
                 Some(SearchResult::Open)
             }
             NodeLpVerdict::Abstain { incumbent } => {
+                self.note_bound(false);
                 self.offer(incumbent);
                 self.point = None;
                 self.point_full = None;
@@ -407,6 +440,7 @@ impl HighsEval {
                 Some(SearchResult::Open)
             }
             NodeLpVerdict::Bound { bound, integral } => {
+                self.note_bound(true);
                 self.basis = Some(nl.sol.basis.clone());
                 node.lp_objective = nl.sol.obj + oc;
                 node.estimate = node.lp_objective;
@@ -558,7 +592,7 @@ impl HighsEval {
             self.dom.clear_changed_cols();
             let (fl, fu) = self.lp_box(ctx);
             let nl = node_lp(
-                ctx,
+                &self.proving(ctx),
                 fit_basis_to_box(
                     self.basis.clone(),
                     self.basis_d.as_deref(),

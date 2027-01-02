@@ -114,7 +114,7 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
     let middle: Vec<f64> = lo.iter().zip(&hi).map(middle).collect();
     let mut local = PounceLocal::new(model).ok()?;
     local = local.with_options(&crate::briefly(opts)).ok()?;
-    let mut check = PointCheck::new(model).ok()?;
+    let mut check = (PointCheck::new(model).ok()?).on_the_way(opts.on_the_way);
     let mut out = crate::unstarted(model, opts);
     (out.method, out.status) = (SolveMethod::Decomposition, SolveStatus::Unresolved);
     let left = || time.map_or(Duration::MAX, |t| t.saturating_sub(started.elapsed()));
@@ -128,7 +128,13 @@ pub(crate) fn solve(model: &ModelRepr, opts: &SolveOptions) -> Option<Solution> 
         let Some((x, k)) = local.solve_dual(&from, &lo, &hi, left()) else {
             continue;
         };
-        let Ok(point) = check.check(&x) else { continue };
+        let Ok(mut point) = check.check(&x) else {
+            continue;
+        };
+        if opts.on_the_way {
+            // The value of the last answer was one that no point on the rows has.
+            point = check.cleaned(&point).unwrap_or(point);
+        }
         let value = sign * point.objective;
         if out.objective.is_none_or(|v| value < sign * v) {
             (out.x, out.objective) = (Some(point.x.clone()), Some(point.objective));

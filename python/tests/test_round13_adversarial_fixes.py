@@ -759,8 +759,8 @@ def test_the_epigraph_form_can_be_switched_off(monkeypatch):
     monkeypatch.setenv("DISCOPT_KINK_EPIGRAPH", "0")
     # The route is under test. To the end it takes 11 s: the next test has a value from it.
     off = m.solve(time_limit=1)
-    assert on.algorithm_route.startswith("convex-nlp")
-    assert not off.algorithm_route.startswith("convex-nlp")
+    assert on.algorithm_route.startswith(("rust-convex", "convex-nlp"))
+    assert not off.algorithm_route.startswith(("rust-convex", "convex-nlp"))
     assert on.objective == pytest.approx(0.09, abs=1e-6)
     assert off.bound is None or off.bound <= 0.09 + 1e-6
 

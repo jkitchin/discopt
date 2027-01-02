@@ -135,3 +135,21 @@ def test_feasible_control_still_solves(solver):
     res = m.solve(time_limit=20, **kw)
     assert res.status == "optimal", (solver, res.status, res.error)
     _assert_no_unverified_incumbent(m, res)
+
+
+def test_a_point_where_the_objective_has_no_value_is_not_feasible(monkeypatch):
+    """Without rows nothing but the objective says that ``asin(x)`` ends at 1: the NLP's start
+    in the middle of ``2 <= x <= 3`` came back as ``feasible`` with the objective NaN."""
+    from discopt import solver
+    from discopt._relax.convexity import rules
+
+    # The look at the domain keeps such a model off this route: without it, as before.
+    monkeypatch.setattr(rules, "_DOMAIN_ASKED", frozenset())
+    monkeypatch.setattr(solver, "_crate_declines", lambda options: "the Python routes")
+    m = dm.Model("no_value")
+    x = m.continuous("x", lb=2, ub=3)
+    m.minimize(dm.asin(x))
+    res = m.solve(time_limit=20)
+    assert res.x is None or not res.x, res.x
+    assert res.objective is None
+    assert res.status not in ("optimal", "feasible")

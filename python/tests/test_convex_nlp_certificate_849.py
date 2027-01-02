@@ -62,6 +62,15 @@ def _assert_sound(name: str, r, opt: float) -> None:
             )
 
 
+def test_large_coefficient_qcp_is_proved_at_the_true_optimum():
+    """The crate's search for convex models has the bound that no single local solve gives."""
+    r = _qcp(1e18).solve()
+    _assert_sound("R=1e18", r, -1e9)
+    assert r.status == "optimal" and r.gap_certified
+    assert r.objective == pytest.approx(-1e9, rel=1e-6)
+
+
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize("solver", ["ipm", "pounce"])
 def test_large_coefficient_qcp_not_false_optimal(solver):
     """The exact #849 reproduction: R=1e18 must NOT be certified optimal at the

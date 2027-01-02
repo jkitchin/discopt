@@ -442,25 +442,38 @@ fn an_end_whose_rows_cancel_is_found_at_the_root() {
     assert!(bound <= value && value - bound < 1e-6, "{bound}");
 }
 
+/// `sqrt(x^2 + 1) + x <= 3` holds for every `x` below 4/3, and that it does for all large `-x`
+/// takes more than the order of its terms, which cancel: [`SolveStatus::Unbounded`] is not proved.
+fn is_no_help(m: &mut Model, x: discopt_solver::Var) {
+    let row = (x.pow(2.0) + 1.0).sqrt() + x;
+    m.add_constraint(-INF, row, 3.0).unwrap();
+}
+
 /// `min x - z^2` with `z x <= 3` and `x` free goes down without end. The search held a point
 /// worth -1e20 after a few nodes and went on for as long as it had, though no number past 1e20
 /// is a bound to its linear programs. A finite side as far out as 9.9e19 still has its bound.
 #[test]
 fn a_search_ends_where_no_bound_can_follow_its_point() {
-    let solve = |low: f64| {
+    let solve = |low: f64, proven: bool| {
         let mut m = Model::new();
         let x = m.add_var(Continuous, low, INF).unwrap();
         let z = m.add_var(Continuous, -2.0, 2.0).unwrap();
         m.add_constraint(-INF, z * x, 3.0).unwrap();
         m.set_objective(Minimize, x - z * z).unwrap();
+        if !proven {
+            is_no_help(&mut m, x);
+        }
         m.set_option("max_nodes", 50_000).unwrap();
         m.solve().unwrap()
     };
-    let out = solve(-INF);
+    let out = solve(-INF, true);
+    assert_eq!(out.status, SolveStatus::Unbounded);
+    assert!(out.objective.is_some() && out.bound.is_none());
+    let out = solve(-INF, false);
     assert_eq!(out.status, SolveStatus::Unresolved);
     assert!(out.objective.unwrap() <= -1e19 && out.bound.is_none());
     assert!(out.nodes < 1000, "{}", out.nodes);
-    let out = solve(-9.9e19);
+    let out = solve(-9.9e19, true);
     assert_eq!(out.status, SolveStatus::Optimal);
     assert!((out.bound.unwrap() / -9.9e19 - 1.0).abs() < 1e-6);
 }
@@ -470,15 +483,24 @@ fn a_search_ends_where_no_bound_can_follow_its_point() {
 /// side read as a number, and -1e14 was the proven optimum.
 #[test]
 fn an_open_side_scaled_by_a_small_coefficient_is_still_open() {
-    for (least, curved) in [(1.0, false), (1.0, true), (-3.0, true)] {
+    let cases = [(1.0, false), (1.0, true), (-3.0, true)];
+    for ((least, curved), proven) in cases.into_iter().flat_map(|c| [(c, true), (c, false)]) {
         let mut m = Model::new();
         let x = m.add_var(Continuous, -INF, INF).unwrap();
         let y = m.add_var(Continuous, -INF, INF).unwrap();
         m.add_constraint(least, 0.2 * x.pow(4.0), INF).unwrap();
         let bowl = if curved { 1.0 } else { 0.0 };
         m.set_objective(Minimize, x + bowl * y.pow(2.0)).unwrap();
+        if !proven {
+            is_no_help(&mut m, x);
+        }
         m.set_option("max_nodes", 2_000).unwrap();
         let out = m.solve().unwrap();
+        if proven {
+            assert_eq!(out.status, SolveStatus::Unbounded, "{out:?}");
+            assert!(out.objective.is_some() && out.bound.is_none());
+            continue;
+        }
         assert_eq!(out.status, SolveStatus::Unresolved, "{out:?}");
         assert!(out.objective.unwrap() < -1e18 && out.bound.is_none());
     }

@@ -7,7 +7,7 @@
 use crate::exact_sums::{exact_sums, with_columns};
 use crate::pounce_local::{Duals, LocalRun, PounceLocal};
 use crate::rewrite::Rewritten;
-use crate::{as_given, linear, remaining, rewrite, with_numbers};
+use crate::{as_given, curves, falls, linear, point_on_rows, remaining, rewrite, with_numbers};
 use discopt_core::bnb::convex_solve::prove_convex_with;
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::PointCheck;
@@ -33,8 +33,9 @@ pub struct OnePoint {
     /// The point and its bound.
     pub solution: Solution,
     /// The run it is from. Its multipliers are those of the constraints as given, one per
-    /// scalar row in their order, and of the bounds as declared.
-    pub run: LocalRun,
+    /// scalar row in their order, and of the bounds as declared. `None` where the objective has
+    /// no end, which takes no run to say.
+    pub run: Option<LocalRun>,
     /// A variable that rests where a function of it ends, as at 2 for `sqrt(x - 2)`, and not at
     /// a bound of its own. No multipliers of the model as declared are known then: `run` has
     /// one for that end.
@@ -45,8 +46,11 @@ pub struct OnePoint {
 /// `opts.start` and the multipliers `from` if they are given.
 ///
 /// An answer whose bound does not close the gaps of `opts` is [`SolveStatus::Unresolved`], with
-/// its point: another method can go on from it. `Ok(None)` for any other model, a linear one,
-/// and a solve without a point.
+/// its point: another method can go on from it. A model whose objective has no end along columns
+/// that occur only linearly, or that is convex and has none along a curve, is answered without a
+/// local solve, which would stop wherever its steps had taken it by then, and the first without a
+/// proof that it is convex. `Ok(None)` for any other model, a linear one, and a solve without a
+/// point.
 pub fn solve_convex_once(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -82,6 +86,14 @@ pub fn solve_convex_once(
         }
         None => on_rows(model, &opts, prove_time, from)?,
     };
+    // The value may be one that no point on the rows has: three equations of two variables hold
+    // the run to their tolerance only. The caller moves the point and has then no proof.
+    if let Some(one) = &mut found {
+        if let Some(p) = point_on_rows(model, &one.solution, &opts) {
+            one.solution.status = SolveStatus::Unresolved;
+            (one.solution.x, one.solution.objective) = (Some(p.x), Some(p.objective));
+        }
+    }
     // Another method goes on from a point that is not proved.
     if let Some(one) = (found.as_mut()).filter(|one| one.solution.status == SolveStatus::Optimal) {
         debug::at_once("convex", model, &one.solution);
@@ -125,6 +137,21 @@ fn on_rows(
         (a, b) => a.or(b),
     };
     let own = with_numbers(&vec![0.0; summed.added], opts.clone());
+    let without_end = |mut solution: Solution| {
+        solution.method = SolveMethod::Convex;
+        as_given(&mut solution, given, &summed, opts);
+        let mut one = OnePoint {
+            solution,
+            run: None,
+            at_domain_end: None,
+        };
+        one.narrow(given.n_vars, given.constraints.len());
+        Ok(Some(one))
+    };
+    // Convex or not.
+    if let Some(answer) = falls::no_end(model, &remaining(&own, started)) {
+        return without_end(answer);
+    }
     let prove = |m| match prove_convex_with(m, opts.extra, prove_by) {
         Err(why) if why.kind == RefusalKind::Deadline => Ok(None),
         other => other,
@@ -146,6 +173,9 @@ fn on_rows(
             }
         }
     };
+    if let Some(answer) = curves::no_end(model, &remaining(&own, started)) {
+        return without_end(answer);
+    }
     let mut local = PounceLocal::new(model)
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
@@ -240,7 +270,7 @@ fn on_rows(
     }
     let mut one = OnePoint {
         solution,
-        run,
+        run: Some(run),
         at_domain_end,
     };
     one.narrow(given.n_vars, given.constraints.len());
@@ -252,23 +282,27 @@ impl OnePoint {
     /// `columns`.
     fn leave_rows(&mut self, own: &ModelRepr, columns: &[usize]) {
         let first = own.constraints.len() - columns.len();
-        let x = self.solution.x.as_deref().unwrap_or_default();
-        let ends = own.constraints[first..].iter().zip(columns);
-        // As in [`without_domain_ends`]: the multiplier of a row that holds the point is more
-        // than its distance from there.
-        let resting = ends
-            .zip(&self.run.duals.rows[first..])
-            .find(|((c, _), dual)| dual.abs() > (own.arena.evaluate(c.body, x) - c.rhs).abs());
-        self.at_domain_end = self.at_domain_end.or(resting.map(|((_, &j), _)| j));
+        if let Some(run) = &self.run {
+            let x = self.solution.x.as_deref().unwrap_or_default();
+            let ends = own.constraints[first..].iter().zip(columns);
+            // As in [`without_domain_ends`]: the multiplier of a row that holds the point is
+            // more than its distance from there.
+            let resting = ends
+                .zip(&run.duals.rows[first..])
+                .find(|((c, _), dual)| dual.abs() > (own.arena.evaluate(c.body, x) - c.rhs).abs());
+            self.at_domain_end = self.at_domain_end.or(resting.map(|((_, &j), _)| j));
+        }
         self.narrow(own.n_vars, first);
     }
 
     /// Without the columns and rows past the first `cols` and `rows`.
     fn narrow(&mut self, cols: usize, rows: usize) {
         (self.solution.x.iter_mut()).for_each(|x| x.truncate(cols));
-        self.run.duals.lower.truncate(cols);
-        self.run.duals.upper.truncate(cols);
-        self.run.duals.rows.truncate(rows);
+        if let Some(run) = &mut self.run {
+            run.duals.lower.truncate(cols);
+            run.duals.upper.truncate(cols);
+            run.duals.rows.truncate(rows);
+        }
         self.at_domain_end = self.at_domain_end.filter(|&j| j < cols);
     }
 }
@@ -419,9 +453,14 @@ mod tests {
             assert!((s.x.as_ref().unwrap()[0] - best).abs() < 1e-5, "{s:?}");
             assert!((s.objective.unwrap() - want).abs() < 1e-6, "{s:?}");
             assert!(s.local_iterations < 100, "{s:?}");
-            assert_eq!(one.at_domain_end, at_end, "{own} {:?}", one.run.duals);
+            assert_eq!(
+                one.at_domain_end,
+                at_end,
+                "{own} {:?}",
+                one.run.as_ref().unwrap().duals
+            );
             let slope = 2.0 * (best - a);
-            let lower = one.run.duals.lower[0];
+            let lower = one.run.as_ref().unwrap().duals.lower[0];
             assert!((lower - slope).abs() < 1e-5, "{lower} for {slope}");
         }
     }
@@ -443,7 +482,7 @@ mod tests {
             let s = &one.solution;
             assert_eq!(s.status, SolveStatus::Optimal, "{s:?}");
             assert!(s.local_iterations < 100, "{s:?}");
-            let (x, d) = (s.x.as_ref().unwrap(), &one.run.duals);
+            let (x, d) = (s.x.as_ref().unwrap(), &one.run.as_ref().unwrap().duals);
             assert_eq!((x.len(), d.rows.len(), d.lower.len()), (2, 1, 2));
             // `x` is at its own end in both, and `y` at that of the logarithm in the first.
             let on = (-0.3 * x[0] - 0.7 * x[1] - 2.0).abs() < 1e-5;
@@ -493,7 +532,10 @@ mod tests {
                 let one = solve_convex_once(&repr(&m), &SolveOptions::default(), None, None);
                 let one = one.unwrap().expect(name);
                 assert_eq!(one.solution.status, SolveStatus::Optimal, "{name} {one:?}");
-                assert!(one.run.duals.rows[0].abs() > 0.1, "{name}: not at its side");
+                assert!(
+                    one.run.as_ref().unwrap().duals.rows[0].abs() > 0.1,
+                    "{name}: not at its side"
+                );
             }
         }
     }
@@ -504,7 +546,8 @@ mod tests {
             let opts = SolveOptions::default();
             let m = model(sense, 0.5);
             let one = solve_convex_once(&m, &opts, None, None).unwrap().unwrap();
-            let (x, d) = (one.solution.x.unwrap(), one.run.duals);
+            let run = one.run.unwrap();
+            let (x, d) = (one.solution.x.unwrap(), &run.duals);
             assert!(
                 (x[0] - 0.75).abs() < 1e-6 && (x[1] - 0.25).abs() < 1e-6,
                 "{x:?}"
@@ -514,21 +557,18 @@ mod tests {
             assert!((slope[0] + d.rows[0] + d.rows[1]).abs() < 1e-6, "{d:?}");
             assert!((slope[1] + d.rows[0] - d.rows[1]).abs() < 1e-6, "{d:?}");
             assert!(d.rows[0] < 0.0 && d.lower.iter().chain(&d.upper).all(|v| *v < 1e-6));
-            assert!(one.run.stats.final_kkt_error < 1e-6);
+            assert!(run.stats.final_kkt_error < 1e-6);
             assert_eq!(
-                one.run.stats.iterations.len(),
-                one.run.stats.iteration_count as usize + 1
+                run.stats.iterations.len(),
+                run.stats.iteration_count as usize + 1
             );
-            assert!(one
-                .run
-                .report
-                .contains(r#""schema":"pounce.solve-report/v1""#));
+            assert!(run.report.contains(r#""schema":"pounce.solve-report/v1""#));
 
             // A neighbour from there takes fewer steps than from the middle of the box.
             let near = model(sense, 0.505);
             let steps = |opts: &SolveOptions, from| {
                 let one = solve_convex_once(&near, opts, None, from).unwrap().unwrap();
-                one.run.stats.iteration_count
+                one.run.as_ref().unwrap().stats.iteration_count
             };
             let start = Some(x);
             let warm = steps(
@@ -566,11 +606,11 @@ mod tests {
         // -1 + k 2 x = 0
         let k = 0.5f64.sqrt();
         assert!(
-            (one.run.duals.rows[0] - k).abs() < 1e-5,
+            (one.run.as_ref().unwrap().duals.rows[0] - k).abs() < 1e-5,
             "{:?}",
-            one.run.duals
+            one.run.as_ref().unwrap().duals
         );
-        assert!((one.run.duals.lower[2] - (2.0 - 2.0 * k)).abs() < 1e-5);
+        assert!((one.run.as_ref().unwrap().duals.lower[2] - (2.0 - 2.0 * k)).abs() < 1e-5);
     }
 
     /// `min x - log(1 - y)` rests on both lower bounds, and says so to the last digit.
@@ -605,8 +645,37 @@ mod tests {
         let one = one.unwrap().expect("convex");
         let x = one.solution.x.unwrap();
         assert!(x.len() == 1 && (x[0] - 1.5).abs() < 1e-2, "{x:?}");
-        let d = one.run.duals;
+        let d = one.run.unwrap().duals;
         assert_eq!((d.rows.len(), d.lower.len(), d.upper.len()), (1, 1, 1));
+    }
+
+    /// More equations than variables hold the run to their tolerance, and its value is then one
+    /// that no point on the rows has. The answer was optimal, and the Python package withdrew it
+    /// for the point on the rows.
+    #[test]
+    fn a_value_that_only_the_tolerance_allows_is_not_proved() {
+        let mut m = Model::new();
+        let x = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+        let y = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+        for (a, b, c) in [(2.0, -3.0, 2.0), (-1.0, 2.0, -1.0), (-1.0, 3.0, -1.0)] {
+            m.add_constraint(c, a * x + b * y, c).unwrap();
+        }
+        let far = (x - 1.5).pow(2.0) + (y - 1.5).pow(2.0);
+        m.set_objective(ObjectiveSense::Maximize, 3.0 * x + y - far)
+            .unwrap();
+        let opts = SolveOptions {
+            rel_gap: 1e-8,
+            ..SolveOptions::default()
+        };
+        let one = solve_convex_once(&repr(&m), &opts, None, None).unwrap();
+        let s = one.unwrap().solution;
+        let gap = s.bound.unwrap() - 0.5;
+        assert!(gap >= -1e-12);
+        assert_eq!(s.status == SolveStatus::Optimal, gap <= 1e-6, "{s:?}");
+        assert!((s.objective.unwrap() - 0.5).abs() <= 1e-6, "{s:?}");
+        let whole = crate::solve(&repr(&m), &opts).unwrap();
+        assert_eq!(whole.status, SolveStatus::Optimal);
+        assert!((whole.objective.unwrap() - 0.5).abs() < 1e-6);
     }
 
     #[test]

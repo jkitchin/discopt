@@ -25,6 +25,7 @@ mod columns;
 mod complementarity;
 mod conditions;
 mod cones;
+mod curves;
 mod cut_proofs;
 mod cuts;
 #[cfg(test)]
@@ -38,16 +39,19 @@ mod eliminate;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
+mod falls;
 mod files;
 mod first_order;
 mod flips;
 mod forms;
 mod formula;
 mod geometric;
+mod growth;
 mod interchange;
 mod kept;
 mod kinks;
 mod knapsack;
+mod level;
 mod lifted;
 mod linear;
 mod linked;
@@ -58,6 +62,7 @@ mod lp_answer;
 mod matrix;
 mod model;
 mod moments;
+mod moves;
 mod nl;
 mod nodes;
 #[cfg(test)]
@@ -186,6 +191,7 @@ use std::time::Duration;
 /// Parts of a solve that a debugger knows by name.
 pub(crate) const A_POINT: &str = "a point of the linear rows";
 pub(crate) const FIRST_POINT: &str = "a first point";
+pub(crate) const NO_END: &str = "directions without an end";
 pub(crate) const IN_LOGS: &str = "in the logarithms of the variables";
 /// Most time for each of two forms of a model before the choice between them, and the share of
 /// the time and of `max_nodes` that it is.
@@ -288,8 +294,10 @@ pub fn is_rounded(model: &ModelRepr) -> bool {
 /// or it is linear, or [`solve`] has an exact method for it (products with 0/1 variables).
 ///
 /// It is for a caller with a method of its own for every other model: nothing is spent on
-/// one but the proof. An answer that is not final ([`SolveStatus::Unresolved`]) is handed
-/// back too, with its valid bound, and no other method is tried.
+/// one but the proof, and a look for a direction along which the objective has no end: such a
+/// model is [`SolveStatus::Unbounded`], convex or not. An answer that is not final
+/// ([`SolveStatus::Unresolved`]) is handed back too, with its valid bound, and no other method is
+/// tried.
 pub fn solve_if_convex(
     model: &ModelRepr,
     opts: &SolveOptions,
@@ -410,9 +418,43 @@ fn if_convex(
             None => in_order(proven, model, opts, prove_by, deadline, &mut local),
         }
     };
+    // Convex or not. Not for outer approximation, whose rounds the hook hears of.
+    if !outer {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let own = SolveOptions {
+            time_limit: left.or(opts.time_limit),
+            ..opts.clone()
+        };
+        if let Some(answer) = falls::no_end(model, &own) {
+            return Ok(Some(answer));
+        }
+        if let Some(less) = level::Level::of(model, &own) {
+            let answer = less.solve(model, &own, |m, opts| {
+                match if_convex(m, opts, prove_by, deadline, None)? {
+                    // The caller has methods for such a model, but has only the given one.
+                    None if as_milp(m, prove_by).is_some() => search_methods(m, opts).map(Some),
+                    answer => Ok(answer),
+                }
+            });
+            if answer.is_some() {
+                return Ok(answer);
+            }
+        }
+    }
+    let curve = || {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let own = SolveOptions {
+            time_limit: left.or(opts.time_limit),
+            ..opts.clone()
+        };
+        (!outer).then(|| curves::no_end(model, &own)).flatten()
+    };
     if let Some(proven) = prove_convex_with(model, more, prove_by)? {
         if !outer && as_milp(model, prove_by).is_some() {
             return Ok(None);
+        }
+        if let Some(answer) = curve() {
+            return Ok(Some(answer));
         }
         if let Some(mut answer) = (!outer).then(|| no_integer_point(model, opts)).flatten() {
             answer.method = SolveMethod::Convex;
@@ -435,6 +477,9 @@ fn if_convex(
     let Some(proven) = prove_convex_with(other.model(), more, prove_by)? else {
         return Ok(None);
     };
+    if let Some(answer) = curve() {
+        return Ok(Some(answer));
+    }
     // The columns of the model as given come first, and all its points are points of the
     // other form, so that the hook's rows hold there too.
     let own = other.with_points(opts.clone());
@@ -458,17 +503,24 @@ fn if_convex(
     Ok(Some(other.judge(found, opts, deadline)))
 }
 
-/// The convex method, or `None` where `model` is not proven convex.
+/// The convex method, or `None` where `model` is not proven convex. `whole`: it is the model that
+/// the answer is for, and not one that stands for it, so that one without an end is the answer.
 fn by_convex(
     model: &ModelRepr,
     opts: &SolveOptions,
     local: &mut PounceLocal,
+    whole: bool,
 ) -> Result<Option<Solution>, BuildRefusal> {
+    let started = Instant::now();
     let deadline = opts.time_limit.and_then(|t| Instant::now().checked_add(t));
     let proof = {
         let _part = within("convexity proof");
         prove_convex_with(model, opts.extra, deadline)?
     };
+    let curve = || curves::no_end(model, &remaining(opts, started));
+    if let Some(answer) = (whole && proof.is_some()).then(curve).flatten() {
+        return Ok(Some(answer));
+    }
     match proof {
         Some(proven) => in_order(proven, model, opts, deadline, deadline, local).map(Some),
         None => Ok(None),
@@ -616,9 +668,12 @@ fn on_box(
     found: PatternBounds,
     opts: SolveOptions,
 ) -> (ModelRepr, SolveOptions) {
+    // A box past the LP layer's infinity is refused where a model is given like that, and what
+    // only the rows say stops short of it.
+    let end = discopt_core::presolve::directed::next_down(1e20);
     let mut own = model.clone();
     for (v, (&l, &u)) in own.variables.iter_mut().zip(found.lo.iter().zip(&found.hi)) {
-        (v.lb[0], v.ub[0]) = (v.lb[0].max(l), v.ub[0].min(u));
+        (v.lb[0], v.ub[0]) = (v.lb[0].max(l.min(end)), v.ub[0].min(u.max(-end)));
     }
     let ends = |j: usize| (own.variables[j].lb[0], own.variables[j].ub[0]);
     let closed: Vec<_> = found.dominated.iter().map(|&j| (j, ends(j))).collect();
@@ -949,7 +1004,17 @@ fn some_point(model: &ModelRepr, opts: &SolveOptions) -> Option<CheckedPoint> {
 }
 
 fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
-    let started = Instant::now();
+    let began = Instant::now();
+    let mut left = None;
+    if let Some(less) = level::Level::of(model, opts) {
+        let answer = less.solve(model, opts, |m, opts| search_methods(m, opts).map(Some));
+        if let Some(answer) = answer {
+            return Ok(answer);
+        }
+        left = Some(remaining(opts, began));
+    }
+    let started = left.as_ref().map_or(began, |_| Instant::now());
+    let opts = left.as_ref().unwrap_or(opts);
     let linear = linear::solve_linear(model, opts);
     let mut found = None;
     if linear.is_none() && check_nesting(model).is_ok() {
@@ -973,10 +1038,14 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
                 return in_pattern_bounds(model, &remaining(opts, started))
             }
             None => {
-                return match no_integer_point(model, opts) {
+                let first = no_integer_point(model, opts)
+                    .or_else(|| falls::no_end(model, &remaining(opts, started)));
+                return match first {
                     Some(answer) => Ok(answer),
-                    None => search_nonlinear(model, &remaining(opts, started)),
-                }
+                    None => curves::watched(model, &remaining(opts, started), |opts| {
+                        search_nonlinear(model, opts)
+                    }),
+                };
             }
         },
     };
@@ -1596,7 +1665,7 @@ fn search_with(
         .map_err(refusal(RefusalKind::Function))?
         .with_options(&opts.local_options)
         .map_err(refusal(RefusalKind::Option))?;
-    let Some(convex) = by_convex(model, &remaining(opts, started), &mut local)? else {
+    let Some(convex) = by_convex(model, &remaining(opts, started), &mut local, true)? else {
         let rest = remaining(opts, started);
         if !rewrite {
             return spatial(model, &rest, &mut local);
@@ -1734,7 +1803,7 @@ fn as_convex(
     let mut local = (PounceLocal::new(form).ok()?)
         .with_options(&opts.local_options)
         .ok()?;
-    by_convex(form, &rest, &mut local).ok()?
+    by_convex(form, &rest, &mut local, false).ok()?
 }
 
 /// What an open search and the one that followed it, started from its point, say
@@ -2270,6 +2339,43 @@ mod tests {
             assert_eq!(s.refuted, refuted);
             assert_eq!((s.status, s.bound, s.root_bound), (then, bound, bound));
             assert_eq!((s.x, s.objective), (Some(vec![1.0]), Some(2.0)));
+        }
+    }
+
+    /// Three equations of two variables leave one point, and a local solve keeps them to their
+    /// tolerance only. What answers first has to answer again from the point on the rows.
+    #[test]
+    fn a_value_that_no_point_on_the_rows_has_is_not_the_answer() {
+        for (k, quartic) in [0.0, 0.1, -0.1].into_iter().enumerate() {
+            for lean in [-2.0, -1.0, 1.0, 2.0, 3.0] {
+                for (sense, curve) in [
+                    (ObjectiveSense::Minimize, 1.0),
+                    (ObjectiveSense::Maximize, 1.0),
+                    (ObjectiveSense::Maximize, -1.0),
+                ] {
+                    let mut m = Model::new();
+                    let x = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+                    let y = m.add_var(VarType::Continuous, 0.0, 4.0).unwrap();
+                    for (a, b, c) in [(2.0, -3.0, 2.0), (-1.0, 2.0, -1.0), (-1.0, 3.0, -1.0)] {
+                        m.add_constraint(c, a * x + b * y, c).unwrap(); // at (1, 0) alone
+                    }
+                    let far = curve * ((x - 1.5).pow(2.0) + (y - 1.5).pow(2.0));
+                    m.set_objective(sense, lean * x + y + far + quartic * x.pow(4.0))
+                        .unwrap();
+                    let want = lean + 2.5 * curve + quartic;
+                    let opts = SolveOptions {
+                        rel_gap: 1e-8,
+                        ..SolveOptions::default()
+                    };
+                    let model = crate::kept::Kept::of(&m, None).split().0;
+                    let s = solve(&model, &opts).unwrap();
+                    assert_eq!(s.status, SolveStatus::Optimal, "{k} {lean} {curve}");
+                    let off = (s.objective.unwrap() - want).abs();
+                    // A move that costs less than the tolerance of the rows is not made.
+                    let most = 1.01e-6 * want.abs().max(1.0);
+                    assert!(off < most, "{k} {lean} {curve} {sense:?}: {off}");
+                }
+            }
         }
     }
 

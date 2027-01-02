@@ -32,7 +32,7 @@ use crate::bnb::search_memory::{KeptTree, Record, SearchMemory, Shape};
 use crate::bnb::spatial_build::{
     build_spatial_spec, domain_box, var_leaf, BuildRefusal, RefusalKind,
 };
-use crate::bnb::spatial_kernel::{attach_form_row_ranges, SpatialKernelSpec};
+use crate::bnb::spatial_kernel::{attach_form_row_ranges, solve_spatial_node, SpatialKernelSpec};
 use crate::bnb::spatial_tree::{
     gap_closed, solve_spatial_tree_recorded, solve_spatial_tree_watched, FloorHook, FloorHookReply,
     IncumbentPrice, Known, LnsHook, LnsHookCall, PlungeRule, PrimalHook, RegionFn,
@@ -44,7 +44,7 @@ use crate::clock::{budget, is_deterministic, stage_end, Instant};
 use crate::debug::{self, within};
 use crate::expr::{ConstraintSense, ExprId, ModelRepr, ObjectiveSense, VarType};
 use crate::lp::simplex::dual::{kernel_dse_exact_start, kernel_perturb_first_default};
-use crate::lp::simplex::SimplexOptions;
+use crate::lp::simplex::{LpStatus, SimplexOptions};
 use crate::presolve::extract_linear_rows;
 use crate::presolve::fbbt::{
     any_empty_beyond, fbbt_from_until, fbbt_until, nodes_visited, Interval,
@@ -447,6 +447,41 @@ impl PointFinder {
     }
 }
 
+/// Whether the objective has no end, asked by the spatial search where it has no bound: at its
+/// root and, [`When::Late`], after its first nodes. On a yes the search ends,
+/// [`SolveStatus::Unresolved`], and who gave this has the answer.
+#[derive(Clone)]
+pub struct AskedForEnd(Arc<Asks>);
+
+type Asks = dyn Fn(When) -> bool + Send + Sync;
+
+/// When the search asks [`SolveOptions::no_end`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// The relaxation has no bound on the whole box. It may have one after a few splits.
+    Root,
+    /// It has none after the first nodes either.
+    Late,
+}
+
+impl AskedForEnd {
+    /// Ask `f`. It ends by itself.
+    pub fn new(f: impl Fn(When) -> bool + Send + Sync + 'static) -> Self {
+        AskedForEnd(Arc::new(f))
+    }
+
+    /// Its answer.
+    pub fn ask(&self, when: When) -> bool {
+        (self.0)(when)
+    }
+}
+
+impl fmt::Debug for AskedForEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AskedForEnd")
+    }
+}
+
 impl fmt::Debug for PointFinder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("PointFinder")
@@ -613,6 +648,8 @@ pub struct SolveOptions {
     pub start: Option<Vec<f64>>,
     /// Where the spatial search asks for a point when it finds none itself.
     pub finder: Option<PointFinder>,
+    /// Asked by the spatial search when it finds no bound.
+    pub no_end: Option<AskedForEnd>,
     /// Asked about every point before it counts.
     pub judge: Option<PointJudge>,
     /// Told of the first point.
@@ -856,6 +893,7 @@ impl Default for SolveOptions {
             one_thread: false,
             start: None,
             finder: None,
+            no_end: None,
             judge: None,
             first_point: None,
             interrupt: None,
@@ -3170,28 +3208,11 @@ fn search_spatial(
     drop(part);
     let Some((lo, hi)) = whole else {
         // A point that passes inside its tolerances leaves "infeasible" unproved.
-        return Ok(Solution {
-            method: SolveMethod::Spatial,
-            status: match given {
-                Some(_) => SolveStatus::Unresolved,
-                None => SolveStatus::Infeasible,
-            },
-            objective: given.as_ref().map(|p| p.objective),
-            solutions: usize::from(given.is_some()),
-            x: given.map(|p| p.x),
-            bound: None,
-            nodes: 0,
-            rejected_points: 0,
-            local_calls: 0,
-            local_improvements: 0,
-            local_iterations: 0,
-            root_bound: None,
-            root_at: None,
-            infeasible_how: None,
-            refuted: None,
-            bound_contradicted: false,
-            warning: None,
-        });
+        let status = match given {
+            Some(_) => SolveStatus::Unresolved,
+            None => SolveStatus::Infeasible,
+        };
+        return Ok(without_nodes(status, given));
     };
     let mut build = build_spatial_spec(model, &lo, &hi, deadline)?;
     build.spec.zeros = zeros.to_vec();
@@ -3237,6 +3258,28 @@ fn search_spatial(
         s.limit = crate::clock::limit();
         s.finder = opts.finder.clone();
         s.near_points = opts.extra.near_points;
+    }
+    // Before the local solves, which go further and further out on such a model.
+    if let Some(ask) = &opts.no_end {
+        let unbounded = |spec: &SpatialKernelSpec| {
+            let root = solve_spatial_node(spec, &spec.global_lo, &spec.global_hi, false, &lp);
+            root.status != LpStatus::Infeasible && root.bound <= -1e20
+        };
+        let tightened = || {
+            let limit = Instant::now() + tightening_time(deadline);
+            let work = is_deterministic().then(tightening_work);
+            let (lo, hi, _) = tighten_root_within(&build.spec, None, &lp, Some(limit), work)?;
+            let mut build = build_spatial_spec(model, &lo, &hi, deadline).ok()?;
+            attach_form_row_ranges(&mut build.spec);
+            Some(build.spec)
+        };
+        let no_bound = unbounded(&build.spec) && tightened().is_none_or(|spec| unbounded(&spec));
+        if no_bound && ask.ask(When::Root) {
+            return Ok(without_nodes(
+                SolveStatus::Unresolved,
+                points.into_inner().best,
+            ));
+        }
     }
     // The search before has looked where this would.
     if let Some(s) = search.as_mut().filter(|_| !goes_on) {
@@ -3354,9 +3397,11 @@ fn search_spatial(
     let mut monitor = Monitor::new(opts);
     let (stopped, endless) = (Cell::new(false), Cell::new(false));
     let watched = !monitor.is_idle();
+    let mut no_end = opts.no_end.as_ref();
     let mut watch = |p: &TreeProgress| {
         nodes.set(p.node_count);
-        if is_endless(p) {
+        let late = p.node_count >= NO_BOUND_NODES && p.bound <= -1e20;
+        if is_endless(p) || (late && no_end.take().is_some_and(|a| a.ask(When::Late))) {
             endless.set(true);
             return true;
         }
@@ -3544,6 +3589,29 @@ fn search_spatial(
     })
 }
 
+/// The answer of a spatial search that ends before its first node.
+fn without_nodes(status: SolveStatus, point: Option<CheckedPoint>) -> Solution {
+    Solution {
+        method: SolveMethod::Spatial,
+        status,
+        objective: point.as_ref().map(|p| p.objective),
+        solutions: usize::from(point.is_some()),
+        x: point.map(|p| p.x),
+        bound: None,
+        nodes: 0,
+        rejected_points: 0,
+        local_calls: 0,
+        local_improvements: 0,
+        local_iterations: 0,
+        root_bound: None,
+        root_at: None,
+        infeasible_how: None,
+        refuted: None,
+        bound_contradicted: false,
+        warning: None,
+    }
+}
+
 /// How long a search that began at `started` goes on before it looks for what it lacks.
 fn hunt_after(started: Instant, deadline: Option<Instant>) -> Duration {
     deadline.map_or(HUNT_AT, |d| {
@@ -3551,6 +3619,10 @@ fn hunt_after(started: Instant, deadline: Option<Instant>) -> Duration {
         HUNT_AT.min(whole.mul_f64(HUNT_AFTER))
     })
 }
+
+/// The nodes after which a search without a bound asks [`SolveOptions::no_end`]. Sides that the
+/// user wrote far out have a bound after the first splits.
+const NO_BOUND_NODES: usize = 20;
 
 /// Whether the best point is worth more than any bound the search could still prove: from 1e20
 /// on a number is no bound to the LP layer. The objective of such a model has no end, or none

@@ -3071,6 +3071,18 @@ fn finish(
         global_lo[j] = global_lo[j].min(end);
         global_hi[j] = global_hi[j].max(-end);
     }
+    // So does a variable that is past it by the rows only, not as given: `x >= 3 + 2 exp(x)`.
+    for v in &model.variables {
+        for k in 0..v.size {
+            let j = v.offset + k;
+            if v.lb[k] < LP_INF {
+                global_lo[j] = global_lo[j].min(end);
+            }
+            if v.ub[k] > -LP_INF {
+                global_hi[j] = global_hi[j].max(-end);
+            }
+        }
+    }
     if let Some(j) = (0..n).find(|&j| global_lo[j] >= LP_INF || global_hi[j] <= -LP_INF) {
         return refuse(
             RefusalKind::PastSentinel,

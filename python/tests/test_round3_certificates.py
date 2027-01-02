@@ -44,6 +44,7 @@ def test_cancelled_slope_does_not_certify_a_wrong_optimum(p, q, h, lo, ub, form)
         assert r.bound >= 0.5 * ub - 1e-6
 
 
+@pytest.mark.usefixtures("python_routes")
 @pytest.mark.parametrize("p,q,h,ub", [(70.0, 168.0, 182.0, 5.0), (24e3, 1e4, 26e3, 1.5)])
 def test_unsizable_terms_fail_closed(monkeypatch, p, q, h, ub):
     """Without term sizes the noisy multiplier still supports no bound."""
