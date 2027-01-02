@@ -5,6 +5,7 @@
 //! an oracle reads a block once and keeps what it learned, and a claim it makes is also held
 //! against the points known from elsewhere.
 
+use crate::cases::Way;
 use crate::{columns, Constr, Model, ModelError, Outcome, Var};
 use discopt_core::clock::Instant;
 
@@ -296,7 +297,7 @@ impl Model {
         let slots = (coupling.iter())
             .map(|&c| self.row(c))
             .collect::<Result<Vec<usize>, _>>()?;
-        self.solve_placed(|model, opts, places| {
+        self.solve_placed(Way::Bound, |model, opts, places| {
             let mut rows = std::collections::BTreeSet::new();
             let mut at = 0;
             for &slot in &places.order {

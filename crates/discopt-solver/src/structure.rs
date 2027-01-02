@@ -20,8 +20,9 @@
 use crate::blocks::{columns as reads, terms};
 use crate::files::bad;
 use crate::kept::Kept;
-use crate::logic::Lowered;
+use crate::logic::{Logic, Writer};
 use crate::lots::factors;
+use crate::model::{first_part, sum_of};
 use crate::{
     columns, Constr, Expr, Model, ModelError, ModelFile, ObjectiveSense, SolveStatus, Var,
 };
@@ -1043,12 +1044,29 @@ impl Model {
     fn shape(&self) -> Result<Option<Seen>, ModelError> {
         let (mut base, places) = Kept::of(self, None).split();
         let logic = self.logic(&mut base.arena, &places)?;
-        let model = Lowered::new(base, logic, None).map_err(ModelError::NoFiniteBound)?;
+        let (lowered, open) = first_part(base, logic)?;
+        let mut w = Writer::new(lowered.model().clone());
+        // A condition that is no rows connects what is in it as one row would.
+        for item in &open {
+            let Logic::Either { alternatives, .. } = item else {
+                continue;
+            };
+            let (mut terms, mut rest) = (Vec::new(), Vec::new());
+            for row in alternatives.iter().flatten() {
+                terms.extend(row.terms.iter().map(|t| (t.0, 1.0)));
+                rest.extend(row.rest);
+            }
+            terms.sort_unstable_by_key(|t| t.0);
+            terms.dedup_by_key(|t| t.0);
+            let rest = (!rest.is_empty()).then(|| sum_of(&mut w.model.arena, rest));
+            w.whole_row(&terms, rest, f64::NEG_INFINITY, 0.0, "a condition");
+        }
+        let model = w.model;
         let count = |&slot: &usize| (slot, places.rows[slot].map_or(0, |r| r.1));
         let slots: Vec<(usize, usize)> = places.order.iter().map(count).collect();
-        Ok(Shape::of(model.model(), &slots).map(|shape| Seen {
+        Ok(Shape::of(&model, &slots).map(|shape| Seen {
             shape,
-            model: model.model().clone(),
+            model: model.clone(),
             columns: places.columns,
         }))
     }
