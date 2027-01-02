@@ -49,6 +49,7 @@
 
 use super::basis::{Basis, AT_UPPER, BASIC};
 use super::crossover::LpView;
+use super::roundoff::{add_prod_err, within_err_ge};
 use super::simplex::linsolve::{FeralLU, LinearSolver};
 use super::simplex::sparse::SparseCols;
 
@@ -651,6 +652,16 @@ fn rounding_charge(w: &[f64], row_mag: &[f64], f0: f64) -> f64 {
     ROUNDOFF_OPS * f64::EPSILON * scale / f0.min(1.0 - f0)
 }
 
+/// `start + w · A_j`, and a bound on its rounding.
+fn dot_err(sp: &SparseCols, j: usize, w: &[f64], start: f64) -> (f64, f64) {
+    let (rows, vals) = sp.col(j);
+    let (mut sum, mut err) = (start, 0.0);
+    for (&r, &v) in rows.iter().zip(vals) {
+        err += add_prod_err(&mut sum, w[r], v);
+    }
+    (sum, err)
+}
+
 /// The GMI row loop shared by [`separate_gomory_cols`] (`global = None`: complement at
 /// `l`/`u`, bit-identical to the historical body) and
 /// [`separate_gomory_cols_global`] (`global = Some((gl, gu, n_global))`).
@@ -796,6 +807,23 @@ fn gomory_rows(
         // GMI cut Σ ψ_j x̃_j ≥ 1, accumulated into original-variable space.
         let mut coeffs = vec![0.0_f64; n];
         let mut rhs = 1.0_f64;
+        // `w A` is off a unit vector on the basic columns by its rounding. On one without a
+        // finite range that is a term of the row like any other (#3054).
+        let steep = 1.0 / f0.min(1.0 - f0);
+        let on_basics = basis.basic_vars.iter().enumerate().all(|(k, &j)| {
+            if cu[j] < 1e20 && cl[j] > -1e20 {
+                return true;
+            }
+            let unit = if k == i { -1.0 } else { 0.0 };
+            let (rest, err) = dot_err(sp, j, &w, unit);
+            let kept = within_err_ge(0.0, (rest.abs() + err) * steep, (cl[j], cu[j]), &mut rhs);
+            coeffs[j] = kept.unwrap_or(0.0);
+            kept.is_some()
+        });
+        if !on_basics {
+            crate::profile::incr(crate::profile::Ctr::SepGomoryRejectRounding);
+            continue;
+        }
         let mut max_c = 0.0_f64;
         let mut min_c = f64::INFINITY;
         let mut ok = true;
@@ -852,6 +880,15 @@ fn gomory_rows(
                 ok = false;
                 break;
             }
+            // What its rounding may take from the coefficient of a column without an end on the
+            // other side. `x̃_j ≥ 0`, so more of it is always valid.
+            let psi = match cu[j] < 1e20 && cl[j] > -1e20 {
+                true => psi,
+                false => match dot_err(sp, j, &w, 0.0).1 {
+                    0.0 if psi == 0.0 => 0.0,
+                    err => psi + err * steep + 4.0 * f64::EPSILON * psi,
+                },
+            };
             if psi == 0.0 {
                 continue;
             }

@@ -56,6 +56,7 @@ use crate::lp::highs_cutgen::domain::{
 };
 use crate::lp::highs_cutgen::pool::{CutPool, DomainObservers};
 use crate::lp::highs_cutgen::separators::tighten_coefficients_with;
+use crate::lp::roundoff::within_err;
 
 mod nodebox;
 mod refcheck;
@@ -1761,6 +1762,18 @@ fn proof_row_from_dual(
         return None;
     }
     rhs += 1e-9 * scale;
+    // The sums' rounding, on the columns where no right-hand side pays for it (#3054).
+    for (&j, a) in inds.iter().zip(&mut vals) {
+        if finite_reach(l[j], u[j]).is_none() {
+            let (rows, entries) = csc.col(j);
+            let (mut sum, mut err) = (0.0, 0.0);
+            for (&i, &v) in rows.iter().zip(entries).filter(|(i, _)| **i < m) {
+                err += add_prod_err(&mut sum, v, y[i]);
+            }
+            err += add_prod_err(&mut sum, -1.0, cost(j));
+            *a = within_err(*a, err, (l[j], u[j]), &mut rhs)?;
+        }
+    }
     Some((inds, vals, rhs))
 }
 

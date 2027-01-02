@@ -2,7 +2,8 @@
 //! `min log(x)` over `x >= 0` has none.
 //!
 //! [`crate::falls`] knows the directions along which nothing but the linear part changes. Here one
-//! column goes its way, as `a + t` or `a - t`, or next to a pole as `a + 1 / t`, and the rows
+//! column goes its way, as `a + t` or `a - t`, or next to a pole as `a + 1 / t`, where `a` may be
+//! that of a wave, as half of pi is for `tan(x)`, and the rows
 //! say what the others do: one that it breaks, or that holds the objective back, is solved for a
 //! column that occurs in it linearly only, which then follows. `min -y` over `y <= x^2` has
 //! `x = t` and `y = t^2`.
@@ -30,7 +31,7 @@ use discopt_core::expr::{
 use discopt_core::presolve::fbbt::{
     fbbt_until, forward_propagate, forward_propagate_into, FwdScratch, Interval,
 };
-use num_traits::{One, Signed, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, OnceLock};
@@ -65,8 +66,8 @@ struct Body {
 enum Way {
     /// `a + by t`
     Off(i64),
-    /// `at + by / t`
-    Near(Q, i64),
+    /// `at + by / t`, `at` with a multiple of pi
+    Near(Q, Q, i64),
 }
 
 /// The columns of a curve. The others stay where they are.
@@ -127,15 +128,69 @@ impl Body {
     }
 }
 
-/// The columns next to a pole of a function in `model`, with where that is.
-fn poles(model: &ModelRepr, body: ExprId, out: &mut BTreeSet<(usize, Q)>, seen: &mut [bool]) {
+/// Where a wave is 0: at each whole number of half turns, and from where.
+fn zeros_of(func: &MathFunc) -> Option<Q> {
+    match func {
+        MathFunc::Sin | MathFunc::Tan => Some(Q::zero()),
+        MathFunc::Cos => Some(whole(1) / whole(2)),
+        _ => None,
+    }
+}
+
+/// The columns next to a pole of a function in `model`, with where that is: a number and a
+/// multiple of pi.
+///
+/// A wave has a zero every half turn. Of those in the box `open` the ones at its two ends are
+/// taken, and the two next to 0.
+fn poles(
+    model: &ModelRepr,
+    body: ExprId,
+    open: &[Interval],
+    out: &mut BTreeSet<(usize, Q, Q)>,
+    seen: &mut [bool],
+) {
     let plain = |j: usize| Poly::line(j, Q::one(), Q::zero());
+    // The one column of `a x + b`, with `a` and `b`.
+    let line_of = |id: ExprId| {
+        let line = Poly::within(model, id, &plain, &mut 0)?;
+        let shift = line.0.get(&Vec::new()).cloned().unwrap_or_else(Q::zero);
+        let mut terms = line.0.iter().filter(|(m, _)| !m.is_empty());
+        let (m, by) = terms.next().filter(|(m, _)| m.len() == 1 && m[0].1 == 1)?;
+        terms.next().is_none().then(|| (m[0].0, by.clone(), shift))
+    };
+    // Where the wave `func` of `arg` is 0.
+    let waves = |func: &MathFunc, arg: ExprId, out: &mut BTreeSet<(usize, Q, Q)>| {
+        let (Some(from), Some((j, by, shift))) = (zeros_of(func), line_of(arg)) else {
+            return;
+        };
+        let (Some(a), Some(b), Some(f)) = (by.to_f64(), shift.to_f64(), from.to_f64()) else {
+            return;
+        };
+        // `a x + b = (k + f) pi`
+        let k_at = |x: f64| (a * x + b) / std::f64::consts::PI - f;
+        let ends = [k_at(open[j].lo), k_at(open[j].hi)];
+        let (lo, hi) = (ends[0].min(ends[1]).ceil(), ends[0].max(ends[1]).floor());
+        let near = k_at(0.0f64.max(open[j].lo).min(open[j].hi));
+        for k in [lo, hi, near.floor(), near.ceil()] {
+            if (lo..=hi).contains(&k) && k.abs() < 1e9 {
+                let turns = (whole(k as i64) + &from) / &by;
+                out.insert((j, -&shift / &by, turns));
+            }
+        }
+    };
     let mut left = vec![body];
     while let Some(id) = left.pop() {
         if std::mem::replace(&mut seen[id.0], true) {
             continue;
         }
         let node = model.arena.get(id);
+        if let ExprNode::FunctionCall {
+            func: MathFunc::Tan,
+            args,
+        } = node
+        {
+            args.iter().for_each(|arg| waves(&MathFunc::Cos, *arg, out));
+        }
         let pole = match node {
             ExprNode::BinaryOp {
                 op: BinOp::Div,
@@ -156,15 +211,18 @@ fn poles(model: &ModelRepr, body: ExprId, out: &mut BTreeSet<(usize, Q)>, seen: 
             } => args.first().copied(),
             _ => None,
         };
+        if let Some(ExprNode::FunctionCall { func, args }) = pole.map(|at| model.arena.get(at)) {
+            args.iter().for_each(|arg| waves(func, *arg, out));
+        }
         let line = pole.and_then(|at| Poly::within(model, at, &plain, &mut 0));
         if let Some(line) = line {
             let mut terms = line.0.iter().filter(|(m, _)| !m.is_empty());
             if let (Some((m, by)), None) = (terms.next(), terms.next()) {
                 let shift = line.0.get(&Vec::new()).cloned().unwrap_or_else(Q::zero);
                 if m.len() == 1 && m[0].1 == 1 {
-                    out.insert((m[0].0, -shift / by));
+                    out.insert((m[0].0, -shift / by, Q::zero()));
                 } else if shift.is_zero() {
-                    out.extend(m.iter().map(|&(j, _)| (j, Q::zero())));
+                    out.extend(m.iter().map(|&(j, _)| (j, Q::zero(), Q::zero())));
                 }
             }
         }
@@ -225,7 +283,9 @@ impl<'a> Curves<'a> {
             Way::Off(by) => {
                 Growth::power(steps * whole(*by), 1).plus(&Growth::constant(exact(base[j])?))
             }
-            Way::Near(at, by) => Growth::power(whole(*by), -1).plus(&Growth::constant(at.clone())),
+            Way::Near(at, turns, by) => Growth::power(whole(*by), -1)
+                .plus(&Growth::constant(at.clone()))
+                .plus(&Growth::pi(turns.clone())),
         };
         Some(Curve::from([(j, first)]))
     }
@@ -364,9 +424,9 @@ impl<'a> Curves<'a> {
     fn ways(&self, open: &[Interval]) -> Vec<(usize, Way)> {
         let mut near = BTreeSet::new();
         let mut seen = vec![false; self.model.arena.len()];
-        poles(self.model, self.model.objective, &mut near, &mut seen);
+        poles(self.model, self.model.objective, open, &mut near, &mut seen);
         for row in &self.model.constraints {
-            poles(self.model, row.body, &mut near, &mut seen);
+            poles(self.model, row.body, open, &mut near, &mut seen);
         }
         let mut ways = Vec::new();
         for (j, side) in open.iter().enumerate() {
@@ -374,9 +434,10 @@ impl<'a> Curves<'a> {
             (side.hi >= INF).then(|| off(1));
             (side.lo <= -INF).then(|| off(-1));
         }
-        for (j, at) in near {
+        for (j, at, turns) in near {
             if !self.whole(j) {
-                ways.extend([1, -1].map(|by| (j, Way::Near(at.clone(), by))));
+                let way = |by| (j, Way::Near(at.clone(), turns.clone(), by));
+                ways.extend([1, -1].map(way));
             }
         }
         ways.sort_by_key(|(j, _)| !self.goal.columns.contains(j));
@@ -772,6 +833,36 @@ mod tests {
             ),
             ("-sqrt", model(&[up], Minimize, |v| (-v[0].sqrt(), vec![]))),
             (
+                "tan at its pole",
+                model(&[(Continuous, 1.0, 2.0)], Minimize, |v| {
+                    (v[0].tan(), vec![])
+                }),
+            ),
+            (
+                "tan of a line, far from 0",
+                model(&[(Continuous, 50.0, 52.0)], Maximize, |v| {
+                    ((0.3 * v[0] - 1.0).tan() - v[0], vec![])
+                }),
+            ),
+            (
+                "1/sin",
+                model(&[(Continuous, 3.0, 4.0)], Minimize, |v| {
+                    (1.0 / v[0].sin(), vec![])
+                }),
+            ),
+            (
+                "ln cos",
+                model(&[(Continuous, 0.0, 1.6)], Minimize, |v| {
+                    (v[0].cos().log(), vec![])
+                }),
+            ),
+            (
+                "tan under a row",
+                model(&[FREE, (Continuous, -2.0, 0.0)], Maximize, |v| {
+                    (v[0].into(), vec![(-OPEN, v[0] - v[1].tan(), 0.0)])
+                }),
+            ),
+            (
                 "x y",
                 model(&[FREE, FREE], Minimize, |v| (v[0] * v[1], vec![])),
             ),
@@ -814,6 +905,24 @@ mod tests {
     fn with_end() -> Vec<(&'static str, ModelRepr)> {
         let up = (Continuous, 0.0, OPEN);
         vec![
+            (
+                "tan just short of its pole",
+                model(&[(Continuous, 1.0, 1.57)], Maximize, |v| {
+                    (v[0].tan(), vec![])
+                }),
+            ),
+            (
+                "tan from above",
+                model(&[(Continuous, 1.0, 2.0)], Minimize, |v| {
+                    (v[0].tan(), vec![(0.0, v[0].tan(), OPEN)])
+                }),
+            ),
+            (
+                "sin over its zero",
+                model(&[(Continuous, 3.0, 4.0)], Minimize, |v| {
+                    (v[0].sin() / (v[0].sin().pow(2.0) + 1e-3), vec![])
+                }),
+            ),
             (
                 "x^4 - 1e6 x^3",
                 model(&[FREE], Minimize, |v| {

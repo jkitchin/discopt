@@ -21,20 +21,27 @@
 //!   `h` on the diagonal of its basis in Hermite form.
 //!
 //! All of this is in exact arithmetic on the numbers of the model, and so is what is claimed of
-//! the model from a search of this one. `0.1`, `0.3` and `1/3` are binary fractions that tie only
-//! nearly, and a model with such numbers keeps its columns: 17 digits out it does have better
-//! points.
+//! the model from a search of this one.
+//!
+//! `0.1`, `0.3` and `1/3` are binary fractions that tie only nearly ([`Level::near`]). For a model
+//! with such numbers the directions are those of the fractions meant, and each keeps a column for
+//! how far a point is along it: with `x = x' + t d`, a row `a x >= b` is `a x' + (a d) t >= b`,
+//! where `a d` is 4e-17 or so and is scaled to about 1. That is what the numbers as stored gain
+//! 16 digits out, and a search of this model sees it as one more column, while the ones without an
+//! end are as good as gone. The model is a relaxation: `t` is not whole, and the rows that gain
+//! room are left out. So its bound holds, and a point of it counts if the model accepts it.
 
 use crate::linear::INF;
 use crate::moves::{self, Line, Lines, Moves, Ways, SHUT};
 use crate::{poly, remaining};
-use discopt_core::bnb::point_check::{operands, PointCheck};
+use discopt_core::bnb::point_check::{operands, CheckedPoint, PointCheck};
 use discopt_core::bnb::spatial_build::BuildRefusal;
 use discopt_core::bnb::spatial_solve::{check_nesting, Solution, SolveOptions, SolveStatus};
 use discopt_core::clock::{self, Instant};
 use discopt_core::debug::{stands_for, within, Columns};
 use discopt_core::expr::{
-    BinOp, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, VarType,
+    BinOp, ConstraintRepr, ConstraintSense, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr,
+    ObjectiveSense, VarInfo, VarType,
 };
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -54,6 +61,10 @@ const WORK: u64 = 2_000_000;
 const LARGEST: f64 = 1000.0;
 /// What a row gains along the direction of the linear program, if it gains anything.
 const GAIN: f64 = 1e-6;
+/// The steps of a column of [`Back::far`] that count as none.
+const NO_STEP: f64 = 1e-9;
+/// How far a whole number goes along a direction, for others to be added to it: short of 2^53.
+const REACH: f64 = 9.0e15;
 /// Most columns with an open side that are looked at.
 const MAX_OPEN: usize = 2000;
 /// The same before the rows are read, which shut some of them. That takes a second for 100,000.
@@ -63,6 +74,18 @@ const MAX_TO_READ: usize = 10 * MAX_OPEN;
 pub(crate) struct Level {
     pub(crate) model: ModelRepr,
     back: Arc<Back>,
+    /// By the columns of [`Back::far`]: what a row or bound that was left out gains, which is to
+    /// be at least 0, and how far each column goes, as a share of [`REACH`].
+    room: Vec<Entries>,
+    spans: Vec<Entries>,
+}
+
+/// What [`Level::nearly`] knows of a model that it does not solve.
+pub(crate) struct Known {
+    pub(crate) point: Option<CheckedPoint>,
+    pub(crate) bound: Option<f64>,
+    /// The relaxation has no end, and the model may have none.
+    pub(crate) endless: bool,
 }
 
 /// Entries by column or row.
@@ -73,6 +96,9 @@ struct Back {
     /// The columns fixed at 0 or taken down to fewer values, each with that number, 0 for a fixed
     /// one, and the step that does it: 1 in the first case. In this order.
     steps: Vec<(usize, f64, Entries)>,
+    /// For a model of [`Level::near`] each step, in the order of their columns for how many of them
+    /// there are, and how many a 1 in it stands for.
+    far: Vec<(usize, f64)>,
     /// The direction of the rows that were left out, whole in the integers.
     up: Entries,
     /// These rows, each with what its body gains along that, and the same for bounds.
@@ -219,6 +245,16 @@ impl Level {
     /// `None` for a model without level directions, or with none that a search would mind: of
     /// columns that occur only linearly and are no integers, where a linear program ends.
     pub(crate) fn of(model: &ModelRepr, opts: &SolveOptions) -> Option<Self> {
+        Self::with(model, opts, false)
+    }
+
+    /// The same for directions that are level but for the rounding of the numbers of `model`.
+    /// For [`Self::nearly`], and after [`Self::of`].
+    pub(crate) fn near(model: &ModelRepr, opts: &SolveOptions) -> Option<Self> {
+        Self::with(model, opts, true)
+    }
+
+    fn with(model: &ModelRepr, opts: &SolveOptions, near: bool) -> Option<Self> {
         let started = Instant::now();
         // Who knows the columns and rows of the model as given.
         let asked = opts.judge.is_some() || crate::falls::is_judged();
@@ -250,6 +286,12 @@ impl Level {
             }
         }
         moves.confine();
+        let stored = moves;
+        let fractions = match near {
+            true => Some(stored.in_fractions()?),
+            false => None,
+        };
+        let moves = fractions.as_ref().unwrap_or(&stored);
         let open: Vec<usize> = (0..model.n_vars)
             .filter(|&j| moves.ways[j] != SHUT)
             .collect();
@@ -258,7 +300,9 @@ impl Level {
             return None;
         }
         let left = time.saturating_sub(started.elapsed());
-        let with_room = gains(&moves, &open, left, opts)?;
+        let mut with_room = gains(moves, &open, left, opts)?;
+        let sides = |&j: &usize| (j, (model.variables[j].lb[0], model.variables[j].ub[0]));
+        with_room.sides = with_room.bounds.iter().map(sides).collect();
         let integer: BTreeSet<usize> = open.iter().copied().filter(whole).collect();
         // What gains room along no direction stays as it is along all of them.
         let mut ways = moves.ways.clone();
@@ -284,7 +328,8 @@ impl Level {
         // the continuous columns are written by.
         let mut rest = ways.clone();
         smooth.iter().for_each(|(f, _)| rest[*f] = SHUT);
-        order.sort_by_key(whole);
+        // A column with an end, where it is known how far its direction goes.
+        order.sort_by_key(|j| (whole(j), near && with_room.bounds.contains(j)));
         let rest = basis(&eliminate(&lines, &order, &rest)?, &rest);
         let rest = lattice(rest, &integer, model.n_vars);
         let mut less = model.clone();
@@ -299,9 +344,7 @@ impl Level {
         }
         let up = match with_room.is_empty() {
             true => Line::new(),
-            false => {
-                with_room.direction(&moves, &smooth.iter().chain(&rest).collect::<Vec<_>>())?
-            }
+            false => with_room.direction(moves, &smooth.iter().chain(&rest).collect::<Vec<_>>())?,
         };
         let fixed: BTreeSet<usize> = steps.iter().map(|s| s.0).collect();
         let mut bounds = Vec::new();
@@ -316,8 +359,43 @@ impl Level {
         let rows: Option<Vec<_>> = with_room.rows.iter().map(|&i| gain(i)).collect();
         let mut at = 0..;
         (less.constraints).retain(|_| !with_room.rows.contains(&at.next().expect("without end")));
+        let (mut far, mut room, mut spans) = (Vec::new(), Vec::new(), Vec::new());
+        if near {
+            let all: Vec<&(usize, Line)> = smooth.iter().chain(&rest).collect();
+            far = drifts(&mut less, &stored, &with_room, &all)?;
+            let by_step = |of: &dyn Fn(&Line) -> Q, size: Option<f64>| -> Option<Entries> {
+                let own = all.iter().zip(&far).enumerate();
+                let own: Option<Entries> = own
+                    .map(|(k, (step, (_, scale)))| {
+                        Some((model.n_vars + k, of(&step.1).to_f64()? * scale))
+                    })
+                    .collect();
+                let mut own = own?;
+                own.retain(|(_, v)| *v != 0.0);
+                let most = own.iter().fold(0.0f64, |m, (_, v)| m.max(v.abs()));
+                let size = size.unwrap_or(most);
+                own.iter_mut().for_each(|(_, v)| *v /= size);
+                Some(own)
+            };
+            for &i in &with_room.rows {
+                let (sense, line) = &moves.rows[i];
+                let up = *sense == ConstraintSense::Ge;
+                let gain = |d: &Line| if up { along(line, d) } else { -along(line, d) };
+                room.push(by_step(&gain, None)?);
+            }
+            for &j in &with_room.bounds {
+                let up = moves.ways[j].1;
+                let gain = |d: &Line| if up { entry(d, j) } else { -entry(d, j) };
+                room.push(by_step(&gain, None)?);
+            }
+            let moved: BTreeSet<usize> = all.iter().flat_map(|s| s.1.keys().copied()).collect();
+            for j in moved {
+                spans.push(by_step(&|d: &Line| entry(d, j), Some(REACH))?);
+            }
+        }
         let back = Back {
             steps,
+            far,
             up: plain(&up)?,
             rows: rows?,
             bounds,
@@ -325,7 +403,144 @@ impl Level {
         Some(Level {
             model: less,
             back: Arc::new(back),
+            room,
+            spans,
         })
+    }
+
+    /// The model with no column further out than the share `reach` of [`REACH`], and no row or
+    /// bound that was left out with less room there.
+    fn within(&self, reach: f64) -> ModelRepr {
+        let mut less = self.model.clone();
+        let n = less.n_vars - self.back.far.len();
+        for v in &mut less.variables[n..] {
+            if v.lb[0] == v.ub[0] {
+                (v.lb[0], v.ub[0]) = (f64::NEG_INFINITY, f64::INFINITY);
+            }
+        }
+        let mut row = |own: &Entries, sense: ConstraintSense, rhs: f64| {
+            let arena = &mut less.arena;
+            let terms = (own.iter())
+                .map(|&(j, v)| {
+                    let left = arena.add(ExprNode::Constant(v));
+                    let right = arena.add(ExprNode::Variable {
+                        name: less.variables[j].name.clone(),
+                        index: j,
+                        size: 1,
+                        shape: Vec::new(),
+                    });
+                    let op = BinOp::Mul;
+                    arena.add(ExprNode::BinaryOp { op, left, right })
+                })
+                .collect();
+            let body = arena.add(ExprNode::SumOver { terms });
+            less.constraints.push(ConstraintRepr {
+                body,
+                sense,
+                rhs,
+                name: None,
+            });
+        };
+        for own in self.room.iter().filter(|own| !own.is_empty()) {
+            row(own, ConstraintSense::Ge, 0.0);
+        }
+        for own in self.spans.iter().filter(|own| !own.is_empty()) {
+            row(own, ConstraintSense::Le, reach);
+            row(own, ConstraintSense::Ge, -reach);
+        }
+        less
+    }
+
+    /// The answer for `model` from a relaxation of [`Self::near`], or what that says of it. `solve`
+    /// is asked again for a point near enough to be written down, as whole numbers past 2^53 have
+    /// gaps, and nearer where the objective there is only what rounding leaves of large numbers.
+    pub(crate) fn nearly(
+        &self,
+        model: &ModelRepr,
+        opts: &SolveOptions,
+        solve: impl Fn(&ModelRepr, &SolveOptions) -> Result<Solution, BuildRefusal>,
+    ) -> Result<Solution, Known> {
+        let started = Instant::now();
+        if let Some(log) = &opts.log {
+            log.line(&format!(
+                "directions along which only rounding changes anything: {}",
+                self.drifting().count(),
+            ));
+        }
+        let mut known = Known {
+            point: None,
+            bound: None,
+            endless: false,
+        };
+        let sign = match model.objective_sense {
+            ObjectiveSense::Minimize => 1.0,
+            ObjectiveSense::Maximize => -1.0,
+        };
+        let Ok(mut check) = PointCheck::new(model) else {
+            return Err(known);
+        };
+        let mut work = (0, 0);
+        for reach in [None, Some(1.0), Some(0.1), Some(0.01)] {
+            let less = reach.map(|share| self.within(share));
+            let less = less.as_ref().unwrap_or(&self.model);
+            let left = remaining(opts, started);
+            let own = SolveOptions {
+                time_limit: left.time_limit.map(|t| t / 8),
+                start: opts.start.clone().map(|x| self.back.image(x)),
+                finder: None,
+                memory: None,
+                ..left
+            };
+            let (from, of) = (Arc::clone(&self.back), model.clone());
+            let found = {
+                let _part = within("along directions that only rounding changes");
+                let point = move |x: Vec<f64>, _| from.far_enough(&of, &x, 0.0);
+                let _form = stands_for(less, model, Columns::Curved, point, |b| b);
+                solve(less, &own)
+            };
+            let Ok(mut found) = found else {
+                return Err(known);
+            };
+            work = (work.0 + found.nodes, work.1 + found.solutions);
+            if reach.is_none() {
+                if found.status == SolveStatus::Infeasible {
+                    return Ok(found);
+                }
+                known.bound = found.bound.filter(|b| b.is_finite());
+                known.endless = found.status == SolveStatus::Unbounded;
+            }
+            for more in [0.0, 1.0] {
+                let Some(x) = &found.x else { break };
+                let Ok(p) = check.check(&self.back.far_enough(model, x, more)) else {
+                    continue;
+                };
+                let best = known.point.as_ref().map(|q| sign * q.objective);
+                if best.is_none_or(|v| sign * p.objective < v) {
+                    known.point = Some(p);
+                }
+                break;
+            }
+            let bound = known.bound.unwrap_or(-sign * f64::INFINITY);
+            if let Some(p) = known.point.as_ref().filter(|p| {
+                crate::linear::gap_closed(p.objective, bound, opts)
+                    && check.stands(&p.x, opts.abs_gap.max(opts.rel_gap * p.objective.abs()))
+            }) {
+                found.status = SolveStatus::Optimal;
+                (found.x, found.objective) = (Some(p.x.clone()), Some(p.objective));
+                found.bound = Some(bound);
+                (found.nodes, found.solutions) = work;
+                return Ok(found);
+            }
+        }
+        Err(known)
+    }
+
+    /// The columns of [`Back::far`] that a row or the objective follows.
+    fn drifting(&self) -> impl Iterator<Item = &VarInfo> {
+        let n = self.model.n_vars - self.back.far.len();
+        self.model.variables[n..]
+            .iter()
+            .filter(|v| v.lb[0] < v.ub[0])
     }
 
     /// The answer for `model` from that of `solve` for this one, if it has one. `None` too where
@@ -379,6 +594,104 @@ impl Level {
         }
         Some(found)
     }
+}
+
+/// Gives each of `steps` a column in `less`, where the rows without room and the objective follow
+/// it by what they gain in the numbers of `stored`, and returns these. It is fixed at 0 where that
+/// is nothing. `None` where it is for all, or a function would follow, or a number of it is none
+/// that can be stored.
+fn drifts(
+    less: &mut ModelRepr,
+    stored: &Moves,
+    with_room: &Room,
+    steps: &[&(usize, Line)],
+) -> Option<Vec<(usize, f64)>> {
+    let mut far = Vec::new();
+    let mut terms: Vec<Vec<ExprId>> = vec![Vec::new(); stored.rows.len() + 1];
+    for (k, (f, step)) in steps.iter().enumerate() {
+        if stored.still.iter().any(|line| !along(line, step).is_zero()) {
+            return None;
+        }
+        // The objective is last.
+        let lines = stored.rows.iter().map(|r| &r.1).chain([&stored.goal]);
+        let own: Vec<(usize, Q)> = (lines.enumerate())
+            .filter(|(i, _)| !with_room.rows.contains(i))
+            .map(|(i, line)| (i, along(line, step)))
+            .filter(|(_, v)| !v.is_zero())
+            .collect();
+        let most = own.iter().map(|(_, v)| v.abs()).max();
+        let scale = match &most {
+            Some(most) => 2.0f64.powi(-most.to_f64()?.log2().floor() as i32),
+            None => 2.0f64.powi(52),
+        };
+        let by = poly::exact(scale)?;
+        let j = less.n_vars;
+        let name = format!("along {k}");
+        let column = less.arena.add(ExprNode::Variable {
+            name: name.clone(),
+            index: j,
+            size: 1,
+            shape: Vec::new(),
+        });
+        for (i, v) in own {
+            let v = v * &by;
+            let mut own = v
+                .to_f64()
+                .filter(|f| poly::exact(*f).as_ref() == Some(&v))?;
+            // The line of an objective is that of the one to minimize.
+            if i == stored.rows.len() && less.objective_sense == ObjectiveSense::Maximize {
+                own = -own;
+            }
+            let own = less.arena.add(ExprNode::Constant(own));
+            terms[i].push(less.arena.add(ExprNode::BinaryOp {
+                op: BinOp::Mul,
+                left: own,
+                right: column,
+            }));
+        }
+        // `f` is one of `0..h` and `h t`, and has an end if its bound is one that gains room.
+        let (mut lb, mut ub) = match most {
+            Some(_) => (f64::NEG_INFINITY, f64::INFINITY),
+            None => (0.0, 0.0),
+        };
+        let alone = steps.iter().filter(|s| s.1.contains_key(f)).count() == 1;
+        if most.is_some() && alone && with_room.bounds.contains(f) {
+            let h = entry(step, *f);
+            let end = |v: Q| (v / &h / &by).to_f64();
+            let side = with_room.sides[f];
+            match stored.ways[*f].1 {
+                true => lb = end(poly::exact(side.0)? - &h + Q::one())?.next_down(),
+                false => ub = end(poly::exact(side.1)?)?.next_up(),
+            }
+        }
+        less.variables.push(VarInfo {
+            name,
+            var_type: VarType::Continuous,
+            offset: j,
+            size: 1,
+            shape: Vec::new(),
+            lb: vec![lb],
+            ub: vec![ub],
+        });
+        less.n_vars += 1;
+        far.push((k, scale));
+    }
+    let goal = terms.pop()?;
+    let arena = &mut less.arena;
+    let mut add = |to: &mut ExprId, mut more: Vec<ExprId>| {
+        if !more.is_empty() {
+            more.insert(0, *to);
+            *to = arena.add(ExprNode::SumOver { terms: more });
+        }
+    };
+    let kept = (0..terms.len()).filter(|i| !with_room.rows.contains(i));
+    for (i, row) in kept.zip(&mut less.constraints) {
+        add(&mut row.body, std::mem::take(&mut terms[i]));
+    }
+    add(&mut less.objective, goal);
+    let mut drifting = less.variables[less.n_vars - far.len()..].iter();
+    let any = drifting.any(|v| v.lb[0] < v.ub[0]);
+    any.then_some(far)
 }
 
 /// Which nodes have a value at every point, whatever the columns are. What is not known to have
@@ -446,6 +759,8 @@ struct Room {
     rows: BTreeSet<usize>,
     bounds: BTreeSet<usize>,
     near: Vec<f64>,
+    /// The bounds of these columns.
+    sides: BTreeMap<usize, (f64, f64)>,
 }
 
 /// What can gain room along a direction that costs nothing: a linear program, in floating point.
@@ -498,7 +813,12 @@ fn gains(moves: &Moves, open: &[usize], time: Duration, opts: &SolveOptions) -> 
         all.map(|(i, _)| i).collect()
     };
     let (rows, bounds) = (some(rows), some(bounds));
-    Some(Room { rows, bounds, near })
+    Some(Room {
+        rows,
+        bounds,
+        near,
+        sides: BTreeMap::new(),
+    })
 }
 
 impl Room {
@@ -547,18 +867,31 @@ impl Room {
 impl Back {
     /// The point of the smaller model that `x` stands for.
     fn image(&self, mut x: Vec<f64>) -> Vec<f64> {
+        let mut all = Vec::with_capacity(self.steps.len());
         for (f, values, step) in &self.steps {
             let times = match *values {
                 0.0 => x[*f],
                 h => (x[*f] / h).floor(),
             };
             step.iter().for_each(|&(j, v)| x[j] -= times * v);
+            all.push(times);
         }
+        x.extend(self.far.iter().map(|&(k, scale)| all[k] / scale));
         x
     }
 
     /// `x` and as many steps as all rows and bounds of `model` need, and `more`.
     fn far_enough(&self, model: &ModelRepr, x: &[f64], more: f64) -> Vec<f64> {
+        let (x, along) = x.split_at(model.n_vars);
+        let mut x = x.to_vec();
+        for (t, &(k, scale)) in along.iter().zip(&self.far) {
+            // What is 0 but for a tolerance would be millions of steps.
+            if t.abs() > NO_STEP {
+                let times = (t * scale).round();
+                (self.steps[k].2.iter()).for_each(|&(j, v)| x[j] += times * v);
+            }
+        }
+        let x = &x[..];
         let mut times = 0.0f64;
         for &(i, gain) in &self.rows {
             let row = &model.constraints[i];
@@ -855,6 +1188,234 @@ mod tests {
                 .unwrap();
             let less = Level::of(&repr(&m), &SolveOptions::default()).unwrap();
             assert_eq!(less.model.constraints.len(), usize::from(stays));
+        }
+    }
+
+    /// Three whole numbers and maybe a continuous one, in rows of thirds and tenths, where the
+    /// objective is made of the rows but for rounding.
+    fn nearly_level(r: &mut Random) -> Model {
+        const NUMBERS: [f64; 9] = [
+            1.0 / 3.0,
+            2.0 / 3.0,
+            0.1,
+            0.2,
+            0.7,
+            1.0,
+            2.0,
+            1.3,
+            0.1 * 3.0,
+        ];
+        let mut m = Model::new();
+        let n = 3 + r.below(2) as usize;
+        let x: Vec<Var> = (0..n)
+            .map(|j| {
+                let kind = [VarType::Integer, VarType::Continuous][usize::from(j == 3)];
+                let lo = [-OPEN, -OPEN, -3.0][r.below(3) as usize];
+                let hi = [OPEN, OPEN, 5.0][r.below(3) as usize];
+                m.add_var(kind, lo, hi).unwrap()
+            })
+            .collect();
+        let mut line = || -> Vec<f64> {
+            let sign = |r: &mut Random| [1.0, 1.0, -1.0][r.below(3) as usize];
+            (0..n)
+                .map(|_| sign(r) * NUMBERS[r.below(9) as usize])
+                .collect()
+        };
+        let rows = [line(), line()];
+        let by = [1.0 + r.below(2) as f64, r.below(2) as f64];
+        let cost: Vec<f64> = (0..n)
+            .map(|j| by[0] * rows[0][j] + by[1] * rows[1][j])
+            .collect();
+        for row in &rows {
+            let side = r.number(60) / 10.0;
+            m.add_constraint(side, sum(row, &x), OPEN).unwrap();
+        }
+        m.set_objective(ObjectiveSense::Minimize, sum(&cost, &x))
+            .unwrap();
+        m
+    }
+
+    /// The exact value of the linear `body` at `x`.
+    fn exactly(m: &ModelRepr, body: ExprId, x: &[f64]) -> Q {
+        let plain = |j: usize| poly::Poly::line(j, Q::one(), Q::zero());
+        let line = poly::Poly::of(m, body, &plain).unwrap();
+        let term = |(at, c): (&poly::Monomial, &Q)| match at.first() {
+            Some(&(j, _)) => c * poly::exact(x[j]).unwrap(),
+            None => c.clone(),
+        };
+        line.0.iter().map(term).sum()
+    }
+
+    /// The relaxation has each point of the model, at the same value, in exact arithmetic: a
+    /// bound of it is one of the model. A step of a continuous column may be a fraction, and the
+    /// way between the points is in floating point, which is then as far off as its numbers are.
+    #[test]
+    fn a_relaxation_has_every_point_of_the_model() {
+        let mut r = Random(0x9e37_79b9_7f4a_7c15);
+        let (mut models, mut exact, mut points) = (0, 0, 0);
+        for _ in 0..600 {
+            let m = repr(&nearly_level(&mut r));
+            let Some(less) = Level::near(&m, &SolveOptions::default()) else {
+                continue;
+            };
+            models += 1;
+            exact += usize::from(m.n_vars == 3);
+            let left_out: BTreeSet<usize> = less.back.rows.iter().map(|r| r.0).collect();
+            for k in 0..40 {
+                let far = [1i64, 1 << 20, 1 << 40][k % 3];
+                let x: Vec<f64> = (m.variables.iter())
+                    .map(|v| (r.number(50) * far as f64 + r.number(9)).clamp(v.lb[0], v.ub[0]))
+                    .collect();
+                let own = less.back.image(x.clone());
+                let size = x.iter().fold(1.0f64, |m, v| m.max(v.abs()));
+                let off = if m.n_vars == 3 { 0.0 } else { 1e-12 * size };
+                let off = poly::exact(off).unwrap();
+                let same = |body, other, what: &str| {
+                    let gap = exactly(&m, body, &x) - exactly(&less.model, other, &own);
+                    assert!(gap.abs() <= off, "{what} at {x:?}: {gap}");
+                };
+                // Its rows are those of the model that were kept, in their order.
+                let mut kept = less.model.constraints.iter();
+                for (i, row) in m.constraints.iter().enumerate() {
+                    if !left_out.contains(&i) {
+                        let other = kept.next().unwrap();
+                        assert_eq!((row.sense, row.rhs), (other.sense, other.rhs));
+                        same(row.body, other.body, "a row");
+                    }
+                }
+                same(m.objective, less.model.objective, "the objective");
+                for (v, x) in less.model.variables.iter().zip(&own) {
+                    let off = off.to_f64().unwrap();
+                    let inside = v.lb[0] - off <= *x && *x <= v.ub[0] + off;
+                    // One that no number follows is left at 0.
+                    let counts = v.name.starts_with("along") && v.lb[0] == v.ub[0];
+                    assert!(inside || counts, "{x} in {}", v.name);
+                }
+                points += 1;
+            }
+        }
+        assert!(
+            models >= 200 && exact >= 80 && points >= 8_000,
+            "{models} {exact}"
+        );
+    }
+
+    /// What is said of such a model is so for every point that two of its columns in a grid and the
+    /// third far out give, and a proven value has a point.
+    #[test]
+    fn nearly_level_models_are_proved() {
+        let mut r = Random(0x0bad_cafe_1234_5678);
+        let (mut closed, mut looked) = (0, 0);
+        for k in 0..60 {
+            let m = repr(&nearly_level(&mut r));
+            let own = SolveOptions {
+                time_limit: Some(Duration::from_secs(1)),
+                max_nodes: 200,
+                ..SolveOptions::default()
+            };
+            let s = solve(&m, &own).unwrap();
+            closed += usize::from(
+                s.status != SolveStatus::TimeLimit && s.status != SolveStatus::NodeLimit,
+            );
+            let allowed = poly::exact(1e-4).unwrap();
+            let bound = match s.status {
+                SolveStatus::Infeasible => poly::exact(1e300),
+                _ => s.bound.and_then(poly::exact),
+            };
+            for _ in 0..4_000 {
+                let far = [1.0, 1.0, 2.0f64.powi(20), 2.0f64.powi(48)][r.below(4) as usize];
+                let x: Vec<f64> = (m.variables.iter())
+                    .map(|v| (r.number(30) * far + r.number(30)).clamp(v.lb[0], v.ub[0]))
+                    .collect();
+                let rows = (m.constraints.iter())
+                    .all(|c| exactly(&m, c.body, &x) >= poly::exact(c.rhs).unwrap());
+                if let (true, Some(bound)) = (rows, &bound) {
+                    looked += 1;
+                    let value = exactly(&m, m.objective, &x);
+                    assert!(
+                        value + &allowed >= *bound,
+                        "{k}: {x:?} is better than {bound}"
+                    );
+                }
+            }
+        }
+        assert!(closed >= 50 && looked >= 10_000, "{closed} {looked}");
+    }
+
+    /// `2 x - 3 y` in thirds and tenths, with room only on one side: what it has by rounding is
+    /// worth a row 1e15 steps out, and no whole numbers near 0 give it.
+    #[test]
+    fn a_milp_with_better_points_far_out_is_proved() {
+        let mut m = Model::new();
+        let x: Vec<Var> = (0..3)
+            .map(|j| {
+                let hi = [OPEN, OPEN, 4.0][j];
+                m.add_var(VarType::Integer, -OPEN, hi).unwrap()
+            })
+            .collect();
+        let y = m.add_var(VarType::Continuous, -4.0, OPEN).unwrap();
+        let all: Vec<Var> = x.iter().copied().chain([y]).collect();
+        for (row, side) in [
+            ([1.0, 2.0, 1.0, 2.0], -1.5),
+            ([-0.7, 3.0, -3.0, -0.7], 6.0),
+            ([1.0, 3.0, -0.7, 3.0], -0.7999999999999998),
+        ] {
+            m.add_constraint(side, sum(&row, &all), OPEN).unwrap();
+        }
+        let cost = [0.30000000000000004, 5.0, -2.0, 1.3];
+        m.set_objective(ObjectiveSense::Minimize, sum(&cost, &all))
+            .unwrap();
+        // 4.525 is the best of small numbers, and was all that was found.
+        closes(&m, 4.5);
+    }
+
+    /// A model that is level in fractions, whose best point is near.
+    #[test]
+    fn a_milp_that_gains_nothing_far_out_is_proved() {
+        let mut m = Model::new();
+        let a = m.add_var(VarType::Integer, -3.0, OPEN).unwrap();
+        let b = m.add_var(VarType::Integer, -OPEN, 5.0).unwrap();
+        let c = m.add_var(VarType::Integer, -OPEN, OPEN).unwrap();
+        let all = [a, b, c];
+        for (row, side) in [
+            ([-1.0, -0.7, -3.0], 0.40000000000000036),
+            ([-0.7, -0.7, 0.1], 2.5999999999999996),
+            ([3.0, -1.0, 0.3333333333333333], -6.666666666666667),
+        ] {
+            m.add_constraint(side, sum(&row, &all), OPEN).unwrap();
+        }
+        let cost = [0.7666666666666667, -0.5666666666666667, 0.14444444444444443];
+        m.set_objective(ObjectiveSense::Minimize, sum(&cost, &all))
+            .unwrap();
+        closes(&m, -116.0 / 90.0);
+    }
+
+    /// The objective falls by 2e-16 in a step that no row minds. It had the bound -0.6, which
+    /// is where the linear program ends for the numbers meant.
+    #[test]
+    fn what_falls_by_rounding_has_no_bound() {
+        let mut m = Model::new();
+        let a = m.add_var(VarType::Integer, -3.0, OPEN).unwrap();
+        let b = m.add_var(VarType::Integer, -OPEN, OPEN).unwrap();
+        let c = m.add_var(VarType::Continuous, -OPEN, OPEN).unwrap();
+        let all = [a, b, c];
+        for (row, side) in [
+            ([5.0, -3.0, 0.1], 2.8),
+            ([0.6666666666666666, 1.3, -0.6666666666666666], -6.2),
+        ] {
+            m.add_constraint(side, sum(&row, &all), OPEN).unwrap();
+        }
+        let cost = [10.666666666666666, -4.7, -0.4666666666666666];
+        m.set_objective(ObjectiveSense::Minimize, sum(&cost, &all))
+            .unwrap();
+        for nodes in [1, 100, 20_000] {
+            let own = SolveOptions {
+                max_nodes: nodes,
+                ..opts()
+            };
+            let s = solve(&repr(&m), &own).unwrap();
+            assert_eq!(s.status, SolveStatus::Unbounded, "{nodes}");
+            assert_eq!(s.bound, None, "{nodes}");
         }
     }
 }

@@ -21,6 +21,7 @@ use crate::lp::basis::Basis;
 use crate::lp::cmir::{separate_cmir_csc, separate_tableau_cmir_csc};
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::GomoryCut;
+use crate::lp::roundoff::{add_prod_err, within_err_ge};
 
 /// The LP layer's open-bound sentinel.
 const INF: f64 = 1e20;
@@ -128,7 +129,7 @@ pub fn separate_mip_cuts(
 }
 
 /// `cut` (`coeffs z >= rhs` over structurals and slacks) as a valid `>=` row over the
-/// structurals alone, scaled to a unit largest coefficient; `None` when it cannot be stated
+/// structurals alone, scaled to a largest coefficient near 1; `None` when it cannot be stated
 /// safely (a non-finite entry, a removed coefficient on an open side, too wide a range).
 fn over_structurals(
     cut: &GomoryCut,
@@ -142,6 +143,8 @@ fn over_structurals(
     let mut a = cut.coeffs[..n_cols].to_vec();
     // `mag[j]`: the magnitudes summed into `a[j]`, which bound its rounding error.
     let mut mag: Vec<f64> = a.iter().map(|v| v.abs()).collect();
+    // The rounding itself, which is 0 for whole numbers.
+    let mut off = vec![0.0f64; n_cols];
     let mut rhs = cut.rhs;
     let mut rhs_mag = rhs.abs();
     for (r, &d) in cut.coeffs[n_cols..].iter().enumerate() {
@@ -152,7 +155,7 @@ fn over_structurals(
         rhs -= d * b[r];
         rhs_mag += (d * b[r]).abs();
         for &(j, v) in &rows[r] {
-            a[j] -= d * v;
+            off[j] += add_prod_err(&mut a[j], -d, v);
             mag[j] += (d * v).abs();
         }
     }
@@ -177,10 +180,10 @@ fn over_structurals(
             let err = v.abs() + 4.0 * f64::EPSILON * mag[j];
             let reach = l[j].abs().max(u[j].abs());
             if reach >= INF {
-                if err > 1e-14 * amax {
-                    return None;
+                if v == 0.0 && off[j] == 0.0 {
+                    continue;
                 }
-                continue;
+                return None;
             }
             rhs -= err * reach;
             margin += err * reach;
@@ -190,6 +193,8 @@ fn over_structurals(
         // The rounding of a kept coefficient, over the reach of its column.
         if bound < INF {
             margin += mag[j] * bound;
+        } else {
+            a[j] = within_err_ge(v, off[j], (l[j], u[j]), &mut rhs)?;
         }
         amin = amin.min(v.abs());
         len += 1;
@@ -199,7 +204,8 @@ fn over_structurals(
     }
     // Loosen by the error bound of the sums above, and by a fixed share of the row's size.
     rhs -= RHS_MARGIN * (rhs_mag + amax) + 16.0 * f64::EPSILON * margin;
-    let s = 1.0 / amax;
+    // A power of two, which rounds nothing.
+    let s = 2f64.powi(-(amax.log2().round() as i32));
     for v in &mut a {
         *v *= s;
     }
@@ -508,5 +514,38 @@ mod tests {
         };
         let u_open = vec![3.0, f64::INFINITY, 3.0];
         assert!(over_structurals(&open, &rows, &[4.0], &l, &u_open, 2, 10).is_none());
+    }
+
+    /// On a column without an end the coefficient of a cut covers its own rounding: `0.1 x` and
+    /// its neighbour are apart by any amount you like somewhere (#3054).
+    #[test]
+    fn cuts_keep_points_far_out() {
+        use crate::lp::highs_cutgen::large_bounds::Far;
+        let (mut raw, mut kept, mut worst) = ([0usize; 2], 0usize, 0.0f64);
+        for f in Far::some(0..20_000) {
+            let found = [
+                separate_cmir_csc(
+                    &f.sp, f.n, f.m, &f.l, &f.u, &f.b, &f.x, &f.is_int, f.m, MAX_AGGR, 50, 1e-9,
+                    None,
+                ),
+                separate_tableau_cmir_csc(
+                    &f.sp, f.n, f.m, &f.l, &f.u, &f.b, &f.x, &f.basis, &f.is_int, f.m, 50, 1e-9,
+                    None,
+                ),
+            ];
+            for (made, cuts) in raw.iter_mut().zip(&found) {
+                *made += cuts.len();
+                for c in cuts {
+                    worst = worst.max(f.misses(&c.coeffs, c.rhs));
+                    if let Some(c) = over_structurals(c, &f.rows, &f.b, &f.l, &f.u, f.ns, 100) {
+                        kept += 1;
+                        worst = worst.max(f.misses(&c.coeffs, c.rhs));
+                    }
+                }
+            }
+        }
+        eprintln!("{raw:?} cuts, {kept} over structurals, worst {worst:e}");
+        assert!(raw.iter().all(|&n| n > 200) && kept > 200, "{raw:?} {kept}");
+        assert!(worst <= 1e-9, "a cut is {worst:e} too strong");
     }
 }

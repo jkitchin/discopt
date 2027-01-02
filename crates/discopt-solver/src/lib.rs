@@ -36,10 +36,13 @@ mod direct;
 mod disjunct;
 mod dyadic;
 mod eliminate;
+mod ends;
 mod exact_sums;
 #[cfg(test)]
 mod extra_tests;
 mod falls;
+#[cfg(test)]
+mod far_tests;
 mod files;
 mod first_order;
 mod flips;
@@ -367,6 +370,9 @@ fn convex_only(
     let mut answer = if_convex(model, &own, prove_by, deadline, how);
     drop(reading);
     if let Ok(Some(s)) = answer.as_mut().map(|s| s.as_mut().filter(|_| alone)) {
+        if hangs_on_rounding(model, s, &own) {
+            *s = with_rows_together(model, s.clone(), &remaining(&own, started));
+        }
         if let Some(p) = point_on_rows(model, s, &own) {
             *s = again_from(p, model, s.clone(), &remaining(&own, started));
         }
@@ -716,7 +722,18 @@ fn closed_sides(model: &ModelRepr, opts: &SolveOptions) -> Option<PatternBounds>
         return None;
     }
     // An expression this has no rule for is no news here: the search may have one.
-    let found = pattern_bounds::tighten(model, loose, deadline).ok()??;
+    let found = pattern_bounds::tighten(model, loose, deadline);
+    let mut found = found.ok().flatten().unwrap_or_else(|| PatternBounds {
+        lo: lo.clone(),
+        hi: hi.clone(),
+        empty: false,
+        periods: Vec::new(),
+        dominated: Vec::new(),
+        moved: 0,
+    });
+    if !found.empty {
+        ends::close(model, loose, &mut found.lo, &mut found.hi, deadline);
+    }
     let closed = (lo.iter().zip(&found.lo).chain(hi.iter().zip(&found.hi)))
         .filter(|(&was, &is)| open(was) && !open(is))
         .count();
@@ -776,6 +793,9 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
         ..opts.clone()
     };
     let mut answer = by_method(model, &own)?;
+    if hangs_on_rounding(model, &answer, opts) {
+        answer = with_rows_together(model, answer, &remaining(&own, started));
+    }
     if let Some(p) = point_on_rows(model, &answer, opts) {
         answer = again_from(p, model, answer, &remaining(&own, started));
     }
@@ -785,6 +805,62 @@ fn search(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefus
         answer.bound = None;
     }
     Ok(answer)
+}
+
+/// Whether the value of an optimal answer is one of the rounding of large numbers
+/// ([`PointCheck::stands`]; #3054). `third y + z = 6` and `y + 3 z >= 10.5` as stored leave
+/// `-0.7 y - 2 z` at 4.5e15, and at 1.3e16 no row was missed by more than `third` is off.
+fn hangs_on_rounding(model: &ModelRepr, s: &Solution, opts: &SolveOptions) -> bool {
+    let (SolveStatus::Optimal, Some(x), Some(v), Some(bound)) =
+        (s.status, &s.x, s.objective, s.bound)
+    else {
+        return false;
+    };
+    let Ok(check) = PointCheck::new(model) else {
+        return false;
+    };
+    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
+    !check.stands(x, (v - bound).abs())
+}
+
+/// The answer of a search that takes only points near one that keeps all rows, after `first`,
+/// whose value [hangs on rounding](hangs_on_rounding): that one's point if it has one, and
+/// else the point of `first`, without a claim.
+fn with_rows_together(model: &ModelRepr, first: Solution, opts: &SolveOptions) -> Solution {
+    let _part = within("points that keep all rows");
+    if let Some(log) = &opts.log {
+        log.line(
+            "the value is one of the rounding of large numbers: the search begins again, for a \
+             point that keeps all constraints",
+        );
+    }
+    let own = SolveOptions {
+        together: true,
+        memory: None,
+        max_nodes: opts.max_nodes.saturating_sub(first.nodes),
+        ..opts.clone()
+    };
+    let second = by_method(model, &own).ok();
+    let found = second.filter(|s| s.x.is_some() && !hangs_on_rounding(model, s, opts));
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    match found {
+        Some(mut s) => {
+            // Both bounds are proven.
+            s.bound = match (s.bound, first.bound) {
+                (Some(a), Some(b)) if sign * b > sign * a => Some(b),
+                (a, b) => a.or(b),
+            };
+            s.nodes += first.nodes;
+            s
+        }
+        None => Solution {
+            status: SolveStatus::Unresolved,
+            ..first
+        },
+    }
 }
 
 /// The point of an optimal answer moved onto the rows it misses within their tolerance, if the
@@ -1012,9 +1088,67 @@ fn search_methods(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Bu
             return Ok(answer);
         }
         left = Some(remaining(opts, began));
+    } else if let Some(near) = level::Level::near(model, opts) {
+        let known = match near.nearly(model, opts, search_methods) {
+            Ok(answer) => return Ok(answer),
+            Err(known) => known,
+        };
+        let mut own = remaining(opts, began);
+        if let Some(point) = &known.point {
+            if known.endless && linear::falls_without_end(model, &own) {
+                let mut answer = unstarted(model, &own);
+                answer.status = SolveStatus::Unbounded;
+                (answer.bound, answer.root_bound) = (None, None);
+                return Ok(with_point(answer, point, model.objective_sense));
+            }
+            own.start = Some(better_start(model, opts, point));
+        }
+        return Ok(with_known(search_rest(model, &own)?, &known, model, opts));
     }
-    let started = left.as_ref().map_or(began, |_| Instant::now());
-    let opts = left.as_ref().unwrap_or(opts);
+    search_rest(model, left.as_ref().unwrap_or(opts))
+}
+
+/// `found` with what else is known of `model`.
+fn with_known(
+    mut found: Solution,
+    known: &level::Known,
+    model: &ModelRepr,
+    opts: &SolveOptions,
+) -> Solution {
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    if let Some(point) = &known.point {
+        found = with_point(found, point, model.objective_sense);
+    }
+    let Some(bound) = known.bound else {
+        return found;
+    };
+    // A point may be better by the tolerances of its rows, and then the bound says nothing of it.
+    let open = !matches!(
+        found.status,
+        SolveStatus::Optimal | SolveStatus::Infeasible | SolveStatus::Unbounded
+    );
+    let better = found.bound.is_none_or(|b| sign * b < sign * bound);
+    let below = found.objective.is_none_or(|v| sign * bound <= sign * v);
+    if open && better && below && !found.bound_contradicted {
+        found.bound = Some(bound);
+        let Some((value, x)) = found.objective.zip(found.x.as_ref()) else {
+            return found;
+        };
+        let gap = opts.abs_gap.max(opts.rel_gap * value.abs());
+        let stands = || PointCheck::new(model).is_ok_and(|mut check| check.stands(x, gap));
+        if linear::gap_closed(value, bound, opts) && stands() {
+            found.status = SolveStatus::Optimal;
+        }
+    }
+    found
+}
+
+/// [`search_methods`] for a model as it stands.
+fn search_rest(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, BuildRefusal> {
+    let started = Instant::now();
     let linear = linear::solve_linear(model, opts);
     let mut found = None;
     if linear.is_none() && check_nesting(model).is_ok() {

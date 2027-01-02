@@ -58,7 +58,42 @@ fn signs(line: &Line, ways: &[Ways]) -> (bool, bool) {
     })
 }
 
+/// The simplest fraction from `lo` to `hi`, both positive: 1/3 for the number next to it.
+fn simplest(lo: &Q, hi: &Q) -> Q {
+    let whole = lo.floor();
+    if whole == *lo {
+        return whole;
+    }
+    if whole < hi.floor() {
+        return whole + Q::one();
+    }
+    &whole + simplest(&(hi - &whole).recip(), &(lo - &whole).recip()).recip()
+}
+
 impl Moves {
+    /// These with the simplest fractions in the place of their numbers, which are off by a few
+    /// roundings at most: 1/3 and 7/10 for what is stored of them. `None` if all are as simple.
+    pub(crate) fn in_fractions(&self) -> Option<Self> {
+        let off = exact(2.0f64.powi(-50))?;
+        let mut moved = false;
+        let mut nearby = |line: &Line| -> Line {
+            let own = line.iter().map(|(&j, v)| {
+                let size = v.abs();
+                let near = simplest(&(&size * (Q::one() - &off)), &(&size * (Q::one() + &off)));
+                moved |= near != size;
+                (j, if v.is_negative() { -near } else { near })
+            });
+            own.collect()
+        };
+        let fractions = Moves {
+            ways: self.ways.clone(),
+            still: self.still.iter().map(&mut nearby).collect(),
+            rows: (self.rows.iter().map(|(s, line)| (*s, nearby(line)))).collect(),
+            goal: nearby(&self.goal),
+        };
+        moved.then_some(fractions)
+    }
+
     /// The moves of `model`, a model of scalars. `None` where no column can move, and where a
     /// body is not read to its end.
     pub(crate) fn of(model: &ModelRepr) -> Option<Self> {

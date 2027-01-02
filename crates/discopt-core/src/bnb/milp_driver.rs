@@ -37,7 +37,7 @@ use crate::lp::cover::separate_cover_csc;
 use crate::lp::crossover::LpView;
 use crate::lp::cut_select::select_cuts;
 use crate::lp::gomory::{separate_gomory_cols, GomoryCut};
-use crate::lp::roundoff::{add_prod_err, finite_reach, NEGLIGIBLE};
+use crate::lp::roundoff::{add_prod_err, finite_reach, within_err_ge, NEGLIGIBLE};
 use crate::lp::simplex::dual::dse_after_row_deletion;
 use crate::lp::simplex::linsolve::{FeralLU, LinearSolver};
 use crate::lp::simplex::recession::{self, NoBound, Program};
@@ -19724,7 +19724,8 @@ fn substitute_slacks_to_structural(
     let reach = |k: usize| finite_reach(l[k], u[k]).unwrap_or(0.0);
     let (mut mag, mut n_sub) = (cut.rhs.abs(), 0usize);
     // Rounding committed in the coefficient of each open column. No relaxation of the
-    // side covers it: over an unbounded column it has no bound.
+    // side covers it: over an unbounded column it has no bound. Up to `NEGLIGIBLE` the
+    // coefficient covers it ([`within_err_ge`]).
     let mut open_err = vec![0.0f64; ns];
     for j in ns..cut.coeffs.len() {
         let a = cut.coeffs[j];
@@ -19799,6 +19800,13 @@ fn substitute_slacks_to_structural(
     if open_err.iter().any(|&e| e > NEGLIGIBLE) {
         crate::profile::incr(crate::profile::Ctr::SubstRoundingDropped);
         return None;
+    }
+    for (k, &e) in open_err.iter().enumerate() {
+        let Some(v) = within_err_ge(coeffs[k], e, (l[k], u[k]), &mut rhs) else {
+            crate::profile::incr(crate::profile::Ctr::SubstRoundingDropped);
+            return None;
+        };
+        coeffs[k] = v;
     }
     // The rewrite is exact only in exact arithmetic. With row entries near `1e10` its
     // sums cancel and leave an error of `1e-6`, enough for the cut to exclude a feasible

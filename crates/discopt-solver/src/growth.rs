@@ -8,13 +8,18 @@
 //! Sums and products of such numbers are such numbers. A function takes the first term with the
 //! others in its range ([`Growth::lead`]): `1 / (t + 1)` is `c / t` with `c` just below 1. So
 //! this is no limit but an enclosure, and where it does not decide, it says so.
+//!
+//! [`from_power`] takes the same for every `t` from a power of 2 on: `ln(t^2 + 1) - t` is below -1
+//! there from 16 on, which is a bound for a column of a row that asks for more.
 
 use crate::poly::exact;
 use discopt_core::bnb::point_check::operands;
 use discopt_core::expr::{BinOp, ExprArena, ExprId, ExprNode, MathFunc, ModelRepr, UnOp};
 use discopt_core::presolve::fbbt::{forward_propagate, Interval};
+use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -23,6 +28,29 @@ pub(crate) type Q = BigRational;
 
 /// The logarithm of the `t` from which on what goes to 0 is taken to be as small as it is there.
 const LN_T: f64 = (1u64 << 30) as f64;
+thread_local! {
+    /// The power of 2 from which on all is said, where that is not [`LN_T`].
+    static FROM: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// What `of` says, for every `t` from `2^power` on.
+pub(crate) fn from_power<T>(power: i32, of: impl FnOnce() -> T) -> T {
+    assert!(
+        (4..1000).contains(&power),
+        "`ln ln t / ln t` falls from 16 on"
+    );
+    let was = FROM.replace(Some(power));
+    let found = of();
+    FROM.set(was);
+    found
+}
+
+/// The logarithm of the `t` from which on all is said.
+fn ln_t() -> f64 {
+    FROM.get()
+        .map_or(LN_T, |k| f64::from(k) * std::f64::consts::LN_2)
+}
+
 /// Most terms of one, and most bits of a number in one.
 const TERMS: usize = 64;
 const BITS: u64 = 1 << 12;
@@ -51,9 +79,10 @@ enum End {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Range(End, End);
 
-/// A sum of [`Scale`]s, none of them for 0.
+/// A sum of [`Scale`]s, none of them for 0, and a multiple of pi, which is exact: no number is,
+/// and `tan` is as large as you like next to half of it.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Growth(BTreeMap<Scale, Range>);
+pub(crate) struct Growth(BTreeMap<Scale, Range>, Q);
 
 pub(crate) fn whole(v: i64) -> Q {
     Q::from_integer(v.into())
@@ -221,12 +250,25 @@ impl Scale {
         Scale::new(&self.rate * by, &self.power * by, &self.log * by)
     }
 
-    /// More than `self / large` is from `e^`[`LN_T`] on, for a `large` that outgrows it.
+    /// At least `self / large` from [`ln_t`] on, for a `large` that outgrows it.
     fn share_of(&self, large: &Scale) -> Option<Q> {
         let own = self.times(&large.to(&-Q::one()));
         let (rate, power, log) = (own.rate, own.power.to_f64()?, own.log.to_f64()?);
         if power.abs() > 1e6 || log.abs() > 1e6 {
             return None;
+        }
+        if let Some(k) = FROM.get() {
+            // `e^(rate t) t^power (ln t)^log` falls where `rate t + power + log / ln t < 0`.
+            let (ln, t) = (ln_t(), 2.0f64.powi(k));
+            let rate = rate.to_f64().filter(|r| *r <= 0.0)? * (1.0 - 1e-9);
+            let slope = rate * t + power + log.max(0.0) / ln;
+            let falls = slope < -1e-9 * (power.abs() + log.abs()) || (slope == 0.0 && log < 0.0);
+            if !falls {
+                return None;
+            }
+            let parts = [rate * t, power * ln, log * ln.ln()];
+            let most: f64 = parts.iter().map(|v| v + 1e-9 * v.abs()).sum::<f64>() + 1e-9;
+            return exact((most.exp() * (1.0 + 1e-9)).max(2.0f64.powi(-200)));
         }
         // Less than any power of it: `e^LN_T` is above 2^1e9.
         const TINY: i32 = -200;
@@ -252,11 +294,37 @@ impl Growth {
         if range != Range::at(Q::zero()) {
             own.insert(scale, range);
         }
-        Growth(own)
+        Growth(own, Q::zero())
+    }
+
+    /// `by` times pi.
+    pub(crate) fn pi(by: Q) -> Self {
+        Growth(BTreeMap::new(), by)
+    }
+
+    /// It, with a range for its multiple of pi.
+    fn plain(&self) -> Cow<'_, Self> {
+        if self.1.is_zero() {
+            return Cow::Borrowed(self);
+        }
+        let pi = std::f64::consts::PI; // and the next number is above it
+        let ends = [pi, pi.next_up()].map(|v| exact(v).expect("a number") * &self.1);
+        let [a, b] = ends;
+        let range = Range(End::At(a.clone().min(b.clone())), End::At(a.max(b)));
+        let rest = Growth(self.0.clone(), Q::zero());
+        Cow::Owned(rest.plus(&Growth::only(Scale::one(), range)))
     }
 
     pub(crate) fn constant(v: Q) -> Self {
         Growth::only(Scale::one(), Range::at(v))
+    }
+
+    /// A number between these, which may be another one at every `t`.
+    pub(crate) fn between(lo: f64, hi: f64) -> Option<Self> {
+        Some(Growth::only(
+            Scale::one(),
+            Range::of(Interval::new(lo, hi))?,
+        ))
     }
 
     /// `by * t^power`
@@ -276,25 +344,38 @@ impl Growth {
                 self.0.remove(scale);
             }
         }
+        self.1 += &other.1;
         self
     }
 
     fn by(&self, scale: &Scale, range: &Range) -> Self {
-        let terms = self.0.iter();
+        let own = self.plain();
+        let terms = own.0.iter();
         let all = terms.map(|(s, r)| Growth::only(s.times(scale), r.times(range)));
         all.fold(Growth::default(), |sum, term| sum.plus(&term))
     }
 
     /// `v` times it.
     pub(crate) fn scaled(&self, v: &Q) -> Self {
-        self.by(&Scale::one(), &Range::at(v.clone()))
+        let rest = Growth(self.0.clone(), Q::zero());
+        let mut own = rest.by(&Scale::one(), &Range::at(v.clone()));
+        own.1 = &self.1 * v;
+        own
     }
 
     fn times(&self, other: &Growth) -> Option<Self> {
-        let fits = self.0.len() * other.0.len() <= TERMS * TERMS;
+        // A number times it keeps its multiple of pi.
+        if let Some(v) = other.as_constant() {
+            return self.scaled(&v).short();
+        }
+        if let Some(v) = self.as_constant() {
+            return other.scaled(&v).short();
+        }
+        let (own, other) = (self.plain(), other.plain());
+        let fits = own.0.len() * other.0.len() <= TERMS * TERMS;
         let all = fits.then(|| {
             let terms = other.0.iter();
-            terms.fold(Growth::default(), |sum, (s, r)| sum.plus(&self.by(s, r)))
+            terms.fold(Growth::default(), |sum, (s, r)| sum.plus(&own.by(s, r)))
         });
         all?.short()
     }
@@ -315,11 +396,12 @@ impl Growth {
 
     /// The largest of its scales, and the range of what it is times that.
     fn lead(&self) -> Option<(Scale, Range)> {
-        let Some((top, first)) = self.0.last_key_value() else {
+        let own = self.plain();
+        let Some((top, first)) = own.0.last_key_value() else {
             return Some((Scale::one(), Range::at(Q::zero())));
         };
         let mut sum = first.clone();
-        for (scale, range) in self.0.iter().rev().skip(1) {
+        for (scale, range) in own.0.iter().rev().skip(1) {
             let share = Range(End::At(Q::zero()), End::At(scale.share_of(top)?));
             sum = sum.plus(&range.times(&share));
         }
@@ -347,9 +429,19 @@ impl Growth {
         self.times(&other.inverse()?)
     }
 
+    /// Whether it is 1 away from 0 or more, one larger than all numbers. That is so from some `t`
+    /// on, and from a power of 2 on it has to be looked at.
+    fn is_past_one(&self) -> bool {
+        FROM.get().is_none() || {
+            let past = |v: &Growth| !v.clone().plus(&Growth::constant(-Q::one())).signs().0;
+            past(self) || past(&self.scaled(&-Q::one()))
+        }
+    }
+
     /// The number that it is, whatever `t` is.
     pub(crate) fn as_constant(&self) -> Option<Q> {
         match self.0.first_key_value() {
+            _ if !self.1.is_zero() => None,
             None => Some(Q::zero()),
             Some((s, r)) if self.0.len() == 1 && *s == Scale::one() => r.point().cloned(),
             _ => None,
@@ -360,7 +452,7 @@ impl Growth {
     /// at 0 is, and it is a polynomial.
     pub(crate) fn steps(&self) -> Option<Q> {
         let mut all = Q::one();
-        for (scale, range) in &self.0 {
+        for (scale, range) in &self.plain().0 {
             let (power, by) = (&scale.power, range.point()?);
             let polynomial = scale.rate.is_zero() && scale.log.is_zero();
             if !polynomial || !power.is_integer() || power.is_negative() {
@@ -377,7 +469,7 @@ impl Growth {
     /// Its value at `t`, about.
     pub(crate) fn value(&self, t: f64) -> Option<f64> {
         let mut sum = 0.0;
-        for (scale, range) in &self.0 {
+        for (scale, range) in &self.plain().0 {
             let range = range.outside()?;
             let by = match (range.lo.is_finite(), range.hi.is_finite()) {
                 (true, true) => 0.5 * range.lo + 0.5 * range.hi,
@@ -398,7 +490,7 @@ impl Growth {
         if !range.is_positive() && !range.is_negative() {
             return None;
         }
-        let range = match range.point().filter(|_| self.0.len() == 1) {
+        let range = match range.point().filter(|_| self.plain().0.len() == 1) {
             Some(v) => Range::at(v.recip()),
             None => range.through(None, -1.0)?,
         };
@@ -421,7 +513,7 @@ impl Growth {
                 };
             }
         }
-        if self.0.is_empty() {
+        if self.as_constant().is_some_and(|v| v.is_zero()) {
             return e.is_positive().then(Growth::default);
         }
         let (scale, range) = self.lead()?;
@@ -433,7 +525,7 @@ impl Growth {
     fn exp(&self) -> Option<Self> {
         let (mut scale, mut rest) = (Scale::one(), Growth::default());
         let mut plain = true;
-        for (s, range) in &self.0 {
+        for (s, range) in &self.plain().0 {
             let own = range.point();
             match own {
                 _ if *s <= Scale::one() => {
@@ -484,7 +576,7 @@ impl Growth {
             Growth::only(Scale::one(), range.through(Some(MathFunc::Log), 0.0)?),
         ];
         // `ln ln t`, which falls as a share of `ln t`.
-        let share = exact(LN_T.ln() / LN_T * (1.0 + 1e-9))?;
+        let share = exact(ln_t().ln() / ln_t() * (1.0 + 1e-9))?;
         let log = Range::at(scale.log).times(&Range(End::At(Q::zero()), End::At(share)));
         let sum = Growth::only(Scale::ln_t(), log);
         Some(parts.iter().fold(sum, |sum, part| sum.plus(part)))
@@ -512,6 +604,42 @@ impl Growth {
         }
     }
 
+    /// A wave of what goes to a whole number of quarters of a turn, where one of `sin` and `cos`
+    /// goes to 0: `sin(pi + r)` is `-r`, but for a factor just below 1.
+    fn near_quarter(&self, func: MathFunc) -> Option<Self> {
+        let quarters = &self.1 * whole(2);
+        let rest = Growth(self.0.clone(), Q::zero());
+        let (scale, range) = rest.lead()?;
+        if !quarters.is_integer() || scale >= Scale::one() {
+            return None;
+        }
+        let share = range.times(&Range::at(scale.share_of(&Scale::one())?));
+        let most = share.outside().map(|v| v.lo.abs().max(v.hi.abs()))?;
+        if most > 1.0 {
+            return None;
+        }
+        // `sin(r) / r` and `cos(r)` are from `1 - r^2 / 2` to 1.
+        let factor = Range(
+            End::At(exact((1.0 - 0.5 * most * most).next_down())?),
+            End::At(Q::one()),
+        );
+        let sin = rest.by(&Scale::one(), &factor);
+        let cos = Growth::only(Scale::one(), factor);
+        let quarter = (quarters.to_integer() % BigInt::from(4) + BigInt::from(4)) % BigInt::from(4);
+        let down = -Q::one();
+        let (sin, cos) = match quarter.to_i32()? {
+            0 => (sin, cos),
+            1 => (cos, sin.scaled(&down)),
+            2 => (sin.scaled(&down), cos.scaled(&down)),
+            _ => (cos.scaled(&down), sin),
+        };
+        match func {
+            MathFunc::Sin => sin.short(),
+            MathFunc::Cos => cos.short(),
+            _ => sin.times(&cos.inverse()?),
+        }
+    }
+
     /// `func` of it.
     fn through(&self, func: MathFunc) -> Option<Self> {
         let one = || Growth::constant(Q::one());
@@ -527,6 +655,11 @@ impl Growth {
                 return self.ln()?.times(&base.inverse()?);
             }
             MathFunc::Sqrt => return self.to_power(0.5),
+            MathFunc::Sin | MathFunc::Cos | MathFunc::Tan => {
+                if let Some(own) = self.near_quarter(func) {
+                    return Some(own);
+                }
+            }
             MathFunc::Abs => return self.abs(),
             MathFunc::Sinh | MathFunc::Cosh => {
                 let down = self.scaled(&-Q::one()).exp()?;
@@ -577,6 +710,8 @@ impl Growth {
             MathFunc::Acosh if sign > 0 => return area(self, -1),
             MathFunc::Softplus => return self.exp()?.plus(&one()).ln(),
             MathFunc::Sin | MathFunc::Cos => (-1.0, 1.0),
+            // The others take it to be 1 away from 0 at least.
+            _ if !self.is_past_one() => return None,
             MathFunc::Tanh | MathFunc::Erf | MathFunc::Sign if sign > 0 => (0.5, 1.0),
             MathFunc::Tanh | MathFunc::Erf | MathFunc::Sign if sign < 0 => (-1.0, -0.5),
             MathFunc::Tanh | MathFunc::Erf | MathFunc::Sign => (-1.0, 1.0),

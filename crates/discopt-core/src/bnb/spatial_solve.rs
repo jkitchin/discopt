@@ -680,6 +680,10 @@ pub struct SolveOptions {
     /// ([`PointCheck::on_the_way`]). For a search after one that ended on a point whose value
     /// the move takes away (#2999).
     pub on_the_way: bool,
+    /// A point whose rows hold only because of the rounding of large numbers counts where one
+    /// near it keeps them all ([`PointCheck::together`]). For a search after one that ended on a
+    /// point whose value hangs on that rounding (#3054).
+    pub together: bool,
     /// Columns that others determine. The spatial search judges its points with these at the
     /// values that this gives them. For [`Self::start`] and [`Self::finder`] too.
     pub completion: Option<Completion>,
@@ -903,6 +907,7 @@ impl Default for SolveOptions {
             deterministic: false,
             switched: false,
             on_the_way: false,
+            together: false,
             completion: None,
             others_follow: false,
             extra: Extra::default(),
@@ -3187,6 +3192,7 @@ fn search_spatial(
     let check = PointCheck::new(model).map_err(|detail| refusal(RefusalKind::Function, detail))?;
     let mut check = (check.switched(opts.switched))
         .on_the_way(opts.on_the_way)
+        .together(opts.together)
         .completed(opts.completion.clone());
     let start = opts.start.as_deref();
     if start.is_some_and(|s| s.len() != model.n_vars) {
