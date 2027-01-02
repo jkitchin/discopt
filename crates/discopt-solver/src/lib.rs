@@ -74,6 +74,7 @@ mod outer_point;
 mod pairs;
 mod pieces;
 mod piecewise;
+mod places;
 mod polar;
 mod poly;
 mod pounce_local;
@@ -1320,6 +1321,17 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
             search_nonlinear(&with_bound(model, bound), &whole)
         }));
     }
+    if let Some(first) = places::solve(model, opts) {
+        if first.status != SolveStatus::Unresolved {
+            return Ok(first);
+        }
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.places = false;
+            search_nonlinear(&with_bound(model, bound), &whole)
+        }));
+    }
     if let Some(first) = whole_rows::solve(model, opts) {
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
@@ -1891,9 +1903,6 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
     second
 }
 
-/// `first`, an answer that is open, and `second`, a search from its point with what it left of
-/// `opts`: the time limit and `max_nodes` are for both together (#3017). `first` alone where
-/// `second` refuses the model or has no node left.
 /// `model` with a row that says of its objective what `bound` does, so that a search of it is over
 /// when it has a point as good as that.
 fn with_bound(model: &ModelRepr, bound: Option<f64>) -> ModelRepr {
@@ -1915,6 +1924,9 @@ fn with_bound(model: &ModelRepr, bound: Option<f64>) -> ModelRepr {
     out
 }
 
+/// `first`, an answer that is open, and `second`, a search from its point with what it left of
+/// `opts`: the time limit and `max_nodes` are for both together (#3017). `first` alone where
+/// `second` refuses the model or has no node left.
 fn then_search(
     mut first: Solution,
     opts: &SolveOptions,

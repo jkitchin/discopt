@@ -72,12 +72,12 @@ const SHARE: u32 = 3;
 
 type Q = BigRational;
 
-fn column(j: usize) -> Poly {
+pub(crate) fn column(j: usize) -> Poly {
     Poly::line(j, Q::one(), Q::zero())
 }
 
 /// `p` with `of` in the place of column `j`.
-fn put(p: &Poly, j: usize, of: &Poly, work: &mut usize) -> Option<Poly> {
+pub(crate) fn put(p: &Poly, j: usize, of: &Poly, work: &mut usize) -> Option<Poly> {
     let mut out = Poly::default();
     for (m, a) in &p.0 {
         let Some(&(_, power)) = m.iter().find(|t| t.0 == j) else {
@@ -95,7 +95,7 @@ fn put(p: &Poly, j: usize, of: &Poly, work: &mut usize) -> Option<Poly> {
     Some(out)
 }
 
-fn is_linear(p: &Poly) -> bool {
+pub(crate) fn is_linear(p: &Poly) -> bool {
     p.0.keys().all(|m| matches!(m[..], [] | [(_, 1)]))
 }
 
@@ -264,12 +264,12 @@ impl Rows {
     }
 }
 
-fn has(p: &Poly, j: usize) -> bool {
+pub(crate) fn has(p: &Poly, j: usize) -> bool {
     p.0.keys().any(|m| m.iter().any(|t| t.0 == j))
 }
 
 /// What `row = 0` says that column `j` is, which stands alone in it.
-fn solved(mut row: Poly, j: usize) -> Option<Poly> {
+pub(crate) fn solved(mut row: Poly, j: usize) -> Option<Poly> {
     let a = row.0.remove(&vec![(j, 1)])?;
     Some(Poly::default().plus(row, &(-Q::one() / a)))
 }

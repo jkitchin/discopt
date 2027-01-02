@@ -755,6 +755,9 @@ pub struct Extra {
     /// A model in few variables with many terms in a row by a tree that bounds each row by its
     /// Taylor polynomial. Read by the solver crate.
     pub whole_rows: bool,
+    /// Facilities whose distance is a sum over the coordinates are on the grid of its kinks, which
+    /// leaves a linear program in integers (`places` in `discopt-solver`).
+    pub places: bool,
 }
 
 impl Default for Extra {
@@ -786,13 +789,14 @@ impl Default for Extra {
             sphere: true,
             tanks: true,
             whole_rows: true,
+            places: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 26] = [
+    pub const NAMES: [&'static str; 27] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -819,6 +823,7 @@ impl Extra {
         "sphere",
         "tanks",
         "whole_rows",
+        "places",
     ];
 
     /// The switch of the method called `name`.
@@ -850,6 +855,7 @@ impl Extra {
             "sphere" => Some(&mut self.sphere),
             "tanks" => Some(&mut self.tanks),
             "whole_rows" => Some(&mut self.whole_rows),
+            "places" => Some(&mut self.places),
             _ => None,
         }
     }
