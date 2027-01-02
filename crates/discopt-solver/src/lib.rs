@@ -102,6 +102,7 @@ mod switched;
 mod symmetry;
 mod tableau;
 mod tables;
+mod tanks;
 mod tasks;
 mod thin;
 mod through;
@@ -186,7 +187,7 @@ use discopt_core::bnb::vertex_cuts::Product;
 use discopt_core::clock;
 use discopt_core::clock::Instant;
 use discopt_core::debug::{first, stands_as_it_is, stands_for, within, Columns, Stands};
-use discopt_core::expr::{ConstraintSense, ExprNode, ModelRepr, VarInfo};
+use discopt_core::expr::{ConstraintRepr, ConstraintSense, ExprNode, ModelRepr, VarInfo};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1302,11 +1303,19 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let sense = model.objective_sense;
+        let (sense, bound) = (model.objective_sense, first.bound);
         return Ok(then_search(first, opts, started, sense, |rest| {
             let mut whole = rest.clone();
             whole.extra.sphere = false;
-            search_nonlinear(model, &whole)
+            search_nonlinear(&with_bound(model, bound), &whole)
+        }));
+    }
+    if let Some(first) = tanks::solve(model, opts) {
+        let (sense, bound) = (model.objective_sense, first.bound);
+        return Ok(then_search(first, opts, started, sense, |rest| {
+            let mut whole = rest.clone();
+            whole.extra.tanks = false;
+            search_nonlinear(&with_bound(model, bound), &whole)
         }));
     }
     // Before anything that reads all of a large model again.
@@ -1872,6 +1881,27 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
 /// `first`, an answer that is open, and `second`, a search from its point with what it left of
 /// `opts`: the time limit and `max_nodes` are for both together (#3017). `first` alone where
 /// `second` refuses the model or has no node left.
+/// `model` with a row that says of its objective what `bound` does, so that a search of it is over
+/// when it has a point as good as that.
+fn with_bound(model: &ModelRepr, bound: Option<f64>) -> ModelRepr {
+    let mut out = model.clone();
+    let Some(bound) = bound.filter(|b| b.is_finite()) else {
+        return out;
+    };
+    let room = 1e-9 * bound.abs().max(1e-3);
+    let (sense, rhs) = match model.objective_sense {
+        ObjectiveSense::Maximize => (ConstraintSense::Le, bound + room),
+        ObjectiveSense::Minimize => (ConstraintSense::Ge, bound - room),
+    };
+    out.constraints.push(ConstraintRepr {
+        body: model.objective,
+        sense,
+        rhs,
+        name: None,
+    });
+    out
+}
+
 fn then_search(
     mut first: Solution,
     opts: &SolveOptions,

@@ -554,6 +554,7 @@ const CURVATURE: Extra = Extra {
     mixing: false,
     two_sided: false,
     sphere: true,
+    tanks: true,
 };
 
 /// Rows that only the Hessian or the set they describe shows to be convex, with integers: the

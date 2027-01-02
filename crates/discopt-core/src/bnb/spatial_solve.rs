@@ -749,6 +749,9 @@ pub struct Extra {
     /// Bound points on a sphere that keep apart or repel each other by a polynomial that is positive
     /// on it. Read by the solver crate.
     pub sphere: bool,
+    /// Bound a network of stirred tanks by the best that a row of as many could make. Read by the
+    /// solver crate.
+    pub tanks: bool,
 }
 
 impl Default for Extra {
@@ -778,13 +781,14 @@ impl Default for Extra {
             mixing: false,
             two_sided: false,
             sphere: true,
+            tanks: true,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 24] = [
+    pub const NAMES: [&'static str; 25] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -809,6 +813,7 @@ impl Extra {
         "mixing",
         "two_sided",
         "sphere",
+        "tanks",
     ];
 
     /// The switch of the method called `name`.
@@ -838,6 +843,7 @@ impl Extra {
             "mixing" => Some(&mut self.mixing),
             "two_sided" => Some(&mut self.two_sided),
             "sphere" => Some(&mut self.sphere),
+            "tanks" => Some(&mut self.tanks),
             _ => None,
         }
     }
