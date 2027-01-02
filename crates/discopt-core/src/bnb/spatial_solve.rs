@@ -743,6 +743,9 @@ pub struct Extra {
     /// Write the concentrations of a mixing network as shares of its supplies. Read by the solver
     /// crate. Off: it is being measured.
     pub mixing: bool,
+    /// Look for points by LPs where the products of a model have two sides. Read by the solver
+    /// crate. Off: it is being measured.
+    pub two_sided: bool,
 }
 
 impl Default for Extra {
@@ -770,13 +773,14 @@ impl Default for Extra {
             second_order: true,
             few_shared: false,
             mixing: false,
+            two_sided: false,
         }
     }
 }
 
 impl Extra {
     /// The names of the methods, as options of the solver crate.
-    pub const NAMES: [&'static str; 22] = [
+    pub const NAMES: [&'static str; 23] = [
         "pattern_bounds",
         "open_sides",
         "curvature",
@@ -799,6 +803,7 @@ impl Extra {
         "second_order",
         "few_shared",
         "mixing",
+        "two_sided",
     ];
 
     /// The switch of the method called `name`.
@@ -826,6 +831,7 @@ impl Extra {
             "second_order" => Some(&mut self.second_order),
             "few_shared" => Some(&mut self.few_shared),
             "mixing" => Some(&mut self.mixing),
+            "two_sided" => Some(&mut self.two_sided),
             _ => None,
         }
     }

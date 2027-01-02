@@ -48,6 +48,7 @@ pub use batch::{solve_lp_batch, solve_lp_multi_rhs, LpInstance};
 pub use dual::{
     solve_lp_warm, solve_lp_warm_csc, solve_lp_warm_scaled, solve_lp_warm_scaled_csc, PreparedDual,
 };
+pub use farkas_exact::ExactFarkasNotNeeded;
 pub use persistent::{start_from_statuses, AddColsError, PersistentLp};
 pub use presolve::{
     tighten_bounds, tighten_bounds_csc, tighten_bounds_csc_relaxed, tighten_bounds_csc_with_row,

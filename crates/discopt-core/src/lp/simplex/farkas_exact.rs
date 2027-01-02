@@ -93,10 +93,11 @@ thread_local! {
 /// infeasibility; skipping it can never make an LP report `Optimal`, and a point the
 /// heuristic does find is re-validated against the original rows either way. Callers
 /// whose infeasible verdict prunes a node or certifies a sub-MIP must not enter it.
-pub(crate) struct ExactFarkasNotNeeded(());
+pub struct ExactFarkasNotNeeded(());
 
 impl ExactFarkasNotNeeded {
-    pub(crate) fn enter() -> Self {
+    /// From here to where the value is dropped, on this thread.
+    pub fn enter() -> Self {
         NOT_NEEDED.with(|c| c.set(c.get() + 1));
         Self(())
     }

@@ -2985,7 +2985,7 @@ pub(super) fn solve_lp_warm_or_none(
 /// and an `Infeasible` carries a ray certified there. The looser tolerance decides only
 /// when a stage stops, not what is accepted.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn solve_lp_dual_routes_csc(
+pub fn solve_lp_dual_routes_csc(
     sp: &SparseCols,
     m: usize,
     n: usize,

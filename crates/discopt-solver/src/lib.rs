@@ -106,6 +106,7 @@ mod thin;
 mod through;
 mod timestep;
 mod twins;
+mod two_sided;
 mod valid;
 mod verdict;
 #[cfg(test)]
@@ -1908,6 +1909,7 @@ fn by_structure(
         .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
         .or_else(|| linked::solve(model, opts, local, look))
         .or_else(|| few_shared::solve(model, &remaining(opts, started), local, look))
+        .or_else(|| two_sided::solve(model, &remaining(opts, started), local, look))
         .or_else(|| timestep::solve(model, &remaining(opts, started), local))
         .or_else(|| one_sided::solve(model, &remaining(opts, started), local));
     let Some(first) = first else {
