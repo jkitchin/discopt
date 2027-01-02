@@ -46,7 +46,7 @@ use std::collections::VecDeque;
 
 use super::fbbt::{
     any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,
-    forward_propagate_counted, reduce_count_table, row_output_bound, rows_refute,
+    forward_propagate_counted, reduce_count_table, row_missed, row_output_bound, rows_refute,
     snap_integral_interval, FwdScratch, Growth, Interval, FEAS_TOL,
 };
 use crate::expand::operands;
@@ -101,7 +101,8 @@ impl Default for FbbtFpOptions {
 /// verdict stands only if that run is infeasible too, and otherwise `bounds`
 /// holds its (valid, looser) result. The same happens when the strict run ends
 /// on a box with a crossed interval, one with a bound that grew out of a cut within the
-/// tolerance ([`Growth`]), or (when capped) one that a row refutes beyond `FEAS_TOL`
+/// tolerance ([`Growth`]), one where a row misses by less than the tolerance everywhere
+/// ([`row_missed`]), or (when capped) one that a row refutes
 /// ([`rows_refute`]). Any other run is unchanged.
 pub fn fbbt_fixed_point(
     model: &ModelRepr,
@@ -111,8 +112,9 @@ pub fn fbbt_fixed_point(
     let start = bounds.to_vec();
     // #2469: one table per call, shared by both runs and the row check.
     let counts = reduce_count_table(&model.arena);
-    let mut growth = Growth::default();
-    let strict = fbbt_fixed_point_with(model, bounds, opts, 0.0, &counts, &mut growth);
+    let (mut growth, mut missed) = (Growth::default(), false);
+    let seen = (&mut growth, &mut missed);
+    let strict = fbbt_fixed_point_with(model, bounds, opts, 0.0, &counts, seen);
     // A crossed interval, however slight, is a deferred refutation (see
     // `any_formally_inverted`). A drained queue re-checked every row on every
     // moved variable; a capped one did not, so check the rows once (see
@@ -120,26 +122,29 @@ pub fn fbbt_fixed_point(
     let suspect = strict.infeasible
         || any_formally_inverted(bounds)
         || growth.any(bounds)
+        || missed
         || (strict.hit_work_cap && rows_refute(model, bounds, &counts));
     if !suspect {
         return strict;
     }
     bounds.copy_from_slice(&start);
-    let mut relaxed = fbbt_fixed_point_with(model, bounds, opts, FEAS_TOL, &counts, &mut growth);
+    let seen = (&mut growth, &mut missed);
+    let mut relaxed = fbbt_fixed_point_with(model, bounds, opts, FEAS_TOL, &counts, seen);
     relaxed.constraint_visits += strict.constraint_visits;
     relaxed.bound_updates += strict.bound_updates;
     relaxed
 }
 
 /// [`fbbt_fixed_point`]'s kernel; `relax` widens each row for backward
-/// propagation ([`row_output_bound`]), `0.0` being the exact row. `growth` sees every cut.
+/// propagation ([`row_output_bound`]), `0.0` being the exact row. `growth` sees every cut, and
+/// `missed` is set where an exact row misses in all of the box ([`row_missed`]).
 fn fbbt_fixed_point_with(
     model: &ModelRepr,
     bounds: &mut [Interval],
     opts: FbbtFpOptions,
     relax: f64,
     counts: &[Option<usize>],
-    growth: &mut Growth,
+    (growth, missed): (&mut Growth, &mut bool),
 ) -> FbbtFpStats {
     let mut stats = FbbtFpStats::default();
     let n_constr = model.constraints.len();
@@ -211,6 +216,7 @@ fn fbbt_fixed_point_with(
             }
             return stats;
         }
+        *missed |= relax == 0.0 && row_missed(&body_bound, &output_bound);
 
         // Snapshot the variables this constraint touches so we can
         // detect which ones changed after backward propagation.

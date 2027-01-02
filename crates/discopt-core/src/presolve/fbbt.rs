@@ -3331,12 +3331,13 @@ pub(crate) fn row_output_bound(sense: ConstraintSense, rhs: f64, relax: f64) -> 
 /// refutation deferred to the next consumer: a box with any formally inverted
 /// interval ([`any_formally_inverted`], including a sub-`FEAS_TOL` crossing),
 /// and, for a run that hit `max_iter` (its last sweep's cuts were never tested),
-/// a box that some row refutes beyond `FEAS_TOL` ([`rows_refute`]). Any other
+/// a box that some row refutes ([`rows_refute`]). Any other
 /// strict result -- and any run stopped by the deadline -- is returned
 /// unchanged, so this is bound-neutral on every model whose strict FBBT box is
 /// neither refuted nor crossed. The third is a box with a bound that grew out of a cut
 /// within the tolerance ([`Growth`]): the same as above, but with other points of the row
-/// far away, so that the box never became empty. The objective cutoff row is not relaxed: it is an incumbent bound,
+/// far away, so that the box never became empty. The fourth is a box where a row misses by less
+/// than the tolerance everywhere ([`row_missed`]). The objective cutoff row is not relaxed: it is an incumbent bound,
 /// not a constraint, and a box whose every point is no better than the
 /// incumbent may be fathomed whatever the feasibility tolerance.
 fn fbbt_sweeps_confirmed(
@@ -3449,9 +3450,30 @@ enum SweepEnd {
     Deadline,
 }
 
-/// Whether some constraint row, forward-evaluated over `bounds`, misses its
-/// exact output interval by more than [`FEAS_TOL`], or some bound is itself
-/// empty beyond it (#2538).
+/// What a row may miss by in all of a box that is used as it is, relative to a side above 1: a
+/// tenth of what the searches allow a row before they call a box empty (`FARKAS_ROBUST_TOL`).
+/// The constants of a row can miss by a rounding whatever the box is, as in `hda` of MINLPLib
+/// by 1.7e-16, and that says nothing of the cuts.
+const MISSED: f64 = 1e-9;
+
+/// Whether a row with these values of its body misses `side`, its exact output interval, in all
+/// of the box, by more than [`MISSED`].
+///
+/// That is no verdict, as the miss may be below [`FEAS_TOL`]. But in a box without a point that
+/// keeps the exact rows the cuts say nothing: it is as one with a crossed interval
+/// ([`any_formally_inverted`]), though no interval of it has crossed. With `x >= -1`, the row
+/// `x + 1.0000000000045521 = log1p(tanh(norm_cdf(6.82 x)))` holds at `-1` but for the last digit
+/// of the number, 1.1e-16. The right side is 4.6e-12 there, so that digit is 2.4e-5 of it, and
+/// the strict cut is `x >= -0.9999995`. There the right side is still about 0 and the left one
+/// 5e-7. A search that allows a row 1e-8 found that box empty, and with it all values near
+/// `x = -1`: a certified optimum that was 0.03 off.
+pub(crate) fn row_missed(body: &Interval, side: &Interval) -> bool {
+    let both = body.intersect(side);
+    both.is_empty_beyond(MISSED * both.lo.abs().min(both.hi.abs()).max(1.0))
+}
+
+/// Whether some constraint row, forward-evaluated over `bounds`, misses its exact output interval
+/// ([`row_missed`]), or some bound is itself empty beyond [`FEAS_TOL`] (#2538).
 ///
 /// A propagation that stops before its fixed point (an iteration or visit cap)
 /// returns cuts that no row was checked against. Against the exact rhs those
@@ -3474,9 +3496,7 @@ pub(crate) fn rows_refute(
     let mut scratch = FwdScratch::new();
     model.constraints.iter().any(|c| {
         let nb = forward_propagate_counted(&model.arena, c.body, bounds, &mut scratch, counts);
-        nb[c.body.0]
-            .intersect(&row_output_bound(c.sense, c.rhs, 0.0))
-            .is_empty_beyond(FEAS_TOL)
+        row_missed(&nb[c.body.0], &row_output_bound(c.sense, c.rhs, 0.0))
     })
 }
 
@@ -3488,7 +3508,8 @@ pub(crate) fn rows_refute(
 /// (see [`row_output_bound`]); `0.0` is the exact row. The emptiness test is
 /// the same either way: the forward body against the *exact* row, allowing
 /// [`FEAS_TOL`]. Returns the box, or every bound set to [`Interval::empty`] once
-/// a row is violated beyond `FEAS_TOL`; and whether a bound of it is a [`Growth`].
+/// a row is violated beyond `FEAS_TOL`; and whether a bound of it is a [`Growth`] or a row was
+/// missed in all of a box ([`row_missed`]).
 #[allow(clippy::too_many_arguments)]
 fn fbbt_sweeps(
     model: &ModelRepr,
@@ -3503,6 +3524,8 @@ fn fbbt_sweeps(
     let n_vars = model.variables.len();
     let mut var_bounds = seed;
     let mut growth = Growth::default();
+    // Whether a row missed in all of a box ([`row_missed`]). It does then in all smaller ones.
+    let mut missed = false;
     // One buffer for the whole call, not one per constraint per sweep.
     let mut scratch = FwdScratch::new();
     // Rows already widened by `relax` need no second look at their integer cuts.
@@ -3527,7 +3550,7 @@ fn fbbt_sweeps(
 
     for _ in 0..max_iter {
         if crate::clock::over(deadline) {
-            let grown = growth.any(&var_bounds);
+            let grown = missed || growth.any(&var_bounds);
             return (var_bounds, SweepEnd::Deadline, grown);
         }
         let old_bounds = var_bounds.clone();
@@ -3536,7 +3559,7 @@ fn fbbt_sweeps(
             // A single sweep over a 100k-row model is itself far longer than a tight
             // budget, so poll within the sweep as well (#863).
             if ci % FBBT_DEADLINE_POLL_STRIDE == 0 && crate::clock::over(deadline) {
-                let grown = growth.any(&var_bounds);
+                let grown = missed || growth.any(&var_bounds);
                 return (var_bounds, SweepEnd::Deadline, grown);
             }
             forward_propagate_counted(&model.arena, constr.body, &var_bounds, &mut scratch, counts);
@@ -3558,6 +3581,7 @@ fn fbbt_sweeps(
                 }
                 return (var_bounds, SweepEnd::Refuted, false);
             }
+            missed |= relax == 0.0 && row_missed(&body_bound, &output_bound);
 
             let target = if relax == 0.0 {
                 output_bound
@@ -3633,12 +3657,12 @@ fn fbbt_sweeps(
             }
         }
         if max_change < tol {
-            let grown = growth.any(&var_bounds);
+            let grown = missed || growth.any(&var_bounds);
             return (var_bounds, SweepEnd::Converged, grown);
         }
     }
 
-    let grown = growth.any(&var_bounds);
+    let grown = missed || growth.any(&var_bounds);
     (var_bounds, SweepEnd::MaxIter, grown)
 }
 
@@ -8742,6 +8766,33 @@ mod tests_cut_by_rounding {
         let m = model(rows, false, &[(-1.9, 2.0), (0.25, f64::INFINITY)]);
         for b in boxes(&m) {
             assert!(b[0].lo > -1e-4 && b[1].lo > 5999.0, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_that_empties_a_row_by_less_than_the_tolerance_is_taken_back() {
+        // `x - 2e-10 y = -1 + 2e-10` and `x = y` hold at -1, but for the last digit of the side.
+        // That digit is 5.5e-7 of `y`. With `x` and `y` up by that much, each point misses the
+        // first row by it, which was no empty box to this and is one to a search.
+        let side = (-1.0 + 2e-10f64).next_down();
+        let rows: Rows = &[
+            (&[(1.0, &[0]), (-2e-10, &[1])], side),
+            (&[(1.0, &[0]), (-1.0, &[1])], 0.0),
+        ];
+        let m = model(rows, false, &[(-1.0, 2.0), (-1.0, 1e10)]);
+        for b in boxes(&m) {
+            assert!(holds(&b, &[-1.0, -1.0]), "{b:?}");
+            assert!(b[1].hi < 3.0, "{b:?}"); // and still propagates
+        }
+    }
+
+    #[test]
+    fn a_row_that_misses_by_rounding_alone_makes_no_box_wider() {
+        // `x = 1 - 1.1e-16` with `x` fixed at 1 misses in any box. `|y| = 0` has 0 alone, and 1e-6
+        // too where a row may miss by that.
+        let rows: Rows = &[(&[(1.0, &[0])], 1f64.next_down()), (&[(1.0, &[1])], 0.0)];
+        for b in boxes(&model(rows, true, &[(1.0, 1.0), (-1.0, 1.0)])) {
+            assert!(b[1].hi < 1e-9 && b[1].lo > -1e-9, "{b:?}");
         }
     }
 

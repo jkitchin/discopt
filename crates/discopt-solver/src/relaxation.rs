@@ -25,7 +25,7 @@ use crate::logic::{Lowered, Writer};
 use crate::moments::{pair, suggested, Row, Suggestion, ONE};
 use crate::poly::{exact, Poly};
 use crate::valid::{self, At};
-use crate::{combine, remaining, Model, ModelError, Outcome, PounceLocal};
+use crate::{joined, remaining, Model, ModelError, Outcome, PounceLocal};
 use discopt_core::bnb::convex_solve::{is_convex, ConvexBody};
 use discopt_core::bnb::in_tree_presolve::one_per_scalar;
 use discopt_core::bnb::point_check::{CheckedPoint, PointCheck};
@@ -245,7 +245,7 @@ pub(crate) fn solve_after(
         }
         None => crate::solve(model, &rest)?,
     };
-    let mut both = combine(first, second, model.objective_sense);
+    let mut both = joined(first, second, model, opts);
     let open = !matches!(both.status, SolveStatus::Infeasible | SolveStatus::Optimal);
     if let (true, Some(v), Some(b)) = (open, both.objective, both.bound) {
         if gap_closed(v, b, opts) {

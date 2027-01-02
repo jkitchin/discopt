@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use super::fbbt::{
     any_formally_inverted, backward_propagate_counted, drop_unconfirmed_integer_cuts,
     fbbt_sign_domain_enabled, forward_propagate_counted, has_function_domain,
-    impose_function_domains_counted, reduce_count_table, row_output_bound, rows_refute,
+    impose_function_domains_counted, reduce_count_table, row_missed, row_output_bound, rows_refute,
     snap_integral_interval, FwdScratch, Growth, Interval, FEAS_TOL,
 };
 use super::fbbt_fp::collect_variable_indices;
@@ -91,6 +91,8 @@ pub struct WorklistCtx<'m> {
     snapshot: Vec<(usize, Interval)>,
     /// The cuts of the current propagation.
     growth: Growth,
+    /// Whether an exact row missed in all of a box of the current propagation ([`row_missed`]).
+    missed: bool,
     /// How far each row is widened for backward propagation (#2538); `0.0` is
     /// the exact row. See [`super::fbbt::row_output_bound`] and
     /// [`Self::propagate_from_var_confirmed`].
@@ -140,6 +142,7 @@ impl<'m> WorklistCtx<'m> {
             in_queue: vec![false; n_rows],
             snapshot: Vec::new(),
             growth: Growth::default(),
+            missed: false,
             relax: 0.0,
             max_visits,
             tol,
@@ -236,13 +239,14 @@ impl<'m> WorklistCtx<'m> {
     /// Whether a strict propagation's result needs the relaxed re-run (#2538):
     /// a refutation, a box with a formally inverted interval (see
     /// [`any_formally_inverted`]) or with a bound that grew out of a cut within the
-    /// tolerance ([`Growth`]), or a capped run whose box the rows refute
-    /// beyond [`FEAS_TOL`] (its last cuts were never checked, see
+    /// tolerance ([`Growth`]), one where a row misses by less than it everywhere
+    /// ([`row_missed`]), or a capped run whose box the rows refute
+    /// (its last cuts were never checked, see
     /// [`rows_refute`]). A drained queue is otherwise consistent: every row on
     /// a moved variable, this one included, was re-checked after the move. Past the deadline
     /// there is no time for one: a box that grew so goes back to `start`.
     fn suspect(&self, end: PropEnd, start: &[Interval], bounds: &mut [Interval]) -> bool {
-        let grown = end != PropEnd::Infeasible && self.growth.any(bounds);
+        let grown = end != PropEnd::Infeasible && (self.missed || self.growth.any(bounds));
         match end {
             PropEnd::Infeasible => true,
             PropEnd::Capped => {
@@ -275,7 +279,7 @@ impl<'m> WorklistCtx<'m> {
 
     fn run(&mut self, bounds: &mut [Interval], deadline: Option<Instant>) -> PropEnd {
         let model = self.model;
-        self.growth = Growth::default();
+        (self.growth, self.missed) = (Growth::default(), false);
         let n_constr = model.constraints.len();
         let mut visits = 0usize;
         while let Some(r) = self.queue.pop_front() {
@@ -306,9 +310,11 @@ impl<'m> WorklistCtx<'m> {
                     &self.counts,
                 );
                 let out = row_output_bound(c.sense, c.rhs, 0.0);
-                if nb[c.body.0].intersect(&out).is_empty_beyond(FEAS_TOL) {
+                let body = nb[c.body.0];
+                if body.intersect(&out).is_empty_beyond(FEAS_TOL) {
                     return self.fail(bounds);
                 }
+                self.missed |= self.relax == 0.0 && row_missed(&body, &out);
                 // #2538: backward against the row widened by `relax` (exact at 0).
                 let target = if self.relax == 0.0 {
                     out

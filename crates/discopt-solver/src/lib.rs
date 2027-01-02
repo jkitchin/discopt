@@ -1188,11 +1188,10 @@ fn search_rest(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, Build
     }
     // The LP engine could not decide. The others solve the model with POUNCE and an LP
     // of their own.
-    let sense = model.objective_sense;
     // Here too there is nothing to split at without an integer.
     let whole = |v: &VarInfo| v.var_type != VarType::Continuous;
     let few = linear::is_linear(model) && !model.variables.iter().any(whole);
-    Ok(then_search(first, opts, started, sense, |rest| {
+    Ok(then_search(first, opts, started, model, |rest| {
         if !few || rest.max_nodes <= linear::LP_NODES {
             return search_nonlinear(model, rest);
         }
@@ -1412,7 +1411,6 @@ fn raced(
     started: Instant,
 ) -> Option<Solution> {
     let deadline = opts.time_limit.and_then(|t| started.checked_add(t));
-    let sense = model.objective_sense;
     let mut best: Option<Solution> = None;
     // A slice without a point is measured with this one: the MILP is offered it as well.
     let given = corner(model).map(|p| p.objective);
@@ -1454,7 +1452,7 @@ fn raced(
                 | SolveStatus::Interrupted
         );
         best = Some(match best.take() {
-            Some(b) => combine(b, found, sense),
+            Some(b) => joined(b, found, model, opts),
             None => found,
         });
         Some((gap, done))
@@ -1499,8 +1497,7 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let sense = model.objective_sense;
-        return Ok(then_search(first, opts, started, sense, |rest| {
+        return Ok(then_search(first, opts, started, model, |rest| {
             let mut whole = rest.clone();
             whole.extra.pairs = false;
             search_nonlinear(model, &whole)
@@ -1510,8 +1507,7 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let sense = model.objective_sense;
-        return Ok(then_search(first, opts, started, sense, |rest| {
+        return Ok(then_search(first, opts, started, model, |rest| {
             let mut whole = rest.clone();
             whole.extra.running_sums = false;
             search_nonlinear(model, &whole)
@@ -1521,8 +1517,7 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let sense = model.objective_sense;
-        return Ok(then_search(first, opts, started, sense, |rest| {
+        return Ok(then_search(first, opts, started, model, |rest| {
             let mut whole = rest.clone();
             whole.extra.shrink = false;
             search_nonlinear(model, &whole)
@@ -1533,8 +1528,7 @@ fn search_nonlinear(model: &ModelRepr, opts: &SolveOptions) -> Result<Solution, 
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        let sense = model.objective_sense;
-        return Ok(then_search(first, opts, started, sense, |rest| {
+        return Ok(then_search(first, opts, started, model, |rest| {
             let mut whole = rest.clone();
             whole.extra.second_order = false;
             search_nonlinear(model, &whole)
@@ -1810,12 +1804,11 @@ fn search_with(
             rest.extra.ratios = false;
             return search_as_is(&narrow, &rest, true);
         }
-        let sense = model.objective_sense;
         if let Some(first) = geometric::solve(model, false, &rest, &mut local) {
             if first.status != SolveStatus::Unresolved {
                 return Ok(first);
             }
-            return Ok(then_search(first, opts, started, sense, |rest| {
+            return Ok(then_search(first, opts, started, model, |rest| {
                 spatial(model, rest, &mut local)
             }));
         }
@@ -1832,7 +1825,7 @@ fn search_with(
                 ) {
                     return Ok(first);
                 }
-                return Ok(then_search(first, opts, started, sense, |rest| {
+                return Ok(then_search(first, opts, started, model, |rest| {
                     spatial(model, rest, &mut local)
                 }));
             }
@@ -1846,7 +1839,7 @@ fn search_with(
                 if first.status != SolveStatus::Unresolved {
                     return Ok(first);
                 }
-                return Ok(then_search(first, opts, started, sense, |rest| {
+                return Ok(then_search(first, opts, started, model, |rest| {
                     spatial(model, rest, &mut local)
                 }));
             }
@@ -1858,7 +1851,7 @@ fn search_with(
         if first.status != SolveStatus::Unresolved {
             return Ok(first);
         }
-        return Ok(then_search(first, opts, started, sense, |rest| {
+        return Ok(then_search(first, opts, started, model, |rest| {
             let mut rest = rest.clone();
             rest.extra.stages = false;
             by_structure(model, &rest, &mut local)
@@ -1869,8 +1862,7 @@ fn search_with(
     }
     // Valid but open: the spatial search has the rest of the time, from there. It
     // covers fewer functions.
-    let sense = model.objective_sense;
-    Ok(then_search(convex, opts, started, sense, |rest| {
+    Ok(then_search(convex, opts, started, model, |rest| {
         spatial(model, rest, &mut local)
     }))
 }
@@ -1986,18 +1978,89 @@ fn combine(first: Solution, mut second: Solution, sense: ObjectiveSense) -> Solu
     second
 }
 
+/// How far a point that keeps the rows may be from one that ends a proof ([`refuted`]): as far as
+/// its variables are known.
+const TOLD: f64 = 1e-6;
+
+/// The point of `first` on its rows, if the value that `second` has proved is worse than it by
+/// more than the gap: then the proof is wrong.
+///
+/// On its rows, as what a point misses them by can be worth more than the gap. `2 x^2 = 1e-15`
+/// holds within the tolerance at `x = 5e-6`, and a proof that `-x` is -2.2e-8 at least is right.
+/// Where the point that keeps the rows can be further than [`TOLD`], there is no telling.
+fn refuted(
+    first: &Solution,
+    second: &Solution,
+    model: &ModelRepr,
+    opts: &SolveOptions,
+) -> Option<CheckedPoint> {
+    let (SolveStatus::Optimal, Some(bound)) = (second.status, second.bound) else {
+        return None;
+    };
+    let sign = match model.objective_sense {
+        ObjectiveSense::Minimize => 1.0,
+        ObjectiveSense::Maximize => -1.0,
+    };
+    let beats = |v: f64| {
+        let gap = opts.abs_gap.max(opts.rel_gap * v.abs());
+        sign * (bound - v) > gap.max(1e-6 * v.abs().max(1.0))
+    };
+    let x = first
+        .x
+        .as_ref()
+        .filter(|_| first.objective.is_some_and(beats))?;
+    let check = PointCheck::new(model).ok()?;
+    let mut check = (check.switched(opts.switched)).completed(opts.completion.clone());
+    let p = check.check(x).ok()?;
+    let near = check.settled(&p).filter(|s| s.off <= TOLD)?;
+    Some(near.point).filter(|p| beats(p.objective))
+}
+
+/// [`combine`], and no proof where the point of `first` says otherwise.
+fn joined(first: Solution, second: Solution, model: &ModelRepr, opts: &SolveOptions) -> Solution {
+    let wrong = refuted(&first, &second, model, opts);
+    let bound = first.bound;
+    let mut both = combine(first, second, model.objective_sense);
+    if let Some(p) = wrong {
+        if let Some(log) = &opts.log {
+            log.line(&format!(
+                "the proof does not hold: a point from before is worth {}",
+                p.objective
+            ));
+        }
+        (both.x, both.objective) = (Some(p.x), Some(p.objective));
+        (both.status, both.bound) = (SolveStatus::Unresolved, bound);
+        (both.root_bound, both.bound_contradicted) = (None, true);
+    }
+    both
+}
+
 /// `first`, an answer that is open, and `second`, a search from its point with what it left of
 /// `opts`: the time limit and `max_nodes` are for both together (#3017). `first` alone where
 /// `second` refuses the model or has no node left.
+///
+/// The start of `opts` may be a better point: a method that looks for its own one need not have
+/// come as far as the one before it.
 fn then_search(
     mut first: Solution,
     opts: &SolveOptions,
     started: Instant,
-    sense: ObjectiveSense,
+    model: &ModelRepr,
     second: impl FnOnce(&SolveOptions) -> Result<Solution, BuildRefusal>,
 ) -> Solution {
     let mut rest = remaining(opts, started);
-    rest.start = first.x.clone().or(rest.start);
+    rest.start = match (&first.x, first.objective, &rest.start) {
+        (Some(x), Some(objective), Some(given)) if x != given => {
+            let (x, excess) = (x.clone(), 0.0);
+            let point = CheckedPoint {
+                x,
+                objective,
+                excess,
+            };
+            Some(better_start(model, &rest, &point))
+        }
+        (x, _, _) => x.clone().or(rest.start),
+    };
     rest.max_nodes = rest.max_nodes.saturating_sub(first.nodes);
     // A limit of 0 that `first` has not touched still gives `second` its root.
     if rest.max_nodes == 0 && first.nodes > 0 {
@@ -2013,7 +2076,7 @@ fn then_search(
             return first;
         }
     };
-    let mut both = combine(first, second, sense);
+    let mut both = joined(first, second, model, opts);
     // The bound of the one may meet the point of the other.
     let open = !matches!(both.status, SolveStatus::Infeasible | SolveStatus::Optimal);
     if let (true, Some(v), Some(b)) = (open, both.objective, both.bound) {
@@ -2032,7 +2095,6 @@ fn by_structure(
     local: &mut PounceLocal,
 ) -> Result<Solution, BuildRefusal> {
     let started = Instant::now();
-    let sense = model.objective_sense;
     let look = |m: &ModelRepr, o: &SolveOptions, l: &mut PounceLocal| spatial(m, o, l).ok();
     let first = switched::solve(model, opts, local)
         .or_else(|| scale::by_faces(model, &remaining(opts, started), solve))
@@ -2045,7 +2107,7 @@ fn by_structure(
     if first.status != SolveStatus::Unresolved {
         return Ok(first);
     }
-    Ok(then_search(first, opts, started, sense, |rest| {
+    Ok(then_search(first, opts, started, model, |rest| {
         by_the_tree(model, rest, local)
     }))
 }
@@ -2370,9 +2432,8 @@ mod tests {
                 nodes: used,
                 ..answer.clone()
             };
-            let (now, up) = (Instant::now(), ObjectiveSense::Minimize);
-            let mut given = None;
-            let both = then_search(first, &opts, now, up, |rest| {
+            let (now, mut given) = (Instant::now(), None);
+            let both = then_search(first, &opts, now, &model, |rest| {
                 given = Some(rest.max_nodes);
                 Ok(Solution {
                     nodes: 1,
@@ -2409,11 +2470,105 @@ mod tests {
                 x: Some(vec![v]),
                 ..answer.clone()
             };
-            let (now, up) = (Instant::now(), ObjectiveSense::Minimize);
-            let opts = SolveOptions::default();
-            let both = then_search(open(first), &opts, now, up, |_| Ok(open(second)));
+            let (now, opts) = (Instant::now(), SolveOptions::default());
+            let both = then_search(open(first), &opts, now, &model, |_| Ok(open(second)));
             assert_eq!(both.status == SolveStatus::Optimal, closed);
             assert_eq!(both.x, Some(vec![2.0]));
+        }
+    }
+
+    /// What the first search knows is not lost on the way to the second: the better point is its
+    /// start, and a point of the model that is better than a proven value ends the proof. A point
+    /// that is better by what it misses its rows by does not.
+    #[test]
+    fn a_point_from_before_ends_a_wrong_proof() {
+        for sense in [ObjectiveSense::Minimize, ObjectiveSense::Maximize] {
+            let sign = if sense == ObjectiveSense::Minimize {
+                1.0
+            } else {
+                -1.0
+            };
+            let mut m = Model::new();
+            let x = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+            let y = m.add_var(VarType::Continuous, 0.0, 9.0).unwrap();
+            m.add_constraint(0.0, y * y, 1e-15).unwrap();
+            m.set_objective(sense, sign * (x - y)).unwrap();
+            let model = crate::kept::Kept::of(&m, None).split().0;
+            let answer = solve(&model, &SolveOptions::default()).unwrap();
+            let found = |status, at: [f64; 2], bound: f64| Solution {
+                status,
+                objective: Some(sign * (at[0] - at[1])),
+                bound: Some(sign * bound),
+                x: Some(at.to_vec()),
+                ..answer.clone()
+            };
+            use SolveStatus::{Optimal, Unresolved};
+            for (given, first, second, start, holds) in [
+                // The start is better than the point of the first search, and the other way round.
+                ([1.0, 0.0], [3.0, 0.0], 1.0, 1.0, true),
+                ([3.0, 0.0], [1.0, 0.0], 1.0, 1.0, true),
+                ([3.0, 0.0], [1.0, 0.0], 2.0, 1.0, false),
+                // `y^2` is 1e-10 there, as the tolerance allows, and the value better by 1e-5.
+                ([3.0, 0.0], [1.0, 1e-5], 1.0, 1.0, true),
+            ] {
+                let opts = SolveOptions {
+                    start: Some(given.to_vec()),
+                    rel_gap: 1e-6,
+                    ..SolveOptions::default()
+                };
+                let mut from = None;
+                let first = found(Unresolved, first, -7.0);
+                let both = then_search(first, &opts, Instant::now(), &model, |rest| {
+                    from = rest.start.as_ref().map(|x| x[0]);
+                    Ok(found(Optimal, [second, 0.0], second))
+                });
+                assert_eq!(from, Some(start));
+                assert_eq!(both.status == Optimal, holds, "{both:?}");
+                assert_eq!(both.bound_contradicted, !holds);
+                let bound = if holds { second } else { -7.0 };
+                assert_eq!(both.bound, Some(sign * bound));
+                assert!(
+                    (sign * both.objective.unwrap() - 1.0).abs() < 1e-12,
+                    "{both:?}"
+                );
+            }
+        }
+    }
+
+    /// `x + 1.0000000000045521 = log1p(tanh(norm_cdf(6.82 x)))` holds at `x = -1`, but for the last
+    /// digit of the number. Interval propagation took that digit for a reason to cut -1 off, and
+    /// with it all values of `y` from 0.1219 to 0.1823: -3.9088 was "proved", and -3.93903 is right.
+    #[test]
+    fn the_last_digit_of_a_number_cuts_no_point_off() {
+        let open = f64::INFINITY;
+        let mut m = Model::new();
+        let y = m.add_var(VarType::Continuous, 0.0, 1.0).unwrap();
+        let x = m.add_var(VarType::Continuous, -1.0, 2.0).unwrap();
+        let small = (6.82 * x).norm_cdf().tanh().log1p();
+        m.add_constraint(0.0, x + small * -1.0 + 1.0000000000045521, 0.0)
+            .unwrap();
+        let bent = (0.25 * (-1.5 * x + 0.48 * y).pow(5.0)).sinh().pow(2.0);
+        let angle = (-0.1 * y).acos().abs().signed_pow(1.852);
+        let both = bent * -0.5 + angle * -1.0;
+        m.add_constraint(-29.82, both.clone(), open).unwrap();
+        m.add_constraint(-open, both, -14.5).unwrap();
+        m.set_objective(ObjectiveSense::Minimize, 0.5 * y + 4.0 * x)
+            .unwrap();
+        let model = crate::kept::Kept::of(&m, None).split().0;
+        let best = -3.939031750028747;
+        // From a start that is as poor as the value that was proved, too, and by the tree alone.
+        for (start, alone) in [(None, false), (None, true), (Some(0.18230136), true)] {
+            let mut opts = SolveOptions {
+                rel_gap: 1e-6,
+                start: start.map(|y| vec![y, -1.0]),
+                ..SolveOptions::default()
+            };
+            (opts.extra.second_order, opts.extra.one_sided) = (!alone, !alone);
+            let s = solve(&model, &opts).unwrap();
+            assert_eq!(s.status, SolveStatus::Optimal);
+            let (value, bound) = (s.objective.unwrap(), s.bound.unwrap());
+            assert!(bound <= best + 1e-8, "{bound}");
+            assert!((value - best).abs() < 1e-5, "{value}");
         }
     }
 
